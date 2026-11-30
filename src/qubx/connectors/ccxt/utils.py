@@ -285,10 +285,15 @@ def ccxt_extract_deals_from_exec(report: dict[str, Any]) -> list[Deal]:
     return deals
 
 
-def ccxt_convert_trade(trade: dict[str, Any]) -> Trade:
+def ccxt_size_scale(instr: Instrument) -> float:
+    """Factor from a ccxt market-data amount (contracts) to base units; inverse contracts are left in contracts."""
+    return 1.0 if instr.inverse else instr.contract_size
+
+
+def ccxt_convert_trade(trade: dict[str, Any], size_scale: float = 1.0) -> Trade:
     price, amnt = trade["price"], trade["amount"]
     side = int(trade["side"] == "buy") * 2 - 1
-    return Trade(recognize_time(trade["timestamp"]), price, amnt, side)
+    return Trade(recognize_time(trade["timestamp"]), price, amnt * size_scale, side)
 
 
 def ccxt_convert_position(info: dict, ccxt_exchange_name: str, markets: dict[str, dict[str, Any]]) -> Position | None:
@@ -416,7 +421,7 @@ def ccxt_convert_orderbook(
     current_timestamp: dt_64 | None = None,
 ) -> OrderBook | None:
     """
-    Convert a ccxt order book to an OrderBook object with a fixed tick size.
+    Convert a ccxt order book to an OrderBook object with a fixed tick size, level sizes in base units.
 
     Parameters:
         ob (dict): The order book dictionary from ccxt.
@@ -436,14 +441,16 @@ def ccxt_convert_orderbook(
         if not ob["bids"] or not ob["asks"]:
             return None
 
+        scale = ccxt_size_scale(instr)
+
         if levels == 1 and tick_size_pct == 0:
             return OrderBook(
                 time=dt,
                 top_bid=ob["bids"][0][0],
                 top_ask=ob["asks"][0][0],
                 tick_size=instr.tick_size,
-                bids=np.array([ob["bids"][0][1]], dtype=np.float64),
-                asks=np.array([ob["asks"][0][1]], dtype=np.float64),
+                bids=np.array([ob["bids"][0][1] * scale], dtype=np.float64),
+                asks=np.array([ob["asks"][0][1] * scale], dtype=np.float64),
             )
 
         # Determine tick size
@@ -469,6 +476,9 @@ def ccxt_convert_orderbook(
         # Some exchanges return more than 2 columns for bids and asks
         raw_bids = raw_bids[:, :2].astype(np.float64)
         raw_asks = raw_asks[:, :2].astype(np.float64)
+        if scale != 1.0:
+            raw_bids[:, 1] *= scale
+            raw_asks[:, 1] *= scale
 
         # Accumulate bids and asks into the buffers
         top_bid, bids = accumulate_orderbook_levels(raw_bids, bids_buffer, tick_size, True, levels, sizes_in_quoted)
@@ -492,12 +502,12 @@ def ccxt_convert_orderbook(
         return None
 
 
-def ccxt_convert_liquidation(liq: dict[str, Any]) -> Liquidation:
+def ccxt_convert_liquidation(liq: dict[str, Any], size_scale: float = 1.0) -> Liquidation:
     try:
         return Liquidation(
             time=recognize_time(liq["datetime"]),
             price=liq["price"],
-            quantity=liq["contracts"],
+            quantity=liq["contracts"] * size_scale,
             # ccxt's unified side; it is the closing order's side, so a "buy" closed a short
             side=(1 if str(liq.get("side", "")).lower() == "buy" else -1),
         )
@@ -505,11 +515,12 @@ def ccxt_convert_liquidation(liq: dict[str, Any]) -> Liquidation:
         raise CcxtLiquidationParsingError(f"Failed to parse liquidation: {e}")
 
 
-def ccxt_convert_ticker(ticker: dict[str, Any]) -> Quote:
+def ccxt_convert_ticker(ticker: dict[str, Any], size_scale: float = 1.0) -> Quote:
     """
     Convert a ccxt ticker to a Quote object.
     Parameters:
         ticker (dict): The ticker dictionary from ccxt.
+        size_scale (float): Multiplies bid/ask sizes, see ``ccxt_size_scale``.
     Returns:
         Quote: The converted Quote object.
     """
@@ -517,8 +528,8 @@ def ccxt_convert_ticker(ticker: dict[str, Any]) -> Quote:
         time=recognize_time(ticker["datetime"]) if ticker["datetime"] is not None else recognize_time(now_utc().asm8),
         bid=ticker["bid"] if ticker["bid"] is not None else 0.0,
         ask=ticker["ask"] if ticker["ask"] is not None else 0.0,
-        bid_size=ticker["bidVolume"] if ticker["bidVolume"] is not None else 0.0,
-        ask_size=ticker["askVolume"] if ticker["askVolume"] is not None else 0.0,
+        bid_size=ticker["bidVolume"] * size_scale if ticker["bidVolume"] is not None else 0.0,
+        ask_size=ticker["askVolume"] * size_scale if ticker["askVolume"] is not None else 0.0,
     )
 
 
@@ -592,9 +603,9 @@ def merge_funding_wallets(
     return balances
 
 
-def ccxt_convert_open_interest(symbol: str, info: dict[str, Any]) -> OpenInterest:
-    # Extract open interest amount (base asset amount)
-    open_interest_amount = info.get("openInterestAmount", 0.0)
+def ccxt_convert_open_interest(symbol: str, info: dict[str, Any], size_scale: float = 1.0) -> OpenInterest:
+    # ccxt's openInterestAmount is in contracts
+    open_interest_amount = (info.get("openInterestAmount") or 0.0) * size_scale
 
     # Try to get USD value from multiple possible fields
     open_interest_usd = info.get("openInterestValue") or info.get("openInterestUsd") or info.get("notional") or 0.0

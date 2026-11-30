@@ -12,6 +12,7 @@ from ..subscription_config import SubscriptionConfiguration
 from ..utils import (
     ccxt_convert_trade,
     ccxt_find_instrument,
+    ccxt_size_scale,
     create_market_type_batched_subscriber,
     instrument_to_ccxt_symbol,
 )
@@ -38,8 +39,9 @@ class TradeDataHandler(BaseDataTypeHandler):
             sub_type: Subscription type string
             channel: Control channel to send data through
         """
+        scale = ccxt_size_scale(instrument)
         for trade in trades:
-            converted_trade = ccxt_convert_trade(trade)
+            converted_trade = ccxt_convert_trade(trade, scale)
             channel.send((instrument, sub_type, converted_trade, False))
 
         # Generate synthetic quote if no quote/orderbook subscription exists
@@ -48,7 +50,7 @@ class TradeDataHandler(BaseDataTypeHandler):
             or self._data_provider.has_subscription(instrument, DataType.QUOTE)
         ):
             last_trade = trades[-1]
-            converted_trade = ccxt_convert_trade(last_trade)
+            converted_trade = ccxt_convert_trade(last_trade, scale)
             _price = converted_trade.price
             _time = converted_trade.time
             _s2 = instrument.tick_size / 2.0
@@ -197,7 +199,7 @@ class TradeDataHandler(BaseDataTypeHandler):
                 (
                     instrument,
                     DataType.TRADE,
-                    [ccxt_convert_trade(trade) for trade in trades],
+                    [ccxt_convert_trade(trade, ccxt_size_scale(instrument)) for trade in trades],
                     True,  # historical data
                 )
             )
