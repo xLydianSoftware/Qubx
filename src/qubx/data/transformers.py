@@ -327,11 +327,12 @@ class TypedRecords(IDataTransformer):
         return TimestampedDict(time=int(row["time"]), data=data_fields)
 
     def _recognize_type_ctor_scheme(
-        self, dtype: DataType, names: list[str], t_index: int
+        self, dtype: DataType, names: list[str], t_index: int, schema: pa.Schema | None = None
     ) -> dict[str, tuple[int, type]]:
         """
         Recognize what need to be used from the data to construct appropriate Qubx object.
         Returns dict with names of constructor argument and (column_index, numpy_dtype) tuple.
+        With `schema`, a text column of an unknown type (a symbol name) is kept as it is.
         """
 
         def _column_index_dtype_for(
@@ -438,7 +439,12 @@ class TypedRecords(IDataTransformer):
                 # - for unknown types (RECORD etc), include all columns
                 for i, name in enumerate(names):
                     if i != t_index:
-                        ctor_args[name] = (i, np.float64)
+                        t = schema.field(i).type if schema is not None else None
+                        # - string_view has no pa.types check before pyarrow 16
+                        text = t is not None and (
+                            pa.types.is_string(t) or pa.types.is_large_string(t) or str(t) == "string_view"
+                        )
+                        ctor_args[name] = (i, object if text else np.float64)
         # fmt: on
 
         return ctor_args
@@ -449,7 +455,7 @@ class TypedRecords(IDataTransformer):
         index = raw_data.index
         _data = raw_data.data
 
-        scheme = self._recognize_type_ctor_scheme(dtype, names, index)
+        scheme = self._recognize_type_ctor_scheme(dtype, names, index, _data.schema)
 
         # - special case for sequential orderbook updates
         if dtype == DataType.ORDERBOOK:
@@ -501,7 +507,7 @@ class TypedGenericSeries(TypedRecords):
             timeframe = to_timedelta(infer_series_frequency(ts)).asm8.item()
 
         gens = GenericSeries(raw_data.data_id, timeframe, max_series_length=self.max_length)
-        scheme = self._recognize_type_ctor_scheme(dtype, names, index)
+        scheme = self._recognize_type_ctor_scheme(dtype, names, index, _data.schema)
 
         # - special case for sequential orderbook updates
         if dtype == DataType.ORDERBOOK:
