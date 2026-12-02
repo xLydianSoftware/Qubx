@@ -252,3 +252,49 @@ class TestSubscriptionStuff:
             | {(DataType.TRADE, i): "10m" for i in instruments}
         )
         self.mock_broker.warmup.assert_called_once_with(expected_warmup)
+
+
+class TestJoiningInstrumentForgetsItsQuote:
+    """subscribe() drops a joining instrument's cached provider quote at once, not at the (possibly deferred) swap."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        self.exchange = "BINANCE.UM"
+        self.provider = Mock()
+        self.provider.is_simulated_trading = False
+        self.provider.exchange.return_value = self.exchange
+        self.btc = lookup.find_symbol(self.exchange, "BTCUSDT")
+        self.eth = lookup.find_symbol(self.exchange, "ETHUSDT")
+        assert self.btc is not None and self.eth is not None
+        self.provider.get_subscribed_instruments.return_value = set()
+        time_provider = Mock()
+        time_provider.time.return_value = 0.0
+        self.manager = SubscriptionManager(
+            time_provider,
+            [self.provider],
+            CtrlChannel("test"),
+            DummyHealthMonitor(),
+            StrategyState(),
+            ContextStatus(),
+        )
+
+    def _stream_btc(self):
+        self.manager.subscribe(DataType.QUOTE, self.btc)
+        self.manager.commit()
+        self.provider.forget_quote.reset_mock()
+        self.provider.subscribe.reset_mock()
+
+    def test_a_joining_instrument_is_forgotten_before_commit(self):
+        self._stream_btc()
+
+        self.manager.subscribe(DataType.QUOTE, [self.btc, self.eth])
+
+        self.provider.forget_quote.assert_called_once_with(self.eth)
+        self.provider.subscribe.assert_not_called()
+
+    def test_adding_a_type_to_a_streaming_instrument_keeps_its_quote(self):
+        self._stream_btc()
+
+        self.manager.subscribe(DataType.TRADE, self.btc)
+
+        self.provider.forget_quote.assert_not_called()

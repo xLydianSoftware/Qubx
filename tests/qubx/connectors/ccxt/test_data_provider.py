@@ -469,3 +469,121 @@ class TestIsInstrumentListed:
         sym = instrument_to_ccxt_symbol(btc_instrument)
         data_provider._exchange_manager.exchange.markets = {sym: {"id": "x", "active": None}}
         assert data_provider.is_instrument_listed(btc_instrument) is True
+
+
+class TestLastQuoteLifecycle:
+    """A last quote lives exactly as long as some subscription streams the instrument."""
+
+    @staticmethod
+    def _quote(price: float) -> Quote:
+        return Quote(time=1234567890, bid=price - 0.5, ask=price + 0.5, bid_size=1.0, ask_size=1.0)
+
+    @staticmethod
+    def _eth() -> Instrument:
+        return Instrument(
+            symbol="ETHUSDT",
+            market_type=MarketType.SWAP,
+            exchange="TEST",
+            base="ETH",
+            quote="USDT",
+            settle="USDT",
+            exchange_symbol="ETHUSDT",
+            tick_size=0.01,
+            lot_size=0.001,
+            min_size=0.001,
+        )
+
+    @pytest.fixture
+    def provider(self, data_provider):
+        with (
+            patch.object(data_provider._data_type_handler_factory, "get_handler", return_value=Mock()),
+            patch.object(data_provider._subscription_orchestrator, "execute_subscription"),
+            patch.object(data_provider._subscription_orchestrator, "execute_unsubscription"),
+        ):
+            yield data_provider
+
+    def test_unsubscribing_the_last_type_forgets_the_quote(self, provider, btc_instrument):
+        provider.subscribe("quote", [btc_instrument])
+        provider._last_quotes[btc_instrument] = self._quote(100.0)
+
+        provider.unsubscribe("quote", [btc_instrument])
+
+        assert provider.get_quote(btc_instrument) is None
+        assert btc_instrument not in provider._last_quotes
+
+    def test_quote_survives_while_another_type_still_streams(self, provider, btc_instrument):
+        provider.subscribe("quote", [btc_instrument])
+        provider.subscribe("trade", [btc_instrument])
+        quote = self._quote(100.0)
+        provider._last_quotes[btc_instrument] = quote
+
+        provider.unsubscribe("trade", [btc_instrument])
+        assert provider.get_quote(btc_instrument) is quote
+
+        provider.unsubscribe("quote", [btc_instrument])
+        assert provider.get_quote(btc_instrument) is None
+
+    def test_partial_unsubscription_keeps_the_remaining_instruments_quotes(self, provider, btc_instrument):
+        eth = self._eth()
+        provider.subscribe("trade", [btc_instrument, eth])
+        eth_quote = self._quote(10.0)
+        provider._last_quotes[btc_instrument] = self._quote(100.0)
+        provider._last_quotes[eth] = eth_quote
+
+        # - the remainder is restated through subscribe(reset=True): that must not count as new
+        provider.unsubscribe("trade", [btc_instrument])
+
+        assert provider.get_quote(btc_instrument) is None
+        assert provider.get_quote(eth) is eth_quote
+
+    def test_a_re_added_instrument_starts_without_a_quote(self, provider, btc_instrument):
+        provider.subscribe("quote", [btc_instrument])
+        provider.unsubscribe("quote", [btc_instrument])
+        # - a tick of the old stream landing after the unsubscribe (or any other leftover)
+        provider._last_quotes[btc_instrument] = self._quote(216.88)
+
+        provider.subscribe("quote", [btc_instrument])
+
+        assert provider.get_quote(btc_instrument) is None
+
+    def test_adding_a_type_to_a_streaming_instrument_keeps_its_quote(self, provider, btc_instrument):
+        provider.subscribe("quote", [btc_instrument])
+        quote = self._quote(100.0)
+        provider._last_quotes[btc_instrument] = quote
+
+        provider.subscribe("trade", [btc_instrument])
+
+        assert provider.get_quote(btc_instrument) is quote
+
+    def test_unsubscribing_an_unknown_type_still_forgets_an_unstreamed_quote(self, provider, btc_instrument):
+        provider._last_quotes[btc_instrument] = self._quote(100.0)
+
+        provider.unsubscribe("orderbook", [btc_instrument])
+
+        assert provider.get_quote(btc_instrument) is None
+
+    def test_warmup_after_a_re_add_prices_off_the_fetched_bars_not_the_old_tick(self, provider, btc_instrument):
+        """Re-add + warmup: the OHLC warmup writes a quote from the last fetched bar's close, stamped
+        with the fetch time. With the current (in-progress) bar in the fetch that is the latest trade;
+        the tick of the instrument's previous life never gets a say."""
+        import numpy as np
+
+        provider.subscribe("quote", [btc_instrument])
+        provider._last_quotes[btc_instrument] = self._quote(216.88)  # - last tick before the prune
+        provider.unsubscribe("quote", [btc_instrument])
+
+        provider.subscribe("quote", [btc_instrument])  # - re-added days later
+        assert provider.get_quote(btc_instrument) is None
+
+        fetch_time = np.datetime64("2026-11-22T00:06:49.300", "ns")
+        provider.time_provider.time.return_value = fetch_time
+        handler = OhlcDataHandler(
+            data_provider=provider, exchange_manager=provider._exchange_manager, exchange_id="TEST"
+        )
+        bars = [[1, 186.0, 186.5, 185.5, 186.2, 10.0], [2, 186.2, 186.3, 185.8, 185.87, 3.0]]  # - last = current bar
+        handler._update_quote(btc_instrument, bars)
+
+        quote = provider.get_quote(btc_instrument)
+        assert quote is not None
+        assert quote.mid_price() == pytest.approx(185.87)
+        assert quote.time == fetch_time.astype("datetime64[ns]").view("int64")

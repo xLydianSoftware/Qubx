@@ -732,6 +732,13 @@ class IDataProvider:
         """
         ...
 
+    def forget_quote(self, instrument: Instrument) -> None:
+        """
+        Drop the cached last quote of an instrument about to (re)join the streamed set, so it is not
+        priced off a quote left from before it stopped streaming. No-op for providers without a cache.
+        """
+        ...
+
     def is_instrument_listed(self, instrument: Instrument) -> bool:
         """
         Whether the instrument currently exists / is tradeable on the exchange.

@@ -362,6 +362,13 @@ class SubscriptionManager(ISubscriptionManager):
                 self._subscribe(sub, instruments)
             return
 
+        # - drop a joining instrument's old provider quote now: a deferred (warmup) commit applies the
+        #   swap later, and a signal processed before it would price off the stale quote
+        _streaming = set(self.get_subscribed_instruments())
+        for instr in instruments:
+            if instr not in _streaming:
+                self._get_data_provider(instr.exchange).forget_quote(instr)
+
         self._pending_stream_subscriptions[subscription_type].update(instruments)
         self._update_pending_warmups(subscription_type, instruments)
 

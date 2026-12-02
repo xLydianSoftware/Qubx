@@ -135,6 +135,9 @@ class CcxtDataProvider(IDataProvider):
             return
 
         with self._subscription_manager.transition():
+            # - an instrument nothing streams yet starts without a quote, so signals wait for a fresh one
+            self._forget_quotes_of_unstreamed(instruments)
+
             # Delegate to subscription manager for state management
             _updated_instruments = self._subscription_manager.add_subscription(subscription_type, instruments, reset)
 
@@ -163,6 +166,7 @@ class CcxtDataProvider(IDataProvider):
             # Early exit if no subscription exists
             if not current_instruments:
                 logger.debug(f"No active subscription for {subscription_type}")
+                self._forget_quotes_of_unstreamed(instruments)
                 return
 
             # Remove instruments from subscription manager
@@ -187,6 +191,16 @@ class CcxtDataProvider(IDataProvider):
                 # important to update subscription manager
                 self.subscribe(subscription_type, list(remaining_instruments), reset=True)
 
+            # - individual streams stop with wait=False, so a late tick can still land; the next subscribe drops it
+            self._forget_quotes_of_unstreamed(instruments)
+
+    def _forget_quotes_of_unstreamed(self, instruments: list[Instrument]) -> None:
+        """Drop the last quote of every given instrument that no subscription of any type carries."""
+        streaming = self._subscription_manager.get_all_subscribed_instruments()
+        for instrument in instruments:
+            if instrument not in streaming:
+                self.forget_quote(instrument)
+
     def get_subscriptions(self, instrument: Instrument | None = None) -> list[str]:
         """Get list of active subscription types (delegated to subscription manager)."""
         return self._subscription_manager.get_subscriptions(instrument)
@@ -209,6 +223,9 @@ class CcxtDataProvider(IDataProvider):
 
     def get_quote(self, instrument: Instrument) -> Quote | None:
         return self._last_quotes.get(instrument, None)
+
+    def forget_quote(self, instrument: Instrument) -> None:
+        self._last_quotes.pop(instrument, None)
 
     def get_ohlc(self, instrument: Instrument, timeframe: str, nbarsback: int) -> list[Bar]:
         """Get historical OHLC data (delegated to OhlcDataHandler)."""
