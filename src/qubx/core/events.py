@@ -6,8 +6,11 @@ import numpy as np
 from qubx.core.basics import (
     Balance,
     Bar,
+    CurrencyConversion,
     Deal,
+    DebtRepaid,
     FundingRate,
+    FundsMoved,
     Instrument,
     Liquidation,
     OpenInterest,
@@ -15,6 +18,7 @@ from qubx.core.basics import (
     OrderBook,
     Position,
     Quote,
+    RejectCause,
     Trade,
 )
 
@@ -71,6 +75,7 @@ class OrderAcceptedEvent(OrderEvent):
 class OrderRejectedEvent(OrderEvent):
     reason: str
     code: str | None = None
+    cause: RejectCause = RejectCause.UNKNOWN
 
 
 @msg
@@ -137,12 +142,14 @@ class OrderUpdatedEvent(OrderEvent):
 class OrderCancelRejectedEvent(OrderEvent):
     reason: str
     code: str | None = None
+    cause: RejectCause = RejectCause.UNKNOWN
 
 
 @msg
 class OrderUpdateRejectedEvent(OrderEvent):
     reason: str
     code: str | None = None
+    cause: RejectCause = RejectCause.UNKNOWN
 
 
 @msg
@@ -190,11 +197,45 @@ class AccountSnapshot:
     available_margin: float | None = None
     margin_ratio: float | None = None
     withdrawable: float | None = None
+    total_maint_margin: float | None = None
+    total_initial_margin: float | None = None
+    collateral_equity: float | None = None
 
 
 @msg
 class AccountSnapshotEvent(AccountMessage):
     snapshot: AccountSnapshot
+
+
+@msg
+class CurrencyConversionEvent(ChannelMessage):
+    """Outcome of one ``IConnector.convert_currency`` — cash swapped at a venue.
+
+    Deliberately NOT an AccountMessage: the swap moves balances, not exposure, and
+    AccountManager.apply() is typed to accept only account messages, so staying off that
+    marker is what keeps it from being booked as an order and a position. ProcessingManager
+    routes it straight to ``IStrategy.on_currency_conversion``.
+    """
+
+    conversion: CurrencyConversion
+
+
+@msg
+class FundsMovedEvent(ChannelMessage):
+    """Outcome of one ``IConnector.move_funds`` — cash moved between wallets of one account.
+
+    NOT an AccountMessage for the same reason as CurrencyConversionEvent: ProcessingManager
+    routes it straight to ``IStrategy.on_funds_moved``, never to AccountManager.apply().
+    """
+
+    moved: FundsMoved
+
+
+@msg
+class DebtRepaidEvent(ChannelMessage):
+    """Outcome of one ``IConnector.repay_debt``; routed like FundsMovedEvent, never to the AM."""
+
+    repaid: DebtRepaid
 
 
 @msg

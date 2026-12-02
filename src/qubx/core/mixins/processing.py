@@ -25,6 +25,7 @@ from qubx.core.basics import (
     TargetPosition,
     Timestamped,
     TriggerEvent,
+    VenueSettingsUpdate,
     dt_64,
     td_64,
 )
@@ -35,12 +36,19 @@ from qubx.core.errors import BaseErrorEvent
 from qubx.core.events import (
     AccountMessage,
     ChannelMessage,
+    CurrencyConversionEvent,
     DealEvent,
+    DebtRepaidEvent,
+    FundsMovedEvent,
     OrderCancelRejectedEvent,
     OrderEvent,
     OrderUpdateRejectedEvent,
 )
-from qubx.core.exceptions import InvalidOrderTransition, StrategyExceededMaxNumberOfRuntimeFailuresError
+from qubx.core.exceptions import (
+    InvalidOrderTransition,
+    QubxDegradedState,
+    StrategyExceededMaxNumberOfRuntimeFailuresError,
+)
 from qubx.core.fit_context import FitContext
 from qubx.core.fit_executor import FIT_COMMIT_EVENT, FitCommitData, FitCycleState, FitExecutorMode, SingleThreadWorker
 from qubx.core.helpers import BasicScheduler, process_schedule_spec
@@ -60,8 +68,10 @@ from qubx.core.interfaces import (
 )
 from qubx.core.loggers import StrategyLogging
 from qubx.core.series import Bar, OrderBook, Quote, Trade
+from qubx.core.state_snapshot import position_entry
 from qubx.restarts.state_resolvers import StateResolver
 from qubx.state.dummy import DummyStatePersistence
+from qubx.state.runtime_info import RUNTIME_INFO_KEY, build_runtime_info
 from qubx.trackers.riskctrl import _InitializationStageTracker
 from qubx.utils.throttler import InstrumentThrottler
 from qubx.utils.time import interval_to_cron
@@ -133,6 +143,7 @@ class ProcessingManager(IProcessingManager):
     _scheduler: BasicScheduler
     _universe_manager: IUniverseManager
     _exporter: ITradeDataExport | None = None
+    _runtime_info_saved: bool = False
     _health_monitor: IHealthMonitor
     _stale_data_detector: StaleDataDetector
     _delisting_detector: DelistingDetector
@@ -178,6 +189,12 @@ class ProcessingManager(IProcessingManager):
 
     # - custom scheduled methods
     _custom_scheduled_methods: dict[str, Callable] = {}
+
+    # - on-demand handlers woken by post_event; separate from _custom_scheduled_methods
+    #   because the call shape differs: method(ctx, payload) vs method(ctx).
+    #   Annotation only, no mutable class-level default — a half-constructed object then
+    #   fails loudly instead of quietly sharing one dict with every other instance.
+    _event_handlers: dict[str, Callable[[IStrategyContext, Any], None]]
 
     def __init__(
         self,
@@ -250,6 +267,7 @@ class ProcessingManager(IProcessingManager):
         self._instruments_in_init_stage = set()
         self._active_targets = {}
         self._custom_scheduled_methods = {}
+        self._event_handlers = {}
         self._pending_no_quote_signals = {}
 
         # - Threaded fit executor: live-only. Simulation ALWAYS stays inline regardless
@@ -317,6 +335,79 @@ class ProcessingManager(IProcessingManager):
 
         self._register_schedule(event_id, rule["schedule"], method)
         return event_id
+
+    def _validate_handler_name(self, name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        """Name and arity checks shared by register_handler and FitContext.register_handler.
+
+        Stateless with respect to the registry (no duplicate check) so the fit thread can run
+        it eagerly — _handle_fit_commit only logs a deferred op's exception.
+
+        Rejects any name DataType.from_str resolves, not just the keys of _handlers: a data
+        type without a `_handle_*` method (funding_rate, open_interest, ...) flows through
+        _process_custom_event, which consults the handler registries FIRST and returns before
+        __update_base_data — such a handler would silently swallow live market data for the
+        whole run. The arity guard is the same class of protection: a method(ctx) handler
+        would raise a TypeError that _process_custom_event catches and logs, one line per
+        post, while the strategy looks alive.
+
+        Raises:
+            ValueError: the name is empty, shadows a built-in, or the method cannot take
+                (ctx, payload).
+        """
+        if not name:
+            raise ValueError("register_handler: name must be non-empty")
+        if name in self._handlers:
+            raise ValueError(f"register_handler: '{name}' shadows a built-in data-type handler")
+        try:
+            _dtype, _ = DataType.from_str(name)
+        except ValueError as e:
+            raise ValueError(f"register_handler: '{name}' is not a valid event name: {e}") from e
+        if _dtype is not DataType.NONE:
+            raise ValueError(f"register_handler: '{name}' shadows the built-in data type '{_dtype.value}'")
+        self._validate_handler_arity(name, method)
+
+    @staticmethod
+    def _validate_handler_arity(name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        """Reject a handler that dispatch could not call as method(ctx, payload).
+
+        Best-effort: a callable exposing no signature at all (some C builtins) is accepted
+        rather than turned into a registration failure.
+        """
+        try:
+            sig = inspect.signature(method)
+        except (TypeError, ValueError):
+            return  # - nothing to check, let dispatch try
+        params = list(sig.parameters.values())
+        if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+            return  # - *args swallows both
+        positional = [
+            p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        required = [p for p in positional if p.default is inspect.Parameter.empty]
+        if len(positional) < 2 or len(required) > 2:
+            raise ValueError(f"register_handler: '{name}' handler must accept (ctx, payload); got {sig}")
+
+    def register_handler(self, name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        """
+        Register ``method(ctx, payload)`` to run on the ProcessorThread whenever an event with
+        this name is posted (see IStrategyContext.post_event). The payload is handed over, not
+        copied: the poster must not mutate it afterwards.
+
+        Raises:
+            ValueError: see _validate_handler_name, or the name is already registered.
+        """
+        self._validate_handler_name(name, method)
+        # - one dispatch key, two registries: _process_custom_event matches the event type
+        #   against both, so a name in both would have one branch shadow the other
+        if name in self._event_handlers or name in self._custom_scheduled_methods:
+            raise ValueError(f"register_handler: '{name}' is already registered")
+        self._event_handlers[name] = method
+
+    def has_handler(self, name: str) -> bool:
+        """True if register_handler registered a method under this name. A dict membership
+        read — safe from any thread. Does NOT cover scheduled/delayed ids: those callbacks
+        take (ctx) only, and post_event gates on this."""
+        return name in self._event_handlers
 
     def _register_schedule(self, event_id: str, cron_schedule: str, method: Callable) -> None:
         # - seam shared with FitContext.schedule (validated + recorded on the fit thread
@@ -414,6 +505,23 @@ class ProcessingManager(IProcessingManager):
                 cron_schedule = interval_to_cron(interval)
                 self._scheduler.schedule_event(cron_schedule, "state_snapshot")
                 logger.info(f"State snapshot enabled with interval: {interval}")
+                self._save_runtime_info()
+
+    def _save_runtime_info(self) -> None:
+        """
+        Persist the static runtime-info blob (package versions, exported streams)
+        once per process, under the same live+real-persistence gate as the
+        snapshot. Failure is a warning: versions are observability, never worth
+        blocking startup over.
+        """
+        if self._runtime_info_saved:
+            return
+        try:
+            info = build_runtime_info(self._strategy, self._exporter, str(self._time_provider.time()))
+            self._context.persistence.save(RUNTIME_INFO_KEY, info)
+            self._runtime_info_saved = True
+        except Exception as e:
+            logger.warning(f"Failed to save runtime info: {e}")
 
     def configure_rate_limit_metrics(self, interval: str | None) -> None:
         """
@@ -556,6 +664,12 @@ class ProcessingManager(IProcessingManager):
                 self._fails_counter = 0
 
             self._subscription_manager.commit()  # apply pending operations
+
+        except QubxDegradedState as degraded:
+            # - a refusal the framework generated for an expected condition (venue in
+            #   maintenance, stale local view), not a strategy bug. Counting it would let a
+            #   venue outage stop the run after 10 events.
+            logger.warning(f"Strategy {self._strategy_name} order refused: {degraded}")
 
         except Exception as strat_error:
             # - probably we need some cooldown interval after exception to prevent flooding
@@ -990,6 +1104,16 @@ class ProcessingManager(IProcessingManager):
     def _process_custom_event(
         self, instrument: Instrument | None, event_type: str, event_data: Any
     ) -> MarketEvent | None:
+        # - like scheduled methods, no MarketEvent is produced: on_event / on_market_data
+        #   must not see a synthetic event for a hook the strategy woke itself
+        if event_type in self._event_handlers:
+            try:
+                self._event_handlers[event_type](self._context, event_data)
+            except Exception as e:
+                logger.error(f"[ProcessingManager] :: Error executing registered handler for event {event_type}: {e}")
+                logger.opt(colors=False).error(traceback.format_exc())
+            return None
+
         # Handle custom scheduled events
         if event_type in self._custom_scheduled_methods:
             try:
@@ -1050,6 +1174,7 @@ class ProcessingManager(IProcessingManager):
         # SimulatedAccountManager computes the settlement; the live AM returns None.
         if (event := self._account_manager.process_market_funding(instrument, payment)) is not None:
             self.process_event(event)
+            self._logging.save_funding(instrument, self._time_provider.time())
         self.__update_base_data(instrument, event_type, payment)
         return MarketEvent(self._time_provider.time(), event_type, instrument, payment)
 
@@ -1261,7 +1386,7 @@ class ProcessingManager(IProcessingManager):
             return
         assert self._fit_executor is not None  # constructed with the "thread" mode
         # - the commit rides the same channel the ProcessorThread drains
-        channel = self._context._data_providers[0].channel
+        channel = self._context.channel
         self._fit_is_running = True
         try:
             # - cache finalization mutates ctx state: keep it on the ProcessorThread (fast)
@@ -1364,25 +1489,33 @@ class ProcessingManager(IProcessingManager):
         _fit_is_running. Returning None hands control to
         _run_strategy_pipeline, which processes the drained signals immediately.
         """
+        # A raised op leaves the mutation it was replaying half-applied — set_universe adds the
+        # subscriptions before on_universe_change, so a failure there subscribes the instruments
+        # but never updates ctx.instruments. Latching success on that trades a stale universe
+        # until the next fit, so a replay failure fails the fit.
+        replay_error: BaseException | None = None
         try:
             for op in commit.ops:
                 try:
                     op()
                 except Exception as op_error:
+                    replay_error = replay_error or op_error
                     logger.error(f"[{self.__class__.__name__}] :: deferred fit operation failed: {op_error}")
                     logger.opt(colors=False).error(traceback.format_exc())
             try:
                 self._subscription_manager.commit()  # apply pending operations (mirrors __invoke_on_fit)
             except Exception as commit_error:
+                replay_error = replay_error or commit_error
                 logger.error(f"[{self.__class__.__name__}] :: post-fit subscription commit failed: {commit_error}")
                 logger.opt(colors=False).error(traceback.format_exc())
         finally:
             if commit.signals:
                 self._emitted_signals.extend(commit.signals)
-            if commit.error is None:
+            failed = commit.error is not None or replay_error is not None
+            if not failed:
                 self._context._strategy_state.is_on_fit_called = True
             self._fit_is_running = False
-            self._report_boot_fit(commit.error is None)
+            self._report_boot_fit(not failed)
 
     def _handle_subscription_swap(self, instrument: Instrument | None, event_type: str, apply_swap: Callable) -> None:
         """Apply a deferred subscription commit's swap on the ProcessorThread. Posted by
@@ -1398,11 +1531,15 @@ class ProcessingManager(IProcessingManager):
         Daily delisting check - close positions for instruments delisting within configured days.
         This is a system-wide scheduled event, so instrument will be None.
         """
+        self.check_delistings()
+
+    def check_delistings(self) -> None:
+        """Close positions in and remove universe instruments delisting within the configured days."""
         if not self._is_data_ready():
             return
 
         logger.debug(
-            f"Performing daily delisting check (checking {self._delisting_detector.delisting_check_days} days ahead)"
+            f"Performing delisting check (checking {self._delisting_detector.delisting_check_days} days ahead)"
         )
 
         # Find instruments delisting within configured days
@@ -1456,10 +1593,15 @@ class ProcessingManager(IProcessingManager):
 
         account = self._context.account
 
-        exchanges = self._context.exchanges
+        # - one entry per market: positions and orders are per market; capital, balances and
+        #   leverage are per account, so they sit on the account's own entry only (a market traded on
+        #   another market's account carries zeros there, or totals would count the account twice)
+        account_markets = self._account_manager.get_account_markets()
+        exchanges = [m for ex in self._context.exchanges for m in account_markets.get(ex, (ex,))]
 
         exchanges_snapshot: dict[str, dict] = {}
         for exchange in exchanges:
+            owner = self._account_manager.account_of(exchange)
             positions = account.get_positions(exchange)
             orders = account.get_orders(exchange=exchange)
 
@@ -1483,14 +1625,7 @@ class ProcessingManager(IProcessingManager):
             for instr, pos in positions.items():
                 if pos.is_open():
                     open_positions += 1
-                positions_snapshot[instr.symbol] = {
-                    "quantity": pos.quantity,
-                    "avg_price": pos.position_avg_price,
-                    "market_value": pos.market_value_funds,
-                    "unrealized_pnl": pos.unrealized_pnl(),
-                    "current_price": pos.last_update_price,
-                    "leverage": account.get_leverage(instr),
-                }
+                positions_snapshot[instr.symbol] = position_entry(account, instr, pos)
 
             # Add order-only instruments (no position yet) to orders snapshot
             for symbol in orders_by_symbol:
@@ -1499,21 +1634,23 @@ class ProcessingManager(IProcessingManager):
 
             # Build balances snapshot
             balances_snapshot: dict[str, dict] = {}
-            for bal in account.get_balances(exchange):
+            for bal in account.get_balances(exchange) if owner == exchange else []:
                 balances_snapshot[bal.currency] = {
                     "total": bal.total,
                     "free": bal.free,
                     "locked": bal.locked,
                 }
 
+            is_account = owner == exchange
             exchanges_snapshot[exchange] = {
+                "account": owner,
                 "capital": {
-                    "total": account.get_total_capital(exchange),
-                    "available": account.get_available_margin(exchange),
+                    "total": account.get_total_capital(exchange) if is_account else 0.0,
+                    "available": account.get_available_margin(exchange) if is_account else 0.0,
                 },
                 "balances": balances_snapshot,
-                "net_leverage": account.get_net_leverage(exchange),
-                "gross_leverage": account.get_gross_leverage(exchange),
+                "net_leverage": account.get_net_leverage(exchange) if is_account else 0.0,
+                "gross_leverage": account.get_gross_leverage(exchange) if is_account else 0.0,
                 "open_positions": open_positions,
                 "positions": positions_snapshot,
                 "orders": dict(orders_by_symbol),
@@ -1544,6 +1681,16 @@ class ProcessingManager(IProcessingManager):
         self._strategy.on_error(self._context, error)
         self._position_gathering.on_error(self._context, error)
 
+    def _handle_venue_settings(
+        self, instrument: Instrument | None, event_type: str, update: VenueSettingsUpdate
+    ) -> None:
+        """A connector learned a venue setting — apply it to the Position, on this thread.
+
+        Never reaches the strategy: this is the mirror of VenueOperationError, and an accepted
+        write is not something ``on_error`` should hear about.
+        """
+        self._account_manager.apply_venue_settings(update)
+
     # ----------------------------------------------------------------------
     # - Typed-event dispatch (order/account lifecycle)
     # ----------------------------------------------------------------------
@@ -1557,6 +1704,17 @@ class ProcessingManager(IProcessingManager):
         if isinstance(event, AccountMessage):
             self._dispatch_account(event)
             return
+        # Cash, not exposure: conversions, wallet moves and repayments must not reach the AM (there they
+        # would become orders and positions), so they route straight to the strategy.
+        if isinstance(event, CurrencyConversionEvent):
+            self._safe_call(self._strategy.on_currency_conversion, event.conversion)
+            return
+        if isinstance(event, FundsMovedEvent):
+            self._safe_call(self._strategy.on_funds_moved, event.moved)
+            return
+        if isinstance(event, DebtRepaidEvent):
+            self._safe_call(self._strategy.on_debt_repaid, event.repaid)
+            return
         logger.warning(f"unknown event type: {type(event)}")
 
     def _feed_simulated_connector(self, instrument: Instrument, payload: Any) -> None:
@@ -1566,7 +1724,9 @@ class ProcessingManager(IProcessingManager):
         # the OME in backtests. Live (not paper) executes at the venue and has no local OME.
         if self._is_simulation or not self._context.is_paper_trading:
             return
-        connector = self._connectors.get(instrument.exchange)
+        connector = self._connectors.get(instrument.exchange) or self._connectors.get(
+            self._account_manager.account_of(instrument.exchange)
+        )
         if connector is None:
             return
         if not isinstance(connector, IMarketDataSink):
@@ -1626,17 +1786,18 @@ class ProcessingManager(IProcessingManager):
         # snapshot correction, firing nothing strategy-side). BalanceUpdateEvent
         # deliberately fires NO callback: balances are read via ctx.
         if isinstance(event, OrderEvent):
-            # Cancel/update rejections are dangerous-but-recoverable (order still alive at the
-            # venue): surface loudly here so they aren't lost if the strategy ignores them.
+            # Cancel/update rejections are dangerous-but-recoverable: the local order keeps its
+            # prior state, which is NOT the same as the venue still holding it — the reconciler
+            # probes for the truth. Surface loudly so they aren't lost if the strategy ignores them.
             if result.order_change is OrderChange.CANCEL_REJECTED and isinstance(event, OrderCancelRejectedEvent):
                 logger.warning(
                     f"[{event.client_order_id}] cancel rejected by venue: {event.reason}; "
-                    f"order is STILL ALIVE at the venue"
+                    f"keeping its prior status while the venue is asked for its real one"
                 )
             elif result.order_change is OrderChange.UPDATE_REJECTED and isinstance(event, OrderUpdateRejectedEvent):
                 logger.warning(
                     f"[{event.client_order_id}] update rejected by venue: {event.reason}; "
-                    f"order is STILL ALIVE with prior parameters"
+                    f"keeping its prior parameters while the venue is asked for its real status"
                 )
             if result.order is not None and result.order_change is not None:
                 self._safe_call(self._strategy.on_order, result.order, result.order_change)

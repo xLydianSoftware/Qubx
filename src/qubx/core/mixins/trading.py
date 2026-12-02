@@ -12,6 +12,7 @@ from qubx.core.basics import (
     OrderSide,
     OrderStatus,
     OrderType,
+    WalletMove,
     resolve_reduce_only,
 )
 from qubx.core.connector import IConnector
@@ -200,7 +201,8 @@ class TradingManager(ITradingManager):
             status=OrderStatus.SUBMITTED,
             time_in_force=time_in_force,
             reduce_only=bool(resolve_reduce_only(options)),
-            post_only=bool(options.get("post_only", False)),
+            # GTX is post-only on the wire (prepare_ccxt_order_payload); keep the record in step
+            post_only=bool(options.get("post_only", False)) or str(time_in_force).upper() == "GTX",
             options=options,
         )
 
@@ -301,7 +303,7 @@ class TradingManager(ITradingManager):
         position = self._account_manager.get_position(instrument)
         quantity = position.quantity if position is not None else 0.0
 
-        if quantity == 0:
+        if position is None or not position.is_open():
             logger.debug(f"[<g>{instrument.symbol}</g>] :: Position already closed or zero size")
             return
 
@@ -496,7 +498,9 @@ class TradingManager(ITradingManager):
         return self._client_id_store.generate_id(self._context, symbol)
 
     def exchanges(self) -> list[str]:
-        return list(self._exchange_to_connector.keys())
+        # - the accounts: a market traded on another market's account may have its own connector
+        #   (paper, simulation) but is not an exchange of its own
+        return [ex for ex in self._exchange_to_connector if self._account_manager.account_of(ex) == ex]
 
     def _is_position_reducing(self, instrument: Instrument, amount: float) -> bool:
         current_position = self._account_manager.get_position(instrument)
@@ -513,14 +517,26 @@ class TradingManager(ITradingManager):
         if instrument.min_notional > 0 and (quote := self._context.quote(instrument)) is not None:
             min_size_based_on_notional = instrument.min_notional / (quote.mid_price() * instrument.quantity_multiplier)
 
-        return (
-            instrument.lot_size
-            if amount is not None and self._is_position_reducing(instrument, amount)
-            else max(min_size_based_on_notional, instrument.min_size)
-        )
+        # - a derivative closes reduce-only, exempt from min notional; a spot sell is not
+        if (
+            amount is not None
+            and not instrument.min_notional_on_reduce
+            and self._is_position_reducing(instrument, amount)
+        ):
+            return instrument.lot_size
+        return max(min_size_based_on_notional, instrument.min_size)
 
     def _adjust_size(self, instrument: Instrument, amount: float) -> float:
         abs_amount = abs(amount)
+        if self._is_position_reducing(instrument, amount):
+            # - a reduce never rounds up past what one order can take of the holding: the dust left
+            #   (a base-asset fee, a tail below min notional) is a balance, not a position
+            quote = self._context.quote(instrument)
+            position = self._account_manager.get_position(instrument)
+            held = abs(instrument.tradeable_size(position.quantity, quote.mid_price() if quote is not None else None))
+            if held == 0:
+                raise InvalidOrderSize(f"[{instrument.symbol}] only dust held, nothing to reduce")
+            abs_amount = min(abs_amount, held)
         size_adj = instrument.round_size_down(abs_amount)
         min_size = self._get_min_size(instrument, amount)
 
@@ -555,10 +571,41 @@ class TradingManager(ITradingManager):
             return f"stop_{stp_type}"
         return "limit"
 
+    def convert_currency(
+        self,
+        exchange: str,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        *,
+        limit_price: float | None = None,
+        max_slippage_bps: float = 10.0,
+    ) -> str:
+        self._ensure_writable()
+        return self._get_connector(exchange).convert_currency(
+            from_currency, to_currency, amount, limit_price=limit_price, max_slippage_bps=max_slippage_bps
+        )
+
+    def wallet_moves(self, exchange: str) -> list[WalletMove]:
+        return self._get_connector(exchange).wallet_moves()
+
+    def move_funds(self, exchange: str, currency: str | None, src: str, dst: str, amount: float | None = None) -> str:
+        self._ensure_writable()
+        return self._get_connector(exchange).move_funds(currency, src, dst, amount)
+
+    def debt_repayments(self, exchange: str) -> list[str]:
+        return self._get_connector(exchange).debt_repayments()
+
+    def repay_debt(self, exchange: str, currency: str, amount: float | None = None) -> str:
+        self._ensure_writable()
+        return self._get_connector(exchange).repay_debt(currency, amount)
+
     def _get_connector(self, exchange: str) -> IConnector:
         # Connectors are keyed by the canonical exchange (the runner canonicalizes
-        # venue names like BINANCE.PM at the config boundary), so instrument.exchange
-        # always hits directly.
+        # venue names like BINANCE.PM at the config boundary).
         if exchange in self._exchange_to_connector:
             return self._exchange_to_connector[exchange]
+        # - a market traded on another market's account (BINANCE spot on a BINANCE.PM account)
+        if (account := self._account_manager.account_of(exchange)) in self._exchange_to_connector:
+            return self._exchange_to_connector[account]
         raise ValueError(f"Connector for exchange {exchange} not found")

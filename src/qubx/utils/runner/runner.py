@@ -27,6 +27,7 @@ from qubx.connectors.plugin import BuildContext, ConnectorBuildContext
 from qubx.connectors.registry import ConnectorRegistry
 from qubx.core.account_manager import AccountManager, AccountManagerConfig, SimulatedAccountManager
 from qubx.core.basics import (
+    DEFAULT_MAINTENANCE_MARGIN,
     Balance,
     CtrlChannel,
     Instrument,
@@ -344,6 +345,7 @@ def run_strategy(
             live_time_provider=_live_time_provider,
             account_manager=account_manager,
             enable_funding=config.live.warmup.enable_funding if config.live.warmup else False,
+            maint_margin_rate=config.live.account_manager.maint_margin_rate,
             aux_configs=aux_configs,
         )
     except KeyboardInterrupt:
@@ -386,16 +388,6 @@ def _infer_restorer_from_logger(logging_config: LoggingConfig, strategy_name: st
                 "strategy_name": strategy_name,
                 "postgres_uri": args.get("postgres_uri", "postgresql://localhost:5432/qubx_logs"),
                 "table_prefix": args.get("table_prefix", "qubx_logs"),
-            },
-        )
-    elif logger_type == "MongoDBLogsWriter":
-        return RestorerConfig(
-            type="MongoDBStateRestorer",
-            parameters={
-                "strategy_name": strategy_name,
-                "mongo_uri": args.get("mongo_uri", "mongodb://localhost:27017/"),
-                "db_name": args.get("db_name", "default_logs_db"),
-                "collection_name_prefix": args.get("collection_name_prefix", "qubx_logs"),
             },
         )
     elif logger_type == "CsvFileLogsWriter":
@@ -524,6 +516,9 @@ def create_strategy_context(
     _exchange_to_data_provider = {}
     _connectors: dict[str, IConnector] = {}
     _base_currencies: dict[str, str] = {}
+    # - account -> the markets it trades, for accounts trading more than their own
+    _account_markets: dict[str, tuple[str, ...]] = {}
+    _ignore_assets: dict[str, tuple[str, ...]] = {}
     _instruments = []
 
     for venue_name, exchange_config in config.live.exchanges.items():
@@ -545,7 +540,17 @@ def create_strategy_context(
         except KeyError:
             _venue_api_key = None
         rate_limiter = _rl_manager.get_or_create(venue_name, exchange_config.connector, api_key=_venue_api_key)
-        _exchange_to_tcc[exchange_name] = (tcc := _create_tcc(exchange_name, venue_name, account_manager))
+        _commissions = exchange_config.paper.commissions if paper and exchange_config.paper else None
+        _exchange_to_tcc[exchange_name] = (tcc := _create_tcc(exchange_name, venue_name, account_manager, _commissions))
+        markets = _account_markets_of(venue_name, exchange_name, exchange_config)
+        ignore_assets = _ignore_assets_of(venue_name, exchange_config, markets)
+        if ignore_assets:
+            _ignore_assets[exchange_name] = ignore_assets
+        if len(markets) > 1:
+            # - one venue account trading several markets: one AccountState; each market keeps its fees
+            _account_markets[exchange_name] = markets
+            for market in markets[1:]:
+                _exchange_to_tcc[market] = _create_tcc(market, venue_name, account_manager, _commissions)
         # Both paper and live use a REAL market-data provider (live quotes/OHLC); only paper's
         # *execution* is simulated. The data provider may come from a different source than the
         # connector (e.g. an xdata data service + a venue connector) — it is resolved by the
@@ -569,13 +574,23 @@ def create_strategy_context(
             _connectors[exchange_name] = _create_paper_connector(
                 exchange_name, time_provider=_time, channel=_chan, tcc=tcc
             )
+            # - each further market simulates its own execution and fees, booked into the account
+            for market in markets[1:]:
+                _connectors[market] = _create_paper_connector(
+                    market, time_provider=_time, channel=_chan, tcc=_exchange_to_tcc[market]
+                )
         else:
             if _rl_manager.is_enabled and rate_limiter is None:
                 logger.warning(
                     f"[{venue_name}] connector '{exchange_config.connector}' declares no rate limits — "
                     "venue calls are unthrottled (add rate_limits() to the plugin)."
                 )
-            _conn_ctx = ConnectorBuildContext(**vars(_base_ctx), data_provider=_data_provider)
+            _conn_ctx = ConnectorBuildContext(
+                **vars(_base_ctx),
+                data_provider=_data_provider,
+                markets=markets,
+                ignore_assets=ignore_assets,
+            )
             _connectors[exchange_name] = ConnectorRegistry.get_connector(exchange_config.connector.lower(), _conn_ctx)
         _instruments.extend(_create_instruments_for_exchange(exchange_name, exchange_config))
         _base_currencies[exchange_name] = _resolve_base_currency(
@@ -614,6 +629,9 @@ def create_strategy_context(
 
     # - central account manager: paper uses SimulatedAccountManager (synchronous execution, no ticks).
     #   NB: the `account_manager` function param is the credentials manager — keep them distinct (`_am`).
+    _configured = {canonical_exchange(venue) for venue in config.live.exchanges}
+    if clash := {m for markets in _account_markets.values() for m in markets[1:]} & _configured:
+        raise ValueError(f"market(s) {sorted(clash)} are traded on another account and also configured on their own")
     _am_cls = SimulatedAccountManager if paper else AccountManager
     _am = _am_cls(
         connectors=_connectors,
@@ -623,13 +641,16 @@ def create_strategy_context(
         account_id=stg_name,
         tcc=_exchange_to_tcc,
         default_instrument_leverage=config.live.default_instrument_leverage,
+        account_markets=_account_markets,
+        ignore_assets=_ignore_assets,
     )
     # Paper seeds the configured initial capital per exchange (no venue to query); live seeds
     # nothing here — balances/positions come from the venue snapshot. Restored state (positions
     # + balances persisted across restarts) is injected into the AM for both modes.
     if paper:
-        for venue_name in config.live.exchanges:
-            _seed_paper_capital(_am, canonical_exchange(venue_name), venue_name, account_manager)
+        for venue_name, exchange_config in config.live.exchanges.items():
+            _capital = exchange_config.paper.capital if exchange_config.paper else None
+            _seed_paper_capital(_am, canonical_exchange(venue_name), venue_name, account_manager, _capital)
     if restored_state is not None:
         _inject_restored_state(_am, restored_state)
 
@@ -663,6 +684,7 @@ def create_strategy_context(
         data_providers=list(_exchange_to_data_provider.values()),
         account_manager=_am,
         scheduler=_sched,
+        channel=_chan,
         time_provider=_time,
         instruments=_instruments,
         logging=_logging,
@@ -753,14 +775,44 @@ def _setup_strategy_logging(
 
 
 def _create_tcc(
-    exchange_name: str, venue_name: str, account_manager: AccountConfigurationManager
+    exchange_name: str,
+    venue_name: str,
+    account_manager: AccountConfigurationManager,
+    commissions: str | None = None,
 ) -> TransactionCostsCalculator:
     # Settings (commission tier) live under the configured venue name (e.g. BINANCE.PM);
     # the fee schedule is looked up by the canonical exchange whose instruments are traded.
-    settings = account_manager.get_exchange_settings(venue_name)
-    tcc = lookup.find_fees(exchange_name, settings.commissions)
+    # - a tier passed in (the config's paper block) wins over the accounts file
+    if commissions is None:
+        commissions = account_manager.get_exchange_settings(venue_name).commissions
+    tcc = lookup.find_fees(exchange_name, commissions)
     assert tcc is not None, f"Can't find fees calculator for {exchange_name} exchange"
     return tcc
+
+
+def _account_markets_of(venue_name: str, account: str, exchange_config: ExchangeConfig) -> tuple[str, ...]:
+    """The markets an account trades, its own first: ``ExchangeConfig.markets``, checked against
+    what the venue allows (``ExchangePlugin.extra_markets``), else only its own."""
+    if not exchange_config.markets:
+        return (account,)
+    markets = tuple(dict.fromkeys(m.upper() for m in exchange_config.markets))
+    if account not in markets:
+        raise ValueError(f"{venue_name}: markets {list(markets)} must include the account's own market {account}")
+    extra = tuple(m for m in markets if m != account)
+    allowed = ConnectorRegistry.get_plugin(exchange_config.connector).extra_markets(venue_name)
+    if refused := [m for m in extra if m not in allowed]:
+        raise ValueError(f"{venue_name}: cannot trade {refused} (allowed besides {account}: {list(allowed) or 'none'})")
+    return (account, *extra)
+
+
+def _ignore_assets_of(venue_name: str, exchange_config: ExchangeConfig, markets: tuple[str, ...]) -> tuple[str, ...]:
+    """``ExchangeConfig.ignore_assets``, upper-cased: coins of an account's further (spot) markets, so only an
+    account that trades one may set it."""
+    if not exchange_config.ignore_assets:
+        return ()
+    if len(markets) < 2:
+        raise ValueError(f"{venue_name}: ignore_assets needs an account that also trades a spot market (markets)")
+    return tuple(dict.fromkeys(a.upper() for a in exchange_config.ignore_assets))
 
 
 def _resolve_base_currency(
@@ -815,16 +867,20 @@ def _seed_paper_capital(
     exchange_name: str,
     venue_name: str,
     credentials_manager: AccountConfigurationManager,
+    capital: float | None = None,
 ) -> None:
-    """Seed the per-exchange account state with the configured initial capital (paper mode).
+    """
+    Seed the per-exchange account state with the paper starting capital.
 
-    The base currency comes from the AM's state — already resolved from config at
-    construction — so seeding can't drift from the AM's own base-currency view.
-    ``exchange_name`` is the canonical AM state key; ``venue_name`` is the configured
-    name the settings (initial capital) live under.
+    ``capital`` (the config's paper block) wins; without it the accounts file's
+    ``initial_capital`` is used. The base currency comes from the AM's state — already
+    resolved from config at construction — so seeding can't drift from the AM's own
+    base-currency view. ``exchange_name`` is the canonical AM state key; ``venue_name``
+    is the configured name the accounts-file settings live under.
     """
     base_currency = account_manager.get_base_currency(exchange_name)
-    capital = credentials_manager.get_exchange_settings(venue_name).initial_capital
+    if capital is None:
+        capital = credentials_manager.get_exchange_settings(venue_name).initial_capital
     account_manager.seed_balance(
         exchange_name,
         Balance(exchange=exchange_name, currency=base_currency, total=capital, free=capital, locked=0.0),
@@ -1000,6 +1056,7 @@ def _run_warmup(
     live_time_provider,
     account_manager: AccountConfigurationManager | None = None,
     enable_funding: bool = False,
+    maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN,
     aux_configs: list[StorageConfig] | None = None,
     trading_sessions_time: str | None = None,
 ) -> None:
@@ -1064,20 +1121,25 @@ def _run_warmup(
     logger.info(f"<yellow>Running warmup from {warmup_start_time} to {current_time}</yellow>")
     try:
         ctx.initializer.simulation = True
+        # - accounts trading several markets warm up the same way
+        _accounts = ctx.account.get_account_markets() if isinstance(ctx.account, AccountManager) else {}
+        _warmup_setup = SimulationSetup(
+            setup_type=SetupTypes.STRATEGY,
+            name=ctx.strategy_name,
+            generator=ctx.strategy,
+            tracker=None,
+            instruments=instruments,
+            # ctx.exchanges are already canonical (the runner canonicalizes at the config boundary)
+            exchanges=[m for ex in ctx.exchanges for m in _accounts.get(ex, (ex,))],
+            capital=ctx.account.get_total_capital(),
+            base_currency=ctx.account.get_base_currency(),
+            commissions=None,  # TODO: get commissions from somewhere
+            enable_funding=enable_funding,
+            maint_margin_rate=maint_margin_rate,
+        )
+        _warmup_setup.set_accounts(_accounts)
         warmup_runner = SimulationRunner(
-            setup=SimulationSetup(
-                setup_type=SetupTypes.STRATEGY,
-                name=ctx.strategy_name,
-                generator=ctx.strategy,
-                tracker=None,
-                instruments=instruments,
-                # ctx.exchanges are already canonical (the runner canonicalizes at the config boundary)
-                exchanges=list(ctx.exchanges),
-                capital=ctx.account.get_total_capital(),
-                base_currency=ctx.account.get_base_currency(),
-                commissions=None,  # TODO: get commissions from somewhere
-                enable_funding=enable_funding,
-            ),
+            setup=_warmup_setup,
             data_config=recognize_simulation_data_config(
                 data_storage=_warmup_data_storage,
                 custom_data=_warmup_custom_data,
@@ -1220,6 +1282,12 @@ def _build_sim_params(
         "enable_inmemory_emitter": sim.enable_inmemory_emitter,
     }
 
+    # - the simulation's own rate wins, else the live account's, so a backtest margins like the bot
+    if sim.maint_margin_rate is not None:
+        sim_params["maint_margin_rate"] = sim.maint_margin_rate
+    elif cfg.live is not None:
+        sim_params["maint_margin_rate"] = cfg.live.account_manager.maint_margin_rate
+
     if sim.base_currency is not None:
         sim_params["base_currency"] = sim.base_currency
     if sim.debug is not None:
@@ -1234,6 +1302,8 @@ def _build_sim_params(
         sim_params["prefetch_config"] = sim.prefetch
     if sim.trading_session is not None:
         sim_params["trading_sessions_time"] = sim.trading_session
+    if sim.accounts:
+        sim_params["accounts"] = sim.accounts
 
     # - resolve aux_data
     aux_configs = resolve_aux_config(cfg.aux, getattr(sim, "aux", None))

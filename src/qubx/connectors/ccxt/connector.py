@@ -27,12 +27,15 @@ and its "Rejection boundary" subsection):
 """
 
 import asyncio
+import hashlib
 import math
+import re
 import threading
 import time
+import uuid
 from asyncio.exceptions import CancelledError
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import ccxt
@@ -43,8 +46,10 @@ from ccxt import AuthenticationError, ExchangeClosedByUser, ExchangeError, Excha
 from qubx import connector_logger, logger
 from qubx.core.basics import (
     FRAMEWORK_CID_PREFIX,
+    OPTION_REPRICE_IF_CROSSING,
     Balance,
     CtrlChannel,
+    CurrencyConversion,
     Deal,
     Instrument,
     Order,
@@ -52,6 +57,9 @@ from qubx.core.basics import (
     OrderStatus,
     OrderType,
     Position,
+    RejectCause,
+    VenueSettingsUpdate,
+    create_venue_settings_event,
     dt_64,
     resolve_reduce_only,
 )
@@ -61,6 +69,7 @@ from qubx.core.events import (
     AccountSnapshot,
     AccountSnapshotEvent,
     BalanceUpdateEvent,
+    CurrencyConversionEvent,
     DealEvent,
     FundingPaymentEvent,
     OrderAcceptedEvent,
@@ -82,18 +91,22 @@ from qubx.utils.time import to_timedelta
 
 from .exceptions import CcxtSymbolNotRecognized
 from .exchange_manager import ExchangeManager
+from .replace import Replacement
 from .utils import (
+    FRAMEWORK_ONLY_OPTIONS,
     ccxt_convert_balance,
     ccxt_convert_deal_info,
     ccxt_convert_order_info,
     ccxt_convert_positions,
     ccxt_extract_deals_from_exec,
     ccxt_extract_leverage_settings,
+    ccxt_extract_margin_modes,
     ccxt_find_instrument,
     info_float,
     instrument_to_ccxt_symbol,
     normalize_margin_mode,
     prepare_ccxt_order_payload,
+    reject_cause_of,
 )
 
 # Venue-verdict exceptions: every one of these is the venue refusing the order,
@@ -107,16 +120,73 @@ LEVERAGE_REFRESH_INTERVAL_S = 3600.0
 # Default bound for the synchronous venue calls below. An unbounded wait on the exchange
 # loop from the strategy/account thread is the deadlock this connector must never allow.
 DEFAULT_VENUE_CALL_TIMEOUT_SECONDS = 15.0
+# Enforces Binance's newClientOrderId rule; ids already inside it pass through untouched.
+_CID_ILLEGAL_RE = re.compile(r"[^.A-Za-z0-9:/_-]")
+_CID_MAX_LEN = 36
+_CID_DIGEST_LEN = 8
+
+
+def with_framework_prefix(suggested: str) -> str:
+    return suggested if suggested.startswith(FRAMEWORK_CID_PREFIX) else FRAMEWORK_CID_PREFIX + suggested
+
+
+def conforming_client_id(cid: str) -> str:
+    """Map a prefixed cid into ``[.A-Za-z0-9:/_-]{1,36}``, deterministically.
+
+    The symbol part is stripped of illegal chars, trimmed and suffixed with a digest of the
+    original (distinct symbols stay distinct); the ``_<counter>`` tail is kept whole.
+    """
+    if len(cid) <= _CID_MAX_LEN and not _CID_ILLEGAL_RE.search(cid):
+        return cid
+    body = cid[len(FRAMEWORK_CID_PREFIX) :]
+    symbol, sep, tail = body.rpartition("_")
+    if not sep or _CID_ILLEGAL_RE.search(tail):
+        symbol, tail = body, ""
+    else:
+        tail = sep + tail
+    room = _CID_MAX_LEN - len(FRAMEWORK_CID_PREFIX) - len(tail) - _CID_DIGEST_LEN
+    if room < 0:
+        return FRAMEWORK_CID_PREFIX + _digest(body)[: _CID_MAX_LEN - len(FRAMEWORK_CID_PREFIX)]
+    return f"{FRAMEWORK_CID_PREFIX}{_CID_ILLEGAL_RE.sub('', symbol)[:room]}{_digest(symbol)[:_CID_DIGEST_LEN]}{tail}"
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha1(text.encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
 class _LeverageInfo:
-    """One symbol's venue leverage state, in whole numbers as the venue reports and
-    accepts them. Either field is None when that read failed or the venue does not
-    report it."""
+    """One symbol's venue leverage state. Any field is None when that read failed or the
+    venue does not report it.
 
-    configured: int | None
+    Leverages are whole numbers wherever the venue reports them so — the wire takes an
+    integer — but a venue that publishes a fractional configured leverage keeps it, since
+    rounding it down would pick too generous a notional tier.
+    """
+
+    configured: float | None
     maximum: int | None
+    max_notional: float | None = None
+    margin_mode: str | None = None
+
+
+@dataclass(frozen=True)
+class _ReplaceRequest:
+    """An amend to run as cancel + recreate, read off the Order synchronously in update_order."""
+
+    instrument: Instrument
+    client_order_id: str | None
+    venue_order_id: str | None
+    side: str
+    order_type: str
+    time_in_force: str
+    post_only: bool
+    reduce_only: bool
+    price: float | None
+    total: float
+    local_filled: float
+    requested_price: float | None
+    requested_total: float | None
 
 
 _VENUE_VERDICT_ERRORS: tuple[type[Exception], ...] = (
@@ -144,6 +214,20 @@ _ORDER_RATE_LIMIT_ERRORS: tuple[type[Exception], ...] = (ccxt.RateLimitExceeded,
 # the order is left inflight for AM to reconcile, never terminal-rejected.
 
 
+@dataclass(frozen=True)
+class VenueFigures:
+    """Account-level figures a connector reads off its raw balance payload. None = the
+    venue did not report it (AM derives that metric)."""
+
+    equity: float | None = None
+    available_margin: float | None = None
+    margin_ratio: float | None = None
+    withdrawable: float | None = None
+    total_maint_margin: float | None = None
+    total_initial_margin: float | None = None
+    collateral_equity: float | None = None
+
+
 class CcxtConnector(ChannelEmitter):
     """IConnector implementation backed by a CCXT exchange (write side).
 
@@ -158,6 +242,9 @@ class CcxtConnector(ChannelEmitter):
     # FRAMEWORK_CID_PREFIX (OKX bans "_") overrides this with the prefix its
     # make_client_id actually produces, so producer and classifier can never drift.
     cid_framework_prefix: str = FRAMEWORK_CID_PREFIX
+
+    # Markets an account of this venue can trade besides its own (ExchangePlugin.extra_markets).
+    EXTRA_MARKETS: tuple[str, ...] = ()
 
     # Whether the venue's ACCOUNT_UPDATE `a.B[].wb` is the ACCOUNT wallet balance.
     # True on plain UM/CM, where the futures wallet is the account. False on venues
@@ -205,6 +292,8 @@ class CcxtConnector(ChannelEmitter):
         self._leverage_future: Any = None
         # - venue leverage state per ccxt symbol, refreshed by _leverage_poll_loop
         self._leverage_cache: dict[str, _LeverageInfo] = {}
+        # - client id -> its amend-by-cancel+recreate record (see replace.py); touched on the loop only
+        self._replacements: dict[str, Replacement] = {}
 
         # Re-subscribe the account WS stream + resync against venue truth after the
         # ExchangeManager swaps in a fresh exchange (the running _subscribe_executions
@@ -272,17 +361,21 @@ class CcxtConnector(ChannelEmitter):
         if rate_limiter is not None:
             await rate_limiter.acquire(endpoint)
 
-    def _report_order_limit_hit(self, error: Exception) -> None:
-        """Close the orders gate when the venue itself reports an order-budget breach.
+    def _report_order_limit_hit(self, error: Exception, pool_name: str = "orders") -> None:
+        """Close ``pool_name``'s gate when the venue itself reports a budget breach.
 
         A no-op for every other error. Without it the pool is proactive-model-only, so it never
         sees the budget another actor on the same account (manual trading, a second bot) spends.
+
+        ``pool_name`` must be the one the refused endpoint is billed against — closing ``orders``
+        for a set_leverage breach would stop trading over a budget orders never spent. An
+        undefined name is a no-op in the limiter.
         """
         rate_limiter = self._em.rate_limiter
         if rate_limiter is None or not isinstance(error, _ORDER_RATE_LIMIT_ERRORS):
             return
         # pool_name, never endpoint= — the latter closes every pool in the endpoint's cost list
-        rate_limiter.report_limit_hit(pool_name="orders", reason=f"venue order rate limit: {error}")
+        rate_limiter.report_limit_hit(pool_name=pool_name, reason=f"venue rate limit on {pool_name}: {error}")
 
     # ------------------------------------------------------------------ #
     # Write side — submit
@@ -303,6 +396,8 @@ class CcxtConnector(ChannelEmitter):
 
         options = request.options or {}
         reduce_only = bool(resolve_reduce_only(options))
+        post_only = bool(options.get("post_only", False))
+        reprice_if_crossing = bool(options.get(OPTION_REPRICE_IF_CROSSING, False))
 
         # Quote lookup is the connector's only READ dependency; payload build raises
         # framework-side rejections (no quote, below min-notional, missing price).
@@ -317,13 +412,18 @@ class CcxtConnector(ChannelEmitter):
             time_in_force=request.time_in_force,
             quote=quote,
             reduce_only=reduce_only,
+            post_only=post_only,
+            reprice_if_crossing=reprice_if_crossing,
         )
         # Forward any remaining venue-specific options ccxt understands (e.g.
         # lighter_* indices) without clobbering what the payload builder set.
         for k, v in options.items():
-            if k in ("reduceOnly", "reduce_only"):
+            if k in FRAMEWORK_ONLY_OPTIONS:
                 continue
             payload["params"].setdefault(k, v)
+        if instrument.is_spot():
+            # - spot has no reduce-only (Binance PM margin rejects it); executors may still set it
+            payload["params"].pop("reduceOnly", None)
 
         self._spawn(self._submit_async(instrument, request.client_id, payload))
 
@@ -380,6 +480,7 @@ class CcxtConnector(ChannelEmitter):
                 client_order_id=client_id,
                 reason=str(error),
                 code=type(error).__name__,
+                cause=reject_cause_of(error),
             )
         )
 
@@ -410,13 +511,24 @@ class CcxtConnector(ChannelEmitter):
         outcome (the cancel may still have landed), so the order is left inflight for
         AM to reconcile rather than terminal-rejected.
         """
+        if client_order_id is not None and (r := self._replacements.get(client_order_id)) is not None:
+            if r.in_flight:
+                # - the replace resolves it: no recreate, or a cancel of the recreated order
+                r.cancel_requested = True
+                return
+            if venue_order_id in r.superseded and r.current_vid is not None:
+                venue_order_id = r.current_vid
         try:
             # Outside _cancel_with_retry: one slot per operation, and its broad handlers would eat the timeout.
             await self._acquire_endpoint_budget("cancel_order")
             ok, response = await self._cancel_with_retry(client_order_id, venue_order_id, symbol, is_trigger)
         except RateLimitGateTimeout as e:
             self._emit_cancel_rejected(
-                client_order_id, venue_order_id, reason=f"rate limited: {e}", code="RateLimitGateTimeout"
+                client_order_id,
+                venue_order_id,
+                reason=f"rate limited: {e}",
+                code="RateLimitGateTimeout",
+                cause=reject_cause_of(e),
             )
             return
         except ccxt.NetworkError as e:
@@ -441,6 +553,7 @@ class CcxtConnector(ChannelEmitter):
         venue_order_id: str | None,
         reason: str | None = None,
         code: str | None = None,
+        cause: RejectCause = RejectCause.UNKNOWN,
     ) -> None:
         # Carry both ids: AM's reject handler resolves the order by cid first, then venue id,
         # so the order can revert out of PENDING_CANCEL regardless of which id the caller had.
@@ -451,6 +564,7 @@ class CcxtConnector(ChannelEmitter):
                 venue_order_id=venue_order_id,
                 reason=reason or f"venue rejected cancel for {venue_order_id or client_order_id}",
                 code=code,
+                cause=cause,
             )
         )
 
@@ -634,6 +748,35 @@ class CcxtConnector(ChannelEmitter):
                 f"update_order for {order.client_order_id}: effective amend amount "
                 f"{wire_amount} <= 0 (total {total}, filled {order.filled_quantity})"
             )
+        if not self._amends_in_place(order.instrument):
+            if not self._replaces_with_same_client_id:
+                # - no in-place amend and no verified emulation: refuse without touching the order
+                self._emit_update_rejected(
+                    order.client_order_id,
+                    order.venue_order_id,
+                    ccxt.NotSupported(f"{self.exchange_name} cannot amend {order.instrument.symbol} orders"),
+                )
+                return
+            self._spawn(
+                self._replace_async(
+                    _ReplaceRequest(
+                        instrument=order.instrument,
+                        client_order_id=order.client_order_id,
+                        venue_order_id=order.venue_order_id,
+                        side=order.side,
+                        order_type=str(order.type),
+                        time_in_force=order.time_in_force,
+                        post_only=order.post_only or str(order.time_in_force).upper() == "GTX",
+                        reduce_only=order.reduce_only,
+                        price=wire_price,
+                        total=total,
+                        local_filled=order.filled_quantity,
+                        requested_price=price,
+                        requested_total=quantity,
+                    )
+                )
+            )
+            return
         self._spawn(
             self._update_async(
                 order.client_order_id,
@@ -671,12 +814,7 @@ class CcxtConnector(ChannelEmitter):
         vid = venue_order_id
         try:
             await self._acquire_endpoint_budget("edit_order")
-            if self._em.exchange.has.get("editOrder", False):
-                r = await self._edit_order_direct(
-                    client_order_id, vid, symbol, side, order_type, wire_price, wire_amount
-                )
-            else:
-                r = await self._update_via_cancel_recreate(client_order_id, venue_order_id, wire_price, wire_amount)
+            r = await self._edit_order_direct(client_order_id, vid, symbol, side, order_type, wire_price, wire_amount)
         except RateLimitGateTimeout as e:
             self._emit_update_rejected(client_order_id, venue_order_id, e)
             return
@@ -750,18 +888,202 @@ class CcxtConnector(ChannelEmitter):
             params={},
         )
 
-    async def _update_via_cancel_recreate(
-        self, client_order_id: str | None, venue_order_id: str | None, price: float | None, quantity: float | None
-    ) -> dict[str, Any] | None:
-        # Raise BEFORE cancelling: cancelling first and then failing to recreate would leave
-        # the order DEAD at the venue while the strategy is told only "update rejected, order
-        # still alive". The AM now passes the whole Order, so wiring a real cancel+recreate
-        # (thread the order's side/type/tif + original price/qty) is straightforward — but it's
-        # deferred to the recreate follow-up. Until then, reject without touching the live order.
-        # TODO(account-mgmt): wire the recreate from the passed Order.
-        # TODO(account-mgmt): this path is itself a REPLACEMENT — when wired, size the recreate
-        # at total - filled, not the total-dialect `quantity` (wire_amount) it currently receives.
-        raise ccxt.NotSupported("cancel+recreate update is not yet wired for editOrder-less venues")
+    # - the venue lets a cancelled order's client id be reused by a new order (unique among OPEN
+    #   orders only), so an amend can be emulated as cancel + recreate; opt-in per venue, verified live
+    _replaces_with_same_client_id: bool = False
+
+    def _amends_in_place(self, instrument: Instrument) -> bool:
+        """True when the venue modifies an order of ``instrument`` in place; else ``update_order``
+        is emulated as cancel + recreate under the same client id (``_replace_async``)."""
+        return bool(self._em.exchange.has.get("editOrder", False))
+
+    async def _replace_async(self, req: "_ReplaceRequest") -> None:
+        """Amend as cancel + recreate, keeping the client id (see replace.py for the event rules).
+
+        The order stays live unless the cancel lands: any refusal before it is an update reject.
+        After it, the order is either recreated (OrderUpdatedEvent carrying the new venue id) or
+        it has ended (OrderCanceledEvent: nothing left to place, recreate refused, or the strategy
+        cancelled meanwhile). The recreate is sized from the cancel response's executed quantity,
+        the venue's final figure, not the local one, which may trail the fill stream.
+        """
+        cid, vid, instrument = req.client_order_id, req.venue_order_id, req.instrument
+        symbol = instrument_to_ccxt_symbol(instrument)
+        if vid is None:
+            self._emit_update_rejected(cid, vid, ccxt.NotSupported("order not acknowledged yet; amend after the ack"))
+            return
+        record = self._replacements.get(cid)
+        if record is not None and record.in_flight:
+            self._emit_update_rejected(cid, vid, ccxt.NotSupported("a replace of this order is already in flight"))
+            return
+        if record is not None and vid in record.superseded and record.current_vid is not None:
+            vid = record.current_vid
+        # - validate the replacement before touching the live order: a refusal now leaves it as is
+        try:
+            self._replacement_payload(req, req.total - req.local_filled)
+        except (InvalidOrderParameters, ccxt.BadRequest) as e:
+            self._emit_update_rejected(cid, vid, e)
+            return
+        if record is None:
+            record = self._replacements[cid] = Replacement(instrument=instrument, cancelling_vid=None)
+        record.begin(vid)
+
+        try:
+            await self._acquire_endpoint_budget("cancel_order")
+            ok, response = await self._cancel_with_retry(cid, vid, symbol)
+        except RateLimitGateTimeout as e:
+            self._end_replace(cid, record, vid, symbol)
+            self._emit_update_rejected(cid, vid, e)
+            return
+        except ccxt.NetworkError as e:
+            # - UNKNOWN whether the cancel landed: no recreate (two live orders would be worse than
+            #   none); stop filtering so the venue's own report of the old order gets through
+            self._end_replace(cid, record, vid, symbol)
+            logger.warning(f"[{self.exchange_name}] replace of {cid}: cancel outcome unknown ({e}); leaving inflight")
+            return
+        if ok is False:
+            self._end_replace(cid, record, vid, symbol)
+            self._emit_update_rejected(cid, vid, ccxt.OperationRejected("venue refused the cancel of the replace"))
+            return
+        if ok is None:
+            # - already gone (filled, or ended elsewhere): its terminal report is the truth, fetch it
+            self._end_replace(cid, record)
+            self._emit_update_rejected(cid, vid, ccxt.OrderNotFound("order no longer open; not replaced"))
+            self._spawn(self._order_status_async(cid, vid, symbol, instrument))
+            return
+
+        filled = float((response or {}).get("filled") or 0.0)
+        cost = float((response or {}).get("cost") or 0.0)
+        record.cancelled(vid, filled, cost)
+        remaining = req.total - record.filled_before
+        if record.cancel_requested:
+            self._finish_replace_as_cancel(cid, vid, record, "cancel requested during the replace")
+            return
+        try:
+            payload = self._replacement_payload(req, remaining)
+        except (InvalidOrderParameters, ccxt.BadRequest) as e:
+            self._finish_replace_as_cancel(cid, vid, record, f"remaining {remaining} not placeable: {e}")
+            return
+
+        try:
+            await self._acquire_endpoint_budget("create_order")
+            created = await self._em.exchange.create_order(**payload)
+        except (RateLimitGateTimeout, *_VENUE_VERDICT_ERRORS) as e:
+            # - verdicts first: rate-limit / maintenance are NetworkError subclasses (see _submit_async)
+            self._report_order_limit_hit(e)
+            self._finish_replace_as_cancel(cid, vid, record, f"recreate refused: {e}")
+            return
+        except ccxt.NetworkError as e:
+            logger.warning(f"[{self.exchange_name}] replace of {cid}: recreate outcome unknown ({e}); looking it up")
+            await self._resolve_unknown_recreate(req, vid, record)
+            return
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[{self.exchange_name}] replace of {cid}: unexpected recreate error {e!r}; looking it up")
+            await self._resolve_unknown_recreate(req, vid, record)
+            return
+        if created is None or created.get("id") is None:
+            await self._resolve_unknown_recreate(req, vid, record)
+            return
+        self._recreated(req, record, str(created["id"]))
+
+    def _replacement_payload(self, req: "_ReplaceRequest", amount: float) -> dict[str, Any]:
+        if amount <= 0:
+            raise InvalidOrderParameters(f"nothing left to place ({amount})")
+        quote = self._data_provider.get_quote(req.instrument)
+        price = req.price
+        if req.post_only and quote is not None and price is not None:
+            crosses = price >= quote.ask if req.side == "BUY" else price <= quote.bid
+            if crosses:
+                # - a post-only replacement at a crossing price would be refused AFTER the cancel
+                raise InvalidOrderParameters(f"post-only price {price} crosses the book ({quote.bid}/{quote.ask})")
+        payload = prepare_ccxt_order_payload(
+            instrument=req.instrument,
+            order_side=req.side,
+            order_type=req.order_type,
+            amount=amount,
+            price=price,
+            client_id=req.client_order_id,
+            time_in_force=req.time_in_force,
+            quote=quote,
+            reduce_only=req.reduce_only,
+            post_only=req.post_only,
+        )
+        if req.instrument.is_spot():
+            payload["params"].pop("reduceOnly", None)
+        return payload
+
+    def _recreated(self, req: "_ReplaceRequest", record: Replacement, new_vid: str) -> None:
+        record.recreated(new_vid)
+        logger.debug(f"[{self.exchange_name}] replace of {req.client_order_id}: now venue order {new_vid}")
+        self.send(
+            OrderUpdatedEvent(
+                instrument=None,
+                client_order_id=req.client_order_id,
+                venue_order_id=new_vid,
+                new_price=req.requested_price,
+                new_quantity=req.requested_total,
+            )
+        )
+        if record.cancel_requested:
+            self._spawn(self._cancel_async(req.client_order_id, new_vid, instrument_to_ccxt_symbol(req.instrument)))
+
+    async def _resolve_unknown_recreate(self, req: "_ReplaceRequest", old_vid: str, record: Replacement) -> None:
+        """The recreate may or may not have landed: look the client id up (the venue returns its
+        newest order) — a new venue id means it did, the cancelled one means it did not."""
+        cid = req.client_order_id
+        assert cid is not None
+        symbol = instrument_to_ccxt_symbol(req.instrument)
+        for attempt in range(3):
+            await asyncio.sleep(1.0 + attempt)
+            try:
+                raw = await self._em.exchange.fetch_order_with_client_order_id(cid, symbol)
+            except ccxt.OrderNotFound:
+                break
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[{self.exchange_name}] replace of {cid}: lookup failed ({e}); retrying")
+                continue
+            found = None if raw is None else raw.get("id")
+            if found is not None and str(found) != old_vid and str(found) not in record.superseded:
+                self._recreated(req, record, str(found))
+                self._handle_ws_order(raw)
+                return
+            break
+        else:
+            # - could not tell: stop filtering and leave the order to the reconciler
+            logger.error(
+                f"[{self.exchange_name}] replace of {cid}: recreate outcome still unknown; reconciler takes over"
+            )
+            # - a recreated order's venue id is unknown here: a pending cancel goes by client id
+            self._end_replace(cid, record, None, symbol)
+            return
+        self._finish_replace_as_cancel(cid, old_vid, record, "recreate did not land")
+
+    def _finish_replace_as_cancel(self, cid: str | None, vid: str, record: Replacement, why: str) -> None:
+        logger.warning(f"[{self.exchange_name}] replace of {cid} ended the order: {why}")
+        self._end_replace(cid, record)
+        self.send(OrderCanceledEvent(instrument=None, client_order_id=cid, venue_order_id=vid))
+
+    def _end_replace(
+        self, cid: str | None, record: Replacement, live_vid: str | None = None, symbol: str | None = None
+    ) -> None:
+        """Stop the replace. With ``symbol`` given the order may still be live at the venue (``live_vid``, or
+        unknown): a cancel the strategy asked for meanwhile, held back by the replace, is sent now."""
+        # - kept only while a live recreated order needs its reports rewritten
+        record.abandoned()
+        if cid is not None and (record.current_vid is None or not record.superseded):
+            self._replacements.pop(cid, None)
+        if symbol is not None and record.cancel_requested:
+            record.cancel_requested = False
+            self._spawn(self._cancel_async(cid, live_vid, symbol))
+
+    def _replaced_view(self, order: Order) -> Order | None:
+        """Route one venue report of an order through its replace record, if it has one."""
+        record = self._replacements.get(order.client_order_id) if order.client_order_id else None
+        if record is None:
+            return order
+        viewed = record.view(order)
+        if viewed is not None and record.is_done(viewed):
+            self._replacements.pop(order.client_order_id, None)
+        return viewed
 
     def _emit_update_rejected(self, client_order_id: str | None, venue_order_id: str | None, error: Exception) -> None:
         logger.warning(f"[{self.exchange_name}] Update for {client_order_id or venue_order_id} rejected: {error}")
@@ -772,6 +1094,7 @@ class CcxtConnector(ChannelEmitter):
                 venue_order_id=venue_order_id,
                 reason=str(error),
                 code=type(error).__name__,
+                cause=reject_cause_of(error),
             )
         )
 
@@ -779,16 +1102,13 @@ class CcxtConnector(ChannelEmitter):
     # Client id
     # ------------------------------------------------------------------ #
     def make_client_id(self, suggested: str) -> str:
-        """Return the framework client id, ensuring the ``FRAMEWORK_CID_PREFIX``.
+        """Return the framework client id: ``FRAMEWORK_CID_PREFIX`` enforced, then mapped into
+        Binance's charset/length (``conforming_client_id``).
 
-        ``classify_origin`` keys order-origin detection on the prefix, so the
-        connector guarantees it. The generic base impl only enforces the prefix;
-        venue-specific sanitization (OKX char set / length) is overridden in the
-        subclass.
+        ``classify_origin`` keys order-origin detection on the prefix, so the connector
+        guarantees it. Venues with stricter rules (OKX) override this.
         """
-        if suggested.startswith(FRAMEWORK_CID_PREFIX):
-            return suggested
-        return FRAMEWORK_CID_PREFIX + suggested
+        return conforming_client_id(with_framework_prefix(suggested))
 
     # ------------------------------------------------------------------ #
     # Leverage / margin
@@ -796,16 +1116,15 @@ class CcxtConnector(ChannelEmitter):
     def set_instrument_leverage(self, instrument: Instrument, leverage: float) -> None:
         """Request the configured leverage. Never blocks and never reports back.
 
-        Three things happen before anything reaches the venue, all off the cache the
-        poller keeps: the request is clamped to the venue maximum, skipped entirely when
-        the venue already has that value, and otherwise sent off-thread. A wide universe
-        called this once per instrument on the ProcessorThread and each round trip cost
-        ~1.2s; skipping the unchanged ones removes most calls outright, and the rest no
-        longer hold the caller.
+        Three things happen before anything reaches the venue, none of them blocking: the
+        request is clamped to the venue maximum, skipped entirely when the venue already has
+        that value, and otherwise sent off-thread. A wide universe called this once per
+        instrument on the ProcessorThread and each round trip cost ~1.2s; skipping the
+        unchanged ones removes most calls outright, and the rest no longer hold the caller.
 
-        With no cache entry (first tick after connect, or a venue whose meta read failed)
-        both checks are skipped and the request goes as asked — the venue still enforces
-        its own cap, and its refusal arrives as a VenueOperationError on on_error.
+        With no cap and no cache entry (first tick after connect, or a venue whose meta read
+        failed) both checks are skipped and the request goes as asked — the venue still
+        enforces its own cap, and its refusal arrives as a VenueOperationError on on_error.
         """
         symbol = instrument_to_ccxt_symbol(instrument)
         # - whole numbers throughout: the venue takes an integer (Binance answers a float
@@ -817,53 +1136,110 @@ class CcxtConnector(ChannelEmitter):
                 f"[{self.exchange_name}] {instrument.symbol}: leverage {leverage} is not a whole "
                 f"number; the venue takes integers, requesting {wanted}"
             )
+        # - through the getter, not the cache: a venue whose cap is not in _leverage_cache at all
+        #   (OKX reads it off the market metadata) must still clamp
+        maximum = self.get_max_instrument_leverage(instrument)
+        if maximum is not None and wanted > maximum:
+            logger.warning(
+                f"[{self.exchange_name}] {instrument.symbol}: leverage {wanted} exceeds the venue "
+                f"maximum {maximum}; requesting {maximum}"
+            )
+            wanted = int(maximum)
         cached = self._leverage_cache.get(symbol)
-        if cached is not None:
-            if cached.maximum is not None and wanted > cached.maximum:
-                logger.warning(
-                    f"[{self.exchange_name}] {instrument.symbol}: leverage {wanted} exceeds the venue "
-                    f"maximum {cached.maximum}; requesting {cached.maximum}"
-                )
-                wanted = cached.maximum
-            if cached.configured is not None and cached.configured == wanted:
-                logger.info(
-                    f"[{self.exchange_name}] {instrument.symbol}: venue already at leverage "
-                    f"{cached.configured}, not sending {wanted}"
-                )
-                return
+        if cached is not None and cached.configured is not None and cached.configured == wanted:
+            logger.info(
+                f"[{self.exchange_name}] {instrument.symbol}: venue already at leverage "
+                f"{cached.configured}, not sending {wanted}"
+            )
+            return
         logger.info(
             f"[{self.exchange_name}] {instrument.symbol}: sending leverage {wanted} "
-            f"(cached {cached.configured} / max {cached.maximum})"
+            f"(cached {cached.configured} / max {maximum})"
             if cached is not None
-            else f"[{self.exchange_name}] {instrument.symbol}: sending leverage {wanted} (no cache entry)"
+            else f"[{self.exchange_name}] {instrument.symbol}: sending leverage {wanted} (max {maximum})"
         )
         self._spawn(self._do_set_leverage(instrument, symbol, wanted))
+
+    def _report_leverage_failure(self, instrument: Instrument, leverage: int, error: Exception) -> None:
+        """The caller of set_instrument_leverage is long gone, so the verdict rides the channel."""
+        logger.error(f"[{self.exchange_name}] Failed to set leverage {leverage} for {instrument.symbol}: {error}")
+        self.channel.send(
+            create_error_event(
+                VenueOperationError(
+                    timestamp=self._time.time(),
+                    message=f"set leverage {leverage} for {instrument.symbol}",
+                    level=ErrorLevel.MEDIUM,
+                    error=error,
+                    operation="set_instrument_leverage",
+                    instrument=instrument,
+                )
+            )
+        )
 
     async def _do_set_leverage(self, instrument: Instrument, symbol: str, leverage: int) -> None:
         try:
             await self._acquire_endpoint_budget("set_leverage")
             await self._em.exchange.set_leverage(leverage, symbol)
+        except _ORDER_RATE_LIMIT_ERRORS as e:
+            # The write is fire-and-forget, so nothing re-sends a leverage that never landed.
+            # Retry once, but only where the gate paces it — a venue with no `leverage` pool would
+            # re-send instantly, and binance escalates bans for requests sent after a 429.
+            self._report_order_limit_hit(e, pool_name="leverage")
+            limiter = self._em.rate_limiter
+            if limiter is None or not limiter.is_gate_closed("leverage"):
+                self._report_leverage_failure(instrument, leverage, e)
+                return
+            logger.warning(f"[{self.exchange_name}] leverage {leverage} for {instrument.symbol} rate limited; retrying")
+            try:
+                await self._acquire_endpoint_budget("set_leverage")
+                await self._em.exchange.set_leverage(leverage, symbol)
+            except Exception as retry_error:  # noqa: BLE001 — report the retry's verdict, not the first
+                # the gate reopened while we waited; a second refusal must re-close it
+                self._report_order_limit_hit(retry_error, pool_name="leverage")
+                self._report_leverage_failure(instrument, leverage, retry_error)
+                return
         except Exception as e:  # noqa: BLE001 — the caller is long gone; report on the channel
-            logger.error(f"[{self.exchange_name}] Failed to set leverage {leverage} for {instrument.symbol}: {e}")
-            self.channel.send(
-                create_error_event(
-                    VenueOperationError(
-                        timestamp=self._time.time(),
-                        message=f"set leverage {leverage} for {instrument.symbol}",
-                        level=ErrorLevel.MEDIUM,
-                        error=e,
-                        operation="set_instrument_leverage",
-                        instrument=instrument,
-                    )
-                )
-            )
+            self._report_leverage_failure(instrument, leverage, e)
             return
         # - adopt what we just set, so the next call for the same value is skipped without
         #   waiting for the poller; the poller corrects it if the venue disagrees
+        # The cap belongs to the bracket we just left, so the new one is read here rather than
+        # carried or dropped: dropping left the position reading null for up to an hour, until
+        # the sweep — a snapshot only copies a cap across when the Differ flags that position
+        # for a size or margin change, which a leverage edit does not cause.
+        max_notional, margin_mode = await self._read_leverage_row(symbol)
+        # read after the await: an hourly sweep landing inside it must not be rolled back here
         cached = self._leverage_cache.get(symbol)
         self._leverage_cache[symbol] = _LeverageInfo(
-            configured=leverage, maximum=cached.maximum if cached is not None else None
+            configured=leverage,
+            maximum=cached.maximum if cached is not None else None,
+            max_notional=max_notional,
+            margin_mode=margin_mode or (cached.margin_mode if cached is not None else None),
         )
+        # the cache is private to the connector; the Position is what every reader sees, and
+        # only the snapshot writes it — so announce the ack rather than wait for one
+        self.channel.send(
+            create_venue_settings_event(
+                VenueSettingsUpdate(instrument, leverage=float(leverage), max_notional=max_notional)
+            )
+        )
+
+    async def _read_leverage_row(self, symbol: str) -> tuple[float | None, str | None]:
+        """One symbol's notional cap at its current leverage, and its margin mode, from symbolConfig.
+
+        The cap is None on any failure — and on a venue without the endpoint — which the AM reads
+        as "not known", clearing the stale value rather than keeping a cap from the wrong bracket.
+        """
+        if not self._em.exchange.has.get("fetchLeverages"):
+            return None, None
+        try:
+            rows = await self._em.exchange.fetch_leverages([symbol])
+        except Exception as e:  # noqa: BLE001 — the ack itself already landed
+            logger.warning(f"[{self.exchange_name}] cap read for {symbol} after the leverage ack: {e}")
+            return None, None
+        leverage_rows = list(rows.values()) if isinstance(rows, dict) else rows
+        settings = ccxt_extract_leverage_settings(leverage_rows)
+        return settings.get(symbol, (None, None))[1], ccxt_extract_margin_modes(leverage_rows).get(symbol)
 
     def _start_leverage_poller(self) -> None:
         if self._leverage_future is None or self._leverage_future.done():
@@ -881,9 +1257,12 @@ class CcxtConnector(ChannelEmitter):
                 remaining -= 60.0
 
     async def _refresh_leverage_cache(self) -> None:
-        """Two venue reads, both whole-universe: the configured leverage per symbol and
-        the leverage tiers. Either may be unsupported or fail — each is caught on its own
-        so one missing half does not blank the other.
+        """Two venue reads, both whole-universe: the symbolConfig row per symbol and the
+        leverage tiers. Either may be unsupported or fail — each is caught on its own so one
+        missing half does not blank the other.
+
+        symbolConfig carries the configured leverage AND the notional cap, both with no open
+        position required — which is what lets the cap be known for a flat instrument.
 
         The tier list is per-notional (Binance's brackets); the cached maximum is the
         largest of them, i.e. the cap at the smallest position. A request under that can
@@ -892,18 +1271,26 @@ class CcxtConnector(ChannelEmitter):
         """
         ex = self._em.exchange
         configured: dict[str, float] = {}
+        notionals: dict[str, float] = {}
         maxima: dict[str, float] = {}
+        modes: dict[str, str] = {}
+        configured_read = True
         # - annotated locals: ccxt's BASE Exchange declares both methods as an unconditional
         #   `raise NotSupported`, so their inferred return type is NoReturn. Only the venue
         #   subclasses return dicts, and `ex` is typed as the base. A venue without the
         #   override does raise, and the except below is what handles it.
         try:
             rows: dict[str, Any] = await ex.fetch_leverages()
-            for symbol, row in rows.items():
-                value = row.get("longLeverage") or row.get("leverage")
-                if value is not None:
-                    configured[symbol] = int(value)
+            leverage_rows = list(rows.values()) if isinstance(rows, dict) else rows
+            settings = ccxt_extract_leverage_settings(leverage_rows)
+            for symbol, (leverage, max_notional) in settings.items():
+                if leverage is not None:
+                    configured[symbol] = int(leverage)
+                if max_notional is not None:
+                    notionals[symbol] = max_notional
+            modes = ccxt_extract_margin_modes(leverage_rows)
         except Exception as e:  # noqa: BLE001
+            configured_read = False
             logger.debug(f"[{self.exchange_name}] configured-leverage read failed: {type(e).__name__}: {e}")
         try:
             tiers_by_symbol: dict[str, Any] = await ex.fetch_leverage_tiers()
@@ -914,15 +1301,213 @@ class CcxtConnector(ChannelEmitter):
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[{self.exchange_name}] leverage-tier read failed: {type(e).__name__}: {e}")
 
-        if not configured and not maxima:
+        if not configured and not maxima and not notionals:
             return
-        self._leverage_cache = {
-            symbol: _LeverageInfo(configured=configured.get(symbol), maximum=maxima.get(symbol))
-            for symbol in configured.keys() | maxima.keys()
+        # A configured value that moved since the last sweep is an EXTERNAL change (the venue UI,
+        # another client) — the ack path never sees it, so without this it would reach the
+        # Position only if a snapshot happened to carry it.
+        for symbol, value in configured.items():
+            held = self._leverage_cache.get(symbol)
+            if held is not None and held.configured is not None and held.configured != value:
+                # Announce every symbol the venue reports and let the AM filter: it drops a
+                # non-ack update for an instrument with no position. Resolving off the memo
+                # instead would silently skip a position restored at boot that this session has
+                # not traded — the memo is written only by the order/deal/funding paths — which
+                # is exactly the held instrument whose external change we need to deliver.
+                try:
+                    instrument = self._instrument_for_symbol(symbol)
+                except Exception:  # noqa: BLE001 — the venue does not know it either
+                    continue
+                self.channel.send(
+                    create_venue_settings_event(
+                        VenueSettingsUpdate(instrument, leverage=float(value), max_notional=notionals.get(symbol))
+                    )
+                )
+        rebuilt = {
+            symbol: _LeverageInfo(
+                configured=configured.get(symbol),
+                maximum=maxima.get(symbol),
+                max_notional=notionals.get(symbol),
+                margin_mode=modes.get(symbol),
+            )
+            for symbol in configured.keys() | maxima.keys() | notionals.keys() | modes.keys()
         }
+        if configured_read:
+            # rebuilt wholesale, so a symbol the venue stopped reporting leaves the cache with it
+            self._leverage_cache = rebuilt
+        else:
+            # The `configured` read failed (bybit has no fetch_leverages), so this sweep cannot
+            # speak for it: a wholesale rebuild would erase what the write path adopted and evict
+            # every symbol the tier read left out — on bybit, everything past its pagination cap.
+            # max_notional and margin_mode ride the same failed read, so they are preserved too.
+            for symbol, info in rebuilt.items():
+                held = self._leverage_cache.get(symbol)
+                self._leverage_cache[symbol] = (
+                    replace(
+                        info,
+                        configured=held.configured,
+                        max_notional=held.max_notional,
+                        margin_mode=held.margin_mode,
+                    )
+                    if held is not None
+                    else info
+                )
         logger.info(
-            f"[{self.exchange_name}] leverage cache refreshed: {len(configured)} configured, {len(maxima)} maxima"
+            f"[{self.exchange_name}] leverage cache refreshed: {len(configured)} configured, "
+            f"{len(maxima)} maxima, {len(notionals)} notional caps"
         )
+
+    def convert_currency(
+        self,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        *,
+        limit_price: float | None = None,
+        max_slippage_bps: float = 10.0,
+    ) -> str:
+        """Swap ``amount`` of one currency for another on the venue's own market for the pair.
+
+        Returns immediately with the conversion's id — the venue round trip runs on the
+        exchange loop and the outcome arrives as a ``CurrencyConversionEvent``, so the caller
+        (the ProcessorThread) keeps draining its queue. EXACTLY ONE event follows every call
+        that returned an id, failures included, so a caller tracking a pending conversion
+        always gets its answer. Only argument mistakes raise here.
+
+        One IOC attempt, priced to protect rather than to chase: nothing rests on the book
+        afterwards, so the event is the whole outcome and there is nothing to cancel or
+        reconcile. The trade is deliberately NOT registered with the AccountManager — it moves
+        cash, not exposure, and the balances arrive with the next account snapshot.
+
+        ``amount`` is denominated in ``from_currency``, whichever side of the venue's pair that
+        happens to be; only one direction is normally listed (USDC/USDT, never USDT/USDC), so
+        buying the base is how you spend the quote. ``limit_price`` (in the market's own quote
+        terms) bounds the fill absolutely — the guard that matters when a stablecoin depegs,
+        where a relative ``max_slippage_bps`` off a broken book would still convert.
+        """
+        if not amount > 0:
+            raise ValueError(f"[{self.exchange_name}] conversion amount must be positive, got {amount}")
+        if from_currency.upper() == to_currency.upper():
+            raise ValueError(f"[{self.exchange_name}] cannot convert {from_currency} into itself")
+        # unique per call: make_client_id adds no uniqueness (order ids get it from the
+        # TradingManager's store), and this one is the venue's
+        # clientOrderId — a constant would be rejected as a duplicate on the second call
+        suffix = uuid.uuid4().hex[:8]
+        conversion_id = self.make_client_id(f"conv{from_currency.upper()[:6]}{to_currency.upper()[:6]}{suffix}")
+        self._spawn(
+            self._convert_currency(conversion_id, from_currency, to_currency, amount, limit_price, max_slippage_bps)
+        )
+        return conversion_id
+
+    async def _convert_currency(
+        self,
+        conversion_id: str,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        limit_price: float | None,
+        max_slippage_bps: float,
+    ) -> None:
+        """Run one conversion to a terminal record and emit it. Never raises: a failure the
+        caller cannot see is a conversion it would wait on forever."""
+        try:
+            record = await self._run_conversion(
+                conversion_id, from_currency, to_currency, amount, limit_price, max_slippage_bps
+            )
+            logger.info(f"[{self.exchange_name}] {record.status} conversion {record.to_dict()}")
+        except Exception as e:  # noqa: BLE001 — every failure is reported, not raised
+            reason = f"{type(e).__name__}: {e}"
+            logger.error(f"[{self.exchange_name}] conversion {conversion_id} FAILED — {reason}")
+            record = CurrencyConversion(
+                conversion_id=conversion_id,
+                exchange=self.exchange_name,
+                from_currency=from_currency,
+                to_currency=to_currency,
+                requested=amount,
+                filled_from=0.0,
+                filled_to=0.0,
+                status="FAILED",
+                failure_reason=reason,
+            )
+        self.send(CurrencyConversionEvent(instrument=None, conversion=record))
+
+    async def _run_conversion(
+        self,
+        conversion_id: str,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        limit_price: float | None,
+        max_slippage_bps: float,
+    ) -> CurrencyConversion:
+        ex = self._em.exchange
+        if not ex.markets:
+            # a trading-only connector (market data via xdata) may never have loaded them
+            await ex.load_markets()
+        symbol, side = self._conversion_market(from_currency, to_currency)
+
+        if limit_price is None:
+            # per-symbol, never the venue-wide fetch_bids_asks: that resolves its market type
+            # from defaultType (swap on a PM venue) and comes back without the spot pair
+            ticker = await ex.fetch_ticker(symbol)
+            top = ticker["bid"] if side == "sell" else ticker["ask"]
+            slippage = max_slippage_bps / 10_000
+            limit_price = top * (1 - slippage) if side == "sell" else top * (1 + slippage)
+
+        price = float(ex.price_to_precision(symbol, limit_price))
+        # amount is in from_currency: already the base on a sell, the budget to spend on a buy
+        # (bounded by the limit price, and truncated to the step so it can never exceed it).
+        qty = float(ex.amount_to_precision(symbol, amount if side == "sell" else amount / price))
+
+        market = ex.market(symbol)
+        min_amount = market["limits"]["amount"]["min"] or 0.0
+        min_notional = market["limits"]["cost"]["min"] or 0.0
+        if qty < min_amount or qty * price < min_notional:
+            raise ValueError(
+                f"{amount} {from_currency} is below {symbol}'s floor "
+                f"(min amount {min_amount}, min notional {min_notional})"
+            )
+
+        response = await ex.create_order(
+            symbol=symbol,
+            type="limit",
+            side=side,
+            amount=qty,
+            price=price,
+            params={"timeInForce": "IOC", "clientOrderId": conversion_id},
+        )
+        filled = float(response.get("filled") or 0.0)
+        cost = float(response.get("cost") or 0.0)
+        if filled <= 0:
+            status = "UNFILLED"
+        elif filled >= qty * (1 - 1e-9):
+            status = "FILLED"
+        else:
+            status = "PARTIAL"
+        if filled > 0:
+            # the venue moved cash the poller has not seen yet; a caller reading balances on
+            # its next tick must not act on the pre-conversion ones
+            self.request_snapshot(include_orders=False)
+        return CurrencyConversion(
+            conversion_id=conversion_id,
+            exchange=self.exchange_name,
+            from_currency=from_currency,
+            to_currency=to_currency,
+            requested=amount,
+            filled_from=filled if side == "sell" else cost,
+            filled_to=cost if side == "sell" else filled,
+            status=status,
+            avg_price=response.get("average"),
+            venue_order_id=str(response["id"]) if response.get("id") is not None else None,
+        )
+
+    def _conversion_market(self, from_currency: str, to_currency: str) -> tuple[str, str]:
+        """The venue's market for the pair and the side that spends ``from_currency``."""
+        ex = self._em.exchange
+        for symbol, side in ((f"{from_currency}/{to_currency}", "sell"), (f"{to_currency}/{from_currency}", "buy")):
+            if symbol in ex.markets:
+                return symbol, side
+        raise ValueError(f"no market to convert {from_currency} -> {to_currency}")
 
     def set_margin_mode(self, instrument: Instrument, mode: str) -> bool:
         try:
@@ -933,6 +1518,9 @@ class CcxtConnector(ChannelEmitter):
                 logger.error(f"[{self.exchange_name}] does not support set_margin_mode")
                 return False
             self._run_sync(fn(mode, symbol))
+            normalized = normalize_margin_mode(mode)
+            if normalized is not None:
+                self.channel.send(create_venue_settings_event(VenueSettingsUpdate(instrument, margin_mode=normalized)))
             return True
         except Exception as e:  # noqa: BLE001
             logger.error(f"[{self.exchange_name}] Failed to set margin mode {mode} for {instrument.symbol}: {e}")
@@ -940,17 +1528,16 @@ class CcxtConnector(ChannelEmitter):
 
     # Authoritative venue pull for the per-instrument settings
     def get_instrument_leverage(self, instrument: Instrument) -> float | None:
-        # - the poller's cache first: it already holds every symbol's configured leverage
-        #   and costs nothing, where the fallbacks below each block on a venue round trip
+        """The configured leverage, from the poller's cache only. Never blocks.
+
+        Cache-only because the 5s state snapshot reads this for every universe instrument on
+        the ProcessorThread: a venue round trip per instrument would park that thread for the
+        whole universe. The hourly poller (``_refresh_leverage_cache``, also run on connect)
+        and the write path's adopt-on-send keep the cache warm; None means it has not landed
+        yet, which is the interface's "unknown".
+        """
         cached = self._leverage_cache.get(instrument_to_ccxt_symbol(instrument))
-        if cached is not None and cached.configured is not None:
-            return float(cached.configured)
-        # - symbolConfig next: Binance v3 positionRisk has no `leverage` at all
-        leverage, _ = self._fetch_leverage_row(instrument)
-        if leverage is not None:
-            return leverage
-        row = self._fetch_position_row(instrument)
-        return info_float(row, "leverage") if row is not None else None
+        return float(cached.configured) if cached is not None and cached.configured is not None else None
 
     def get_max_instrument_leverage(self, instrument: Instrument) -> float | None:
         """The venue's published maximum, from the poller's cache.
@@ -964,19 +1551,21 @@ class CcxtConnector(ChannelEmitter):
         return float(cached.maximum) if cached is not None and cached.maximum is not None else None
 
     def get_max_instrument_notional(self, instrument: Instrument) -> float:
-        # - symbolConfig first: `maxNotionalValue` is v2-only on positionRisk
-        _, max_notional = self._fetch_leverage_row(instrument)
-        if max_notional is not None:
-            return max_notional
-        row = self._fetch_position_row(instrument)
-        if row is None:
-            return float("inf")
-        notional = info_float(row.get("info") or {}, "maxNotionalValue")
-        return notional if notional is not None else float("inf")
+        """The venue's notional cap, from the poller's cache only. Never blocks.
+
+        Cache-only for the same reason as ``get_instrument_leverage``: the 5s state snapshot
+        reads it for every universe instrument on the ProcessorThread, and the symbolConfig /
+        position-row pulls this used to fall through to each blocked it on a venue round trip.
+        ``inf`` is the interface's "no cap, or not populated yet".
+        """
+        cached = self._leverage_cache.get(instrument_to_ccxt_symbol(instrument))
+        return cached.max_notional if cached is not None and cached.max_notional is not None else float("inf")
 
     def get_margin_mode(self, instrument: Instrument) -> str | None:
-        row = self._fetch_position_row(instrument)
-        return normalize_margin_mode(row.get("marginMode")) if row is not None else None
+        """Cache-only, like the leverage getters; the sweep fills it from symbolConfig, which
+        covers flat symbols."""
+        cached = self._leverage_cache.get(instrument_to_ccxt_symbol(instrument))
+        return cached.margin_mode if cached is not None else None
 
     def get_adl_level(self, instrument: Instrument) -> int | None:
         row = self._fetch_position_row(instrument)
@@ -1012,19 +1601,6 @@ class CcxtConnector(ChannelEmitter):
                 pos.leverage = leverage
             if pos.max_notional is None and max_notional is not None:
                 pos.max_notional = max_notional
-
-    def _fetch_leverage_row(self, instrument: Instrument) -> tuple[float | None, float | None]:
-        """Blocking symbolConfig pull for one instrument -> (leverage, max_notional)."""
-        try:
-            if not self._em.exchange.has.get("fetchLeverages"):
-                return (None, None)
-            symbol = instrument_to_ccxt_symbol(instrument)
-            rows = self._run_sync(self._em.exchange.fetch_leverages([symbol]))
-            settings = ccxt_extract_leverage_settings(list(rows.values()) if isinstance(rows, dict) else rows)
-            return settings.get(symbol, (None, None))
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"[{self.exchange_name}] fetch leverage settings for {instrument.symbol}: {e}")
-            return (None, None)
 
     def _fetch_position_row(self, instrument: Instrument) -> dict[str, Any] | None:
         """Blocking single-symbol position pull; None on error or when no position is held."""
@@ -1099,7 +1675,7 @@ class CcxtConnector(ChannelEmitter):
         """True when the ccxt exchange trades derivatives (position/balance push
         streams only exist there). ccxt resolves the account stream from
         ``defaultType`` OR the linear/inverse ``defaultSubType`` — binanceusdm
-        carries ``defaultSubType='linear'`` while ``defaultType`` stays 'spot'."""
+        carries ``defaultType='swap'`` / ``defaultSubType='linear'``."""
         options = self._em.exchange.options
         return options.get("defaultType") in ("future", "delivery", "swap") or options.get("defaultSubType") in (
             "linear",
@@ -1203,7 +1779,9 @@ class CcxtConnector(ChannelEmitter):
             logger.warning(f"[{self.exchange_name}] WS order for unknown symbol {raw.get('symbol')}; skipped")
             return
         order = ccxt_convert_order_info(instrument, raw, framework_prefix=self.cid_framework_prefix)
-        self._emit_order_events(instrument, order, raw)
+        if (viewed := self._replaced_view(order)) is None:
+            return
+        self._emit_order_events(instrument, viewed, raw)
 
     def _emit_order_events(self, instrument: Instrument, order: Order, raw: dict[str, Any]) -> None:
         """Map a converted order's status to the typed lifecycle event(s).
@@ -1631,42 +2209,33 @@ class CcxtConnector(ChannelEmitter):
             logger.debug(f"[{self.exchange_name}] snapshot: no trigger open-orders surface ({e}); regular only")
             return []
 
-    def _merge_open_orders(self, raw_orders, raw_trigger_orders) -> list[Order] | None:
+    async def _fetch_extra_open_orders(self) -> list[dict]:
+        """Open orders the venue-wide ``fetch_open_orders`` does not return: trigger orders here;
+        a venue with a further order surface (Binance PM margin) adds it."""
+        return await self._fetch_trigger_open_orders()
+
+    def _merge_open_orders(self, raw_orders: list[dict], raw_trigger_orders: list[dict]) -> list[Order]:
         """Merge regular + trigger raw open orders into framework Orders (dedup by venue id).
 
-        Returns None if EITHER order leg failed: a partial list would mark the unseen
-        leg's live orders as missing → false reconcile-away. None makes reconcile skip
-        order diffing this tick (positions/balances still apply).
+        A row on an unrecognized symbol is skipped, loudly: reconcile reads the order list as
+        venue truth, so a skipped row reads as cancelled at the venue.
         """
-        # Venue exception text goes in as positional args (may contain HTML/markup that
-        # loguru's colorizer rejects when it appears in the format string — a raised log
-        # call here would sink the whole snapshot).
-        if isinstance(raw_orders, BaseException):
-            logger.warning(
-                "[{}] snapshot: fetch_open_orders failed: {}: {} [{}]",
-                self.exchange_name,
-                type(raw_orders).__name__,
-                raw_orders,
-                self._loop_tag(),
-            )
-            return None
-        if isinstance(raw_trigger_orders, BaseException):
-            logger.warning(
-                "[{}] snapshot: fetch_open_orders(trigger) failed: {}: {} [{}]; skipping order reconcile this tick",
-                self.exchange_name,
-                type(raw_trigger_orders).__name__,
-                raw_trigger_orders,
-                self._loop_tag(),
-            )
-            return None
         open_orders: list[Order] = []
         seen: set[str] = set()
         for raw in [*raw_orders, *raw_trigger_orders]:
             try:
                 instrument = self._instrument_for_symbol(raw["symbol"])
             except CcxtSymbolNotRecognized:
+                # Venue symbol goes in as a positional arg (may contain markup loguru's
+                # colorizer rejects in the format string).
+                logger.error(
+                    "[{}] snapshot: unrecognized symbol {}; open order skipped", self.exchange_name, raw.get("symbol")
+                )
                 continue
             order = ccxt_convert_order_info(instrument, raw, framework_prefix=self.cid_framework_prefix)
+            if (viewed := self._replaced_view(order)) is None:
+                continue
+            order = viewed
             key = order.venue_order_id or order.client_order_id
             if key is not None and key in seen:
                 continue
@@ -1696,59 +2265,45 @@ class CcxtConnector(ChannelEmitter):
 
         include_orders=True  -> open orders + algo/trigger orders + positions + balances (startup
         discovery + periodic sweep). include_orders=False -> positions + balances ONLY (steady
-        state): the open-orders / algo legs carry high REST weight and, sharing ccxt's throttle
-        with order placement, delay order sends by seconds — so steady snapshots skip them
-        (open_orders=None -> reconcile leaves order state untouched; orders are tracked via the WS
-        stream + the periodic full sweep).
+        state): the open-orders / algo legs carry the highest REST weight, and with Qubx rate
+        limiting off they share ccxt's serialised throttler with order placement — so steady
+        snapshots skip them (open_orders=None -> reconcile leaves order state untouched; orders
+        are tracked via the WS stream + the periodic full sweep).
 
-        Network/exchange errors are logged, not raised — AM retries on its next snapshot tick.
-        ``return_exceptions=True`` keeps one failing fetch from sinking the others; a failed (or
-        skipped) leg is left None so reconcile won't wipe state it didn't actually observe.
+        Reconcile applies a snapshot as authoritative, so a leg that failed to fetch skips the
+        emit entirely and the AM asks again on its next tick. A single row that will not convert
+        is skipped instead (loudly) — one unresolvable symbol must not stall reconcile for the
+        whole exchange. Errors are logged, never raised.
         """
         ex = self._em.exchange
         as_of: dt_64 = self._time.time()
-        if include_orders:
-            raw_orders, raw_trigger_orders, raw_positions, raw_balance = await asyncio.gather(
-                ex.fetch_open_orders(),
-                self._fetch_trigger_open_orders(),
-                ex.fetch_positions(),
-                ex.fetch_balance(),
-                return_exceptions=True,
-            )
-            open_orders = self._merge_open_orders(raw_orders, raw_trigger_orders)
-        else:
-            raw_positions, raw_balance = await asyncio.gather(
-                ex.fetch_positions(), ex.fetch_balance(), return_exceptions=True
-            )
-            open_orders = None  # - not observed this tick -> reconcile skips order diffing
-
-        positions: list[Position] | None = None
-        if isinstance(raw_positions, BaseException):
-            logger.warning(
-                "[{}] snapshot: fetch_positions failed: {}: {} [{}]",
-                self.exchange_name,
-                type(raw_positions).__name__,
-                raw_positions,
-                self._loop_tag(),
-            )
-        else:
+        try:
+            if include_orders:
+                raw_orders, raw_trigger_orders, raw_positions, raw_balance = await asyncio.gather(
+                    ex.fetch_open_orders(),
+                    self._fetch_extra_open_orders(),
+                    ex.fetch_positions(),
+                    ex.fetch_balance(),
+                )
+                open_orders = self._merge_open_orders(raw_orders, raw_trigger_orders)
+            else:
+                raw_positions, raw_balance = await asyncio.gather(ex.fetch_positions(), ex.fetch_balance())
+                open_orders = None  # - not observed this tick -> reconcile skips order diffing
             positions = ccxt_convert_positions(raw_positions, ex.name, ex.markets)
             await self._fill_leverage_settings(positions)
-
-        balances: list[Balance] | None = None
-        equity = available_margin = margin_ratio = withdrawable = None
-        if isinstance(raw_balance, BaseException):
-            logger.warning(
-                "[{}] snapshot: fetch_balance failed: {}: {} [{}]",
+            balances = self._convert_balances(raw_balance)
+            figures = self._extract_venue_figures(raw_balance)
+        except Exception as e:  # noqa: BLE001 — AM retries on its next snapshot tick
+            # Venue exception text goes in as a positional arg (may contain HTML/markup that
+            # loguru's colorizer rejects when it appears in the format string).
+            logger.error(
+                "[{}] snapshot: {}: {}; not emitting a partial snapshot [{}]",
                 self.exchange_name,
-                type(raw_balance).__name__,
-                raw_balance,
+                type(e).__name__,
+                e,
                 self._loop_tag(),
             )
-        else:
-            balances = self._convert_balances(raw_balance)
-            equity, available_margin, margin_ratio, withdrawable = self._extract_venue_figures(raw_balance)
-
+            return
         self.send(
             AccountSnapshotEvent(
                 instrument=None,
@@ -1758,10 +2313,13 @@ class CcxtConnector(ChannelEmitter):
                     open_orders=open_orders,
                     positions=positions,
                     balances=balances,
-                    equity=equity,
-                    available_margin=available_margin,
-                    margin_ratio=margin_ratio,
-                    withdrawable=withdrawable,
+                    equity=figures.equity,
+                    available_margin=figures.available_margin,
+                    margin_ratio=figures.margin_ratio,
+                    withdrawable=figures.withdrawable,
+                    total_maint_margin=figures.total_maint_margin,
+                    total_initial_margin=figures.total_initial_margin,
+                    collateral_equity=figures.collateral_equity,
                 ),
             )
         )
@@ -1774,29 +2332,30 @@ class CcxtConnector(ChannelEmitter):
         """
         return ccxt_convert_balance(raw_balance, self.exchange_name)
 
-    def _extract_venue_figures(
-        self, raw_balance: dict[str, Any]
-    ) -> tuple[float | None, float | None, float | None, float | None]:
-        """(equity, available_margin, margin_ratio, withdrawable) from the venue's raw
-        account payload.
+    def _extract_venue_figures(self, raw_balance: dict[str, Any]) -> VenueFigures:
+        """Venue account figures from the raw account payload, as a ``VenueFigures``.
 
         ccxt has no unified account-figures schema, so the base impl reads the
         Binance-futures account fields carried through in ``info`` (both fapi v2 and
         v3 account payloads carry them top-level): ``totalMarginBalance`` (wallet +
         unrealized PnL = account equity), ``availableBalance`` (margin available for
-        new positions) and ``maxWithdrawAmount`` (maximum amount for transfer out).
-        Binance reports no direct margin ratio — left None so AM derives it. Venues
-        whose payload lacks these keys yield all-None and AM derives every metric;
-        subclasses override for venue-specific payloads.
+        new positions), ``maxWithdrawAmount`` (maximum amount for transfer out),
+        ``totalMaintMargin`` and ``totalInitialMargin`` (account-level margin
+        requirements; the initial figure includes open-order margin, and in single-asset
+        mode both cover the USDT asset only — a non-USDT-margined position reads as zero
+        there). Binance reports no direct margin ratio — left None so AM derives it.
+        Venues whose payload lacks these keys yield all-None and AM derives every
+        metric; subclasses override for venue-specific payloads.
         """
         info = raw_balance.get("info")
         if not isinstance(info, dict):
-            return None, None, None, None
-        return (
-            info_float(info, "totalMarginBalance"),
-            info_float(info, "availableBalance"),
-            None,
-            info_float(info, "maxWithdrawAmount"),
+            return VenueFigures()
+        return VenueFigures(
+            equity=info_float(info, "totalMarginBalance"),
+            available_margin=info_float(info, "availableBalance"),
+            withdrawable=info_float(info, "maxWithdrawAmount"),
+            total_maint_margin=info_float(info, "totalMaintMargin"),
+            total_initial_margin=info_float(info, "totalInitialMargin"),
         )
 
     # ------------------------------------------------------------------ #

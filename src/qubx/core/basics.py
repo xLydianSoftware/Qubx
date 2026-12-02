@@ -1,8 +1,9 @@
 import re
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from functools import cache
+from functools import cache, total_ordering
 from queue import Empty, Queue
 from threading import Event
 from typing import Any, Literal, TypeAlias
@@ -10,12 +11,20 @@ from typing import Any, Literal, TypeAlias
 import numpy as np
 import pandas as pd
 
+from qubx import logger
 from qubx.core.exceptions import QueueTimeout
 from qubx.core.series import Bar, OrderBook, Quote, Trade, time_as_nsec
-from qubx.core.utils import prec_ceil, prec_floor, time_delta_to_str, time_to_str
+from qubx.core.utils import (
+    add_in_lots,
+    grid_ceil,
+    grid_floor,
+    is_lot_multiple,
+    time_delta_to_str,
+    time_to_str,
+)
 from qubx.utils.clock import start_clock_discipline, time_now
 from qubx.utils.misc import Stopwatch
-from qubx.utils.time import to_timedelta
+from qubx.utils.time import to_timedelta, to_utc_naive
 
 dt_64 = np.datetime64
 td_64 = np.timedelta64
@@ -38,6 +47,8 @@ def _as_dt64_or_nat(value: Any) -> "dt_64":
 OPTION_FILL_AT_SIGNAL_PRICE = "fill_at_signal_price"
 OPTION_SIGNAL_PRICE = "signal_price"
 OPTION_SKIP_PRICE_CROSS_CONTROL = "skip_price_cross_control"
+# Reprices a crossing post-only order one tick passive instead of letting the venue reject it.
+OPTION_REPRICE_IF_CROSSING = "reprice_if_crossing"
 OPTION_AVOID_STOP_ORDER_PRICE_VALIDATION = "avoid_stop_order_price_validation"
 
 # The only currencies the framework may value at par (1.0) until marks-based conversion lands.
@@ -318,10 +329,82 @@ class MarketType(StrEnum):
     INDEX = "INDEX"
 
 
-@dataclass(order=True)
+# fixed multiplier set, not any digit run (1INCH, 10Y, KODEX200 survive); the lookahead rejects
+# a bare "1000", which would otherwise strip to ""
+_MULTIPLIER_PREFIX = re.compile(r"^1(0{3,7})(?=[A-Z])")
+_MULTIPLIER_SUFFIX = re.compile(r"^(.+[A-Z])1000$")
+
+
+def multiplier_coin(base: str) -> str:
+    """The coin under a multiplier contract: 1000PEPE, 10000SATS, SHIB1000 -> PEPE, SATS, SHIB.
+
+    The multiplier itself is not recoverable from the result, so this names the coin, never a
+    tradeable unit: 1000PEPE and 10000PEPE both answer PEPE.
+    """
+    if m := _MULTIPLIER_PREFIX.match(base):
+        return base[m.end() :]
+    if m := _MULTIPLIER_SUFFIX.match(base):
+        return m.group(1)
+    return base
+
+
+class AssetKind(StrEnum):
+    CRYPTO = "CRYPTO"
+    EQUITY = "EQUITY"
+    ETF = "ETF"
+    INDEX = "INDEX"
+    COMMODITY = "COMMODITY"
+    FX = "FX"
+    EVENT = "EVENT"
+
+
+@dataclass(frozen=True)
+class Underlying:
+    """What a listing is a contract on: (kind, code) is its identity, e.g. (EQUITY, NVDA.XNAS), (CRYPTO, PEPE)."""
+
+    kind: AssetKind
+    code: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "kind", AssetKind(self.kind))
+
+    def __str__(self) -> str:
+        return f"{self.kind}:{self.code}"
+
+
+class VenueAttributes(dict):
+    """Read-only venue labels (Binance contractType, HL dex, ...): filter on them, never branch."""
+
+    def _readonly(self, *args, **kwargs):
+        raise TypeError("venue_attributes is read-only")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _readonly  # type: ignore
+
+    def __reduce__(self):
+        return (VenueAttributes, (dict(self),))
+
+
+# - the facts a venue may change on a listing that keeps its symbol (Instrument.update_from)
+INSTRUMENT_SPEC_FIELDS = (
+    "exchange_symbol",
+    "tick_size",
+    "lot_size",
+    "min_size",
+    "min_notional",
+    "contract_size",
+    "margin_tradable",
+    "venue_attributes",
+    "listing_id",
+    "listed_at",
+    "delisted_at",
+)
+
+
+@total_ordering
+@dataclass(eq=False)
 class Instrument:
     """
-    Instrument class.
+    A tradable listing: identity (eq/hash/str) is (exchange, market_type, symbol).
 
      - 2025-06-11: Important change for FUTURE type: now instrument's symbol contains delivery date in format YYYYMMDD.
         So now for let's say september's BTCUSDT future, symbol would be BTCUSD.20250914
@@ -339,24 +422,28 @@ class Instrument:
     lot_size: float  # minimal position size
     min_size: float  # minimal allowed position size
     min_notional: float = 0.0  # minimal notional value
-    initial_margin: float = 0.0  # initial margin
-    maint_margin: float = 0.0  # maintenance margin
-    liquidation_fee: float = 0.0  # liquidation fee
-    contract_size: float = 1.0  # contract size (tokens per contract)
-    contract_multiplier: float = 1.0  # contract multiplier (additional multiplier, always 1 for crypto)
-    onboard_date: datetime | None = None  # date when instrument was listed on the exchange
-    delivery_date: datetime | None = None  # date when instrument is delivered
-    delist_date: datetime | None = None  # date when instrument is delisted
-    inverse: bool = False  # if true, then the future is inverse
+    _: KW_ONLY
+    contract_size: float = 1.0  # quantity per contract: base units (linear) or quote units (inverse)
+    inverse: bool = False
+    listing_id: str | None = None  # instrument-service listing id; a new symbol is a new listing
+    underlying: Underlying | None = None
+    calendar: str | None = None  # when this listing trades: "24/7", a MIC ("XNAS") or None
+    expiry: datetime | None = None
+    strike: float | None = None
+    option_right: str | None = None  # CALL / PUT
+    listed_at: datetime | None = None
+    delisted_at: datetime | None = None  # a future value is a scheduled delisting
+    margin_tradable: bool = False
+    venue_attributes: VenueAttributes = field(default_factory=VenueAttributes)
 
     def __post_init__(self):
-        # define how ordering works
-        object.__setattr__(self, "sort_index", f"{self.exchange}:{self.market_type}:{self.symbol}")
+        if not isinstance(self.venue_attributes, VenueAttributes):
+            self.venue_attributes = VenueAttributes(self.venue_attributes or {})
 
     @property
     def quantity_multiplier(self) -> float:
-        """Combined multiplier: contract_size * contract_multiplier. Multiply contracts by this to get token quantity."""
-        return self.contract_size * self.contract_multiplier
+        """Multiply contracts by this to get token quantity (alias of contract_size)."""
+        return self.contract_size
 
     @property
     def price_precision(self):
@@ -370,14 +457,42 @@ class Instrument:
             self._size_precision = int(abs(np.log10(self.lot_size)))
         return self._size_precision
 
+    def update_from(self, other: "Instrument") -> dict[str, tuple[Any, Any]]:
+        """Copy `other`'s venue facts onto this object in place; returns {field: (old, new)} of what changed.
+
+        Identity (exchange, market_type, symbol) must match: held objects stay valid dict keys.
+        """
+        if str(other) != str(self):
+            raise ValueError(f"cannot update {self} from {other}")
+        changed = {}
+        for name in INSTRUMENT_SPEC_FIELDS:
+            old, new = getattr(self, name), getattr(other, name)
+            if old != new:
+                changed[name] = (old, new)
+                setattr(self, name, new)
+        if "tick_size" in changed:
+            self.__dict__.pop("_price_precision", None)
+        if "lot_size" in changed:
+            self.__dict__.pop("_size_precision", None)
+        return changed
+
     @property
     def asset(self) -> str:
-        if self.base.startswith("1000"):
-            return self.base.replace("1000", "")
-        elif self.base.startswith("1000000"):
-            return self.base.replace("1000000", "")
-        else:
-            return self.base
+        """The venue coin, multiplier stripped (1000PEPE -> PEPE): a function of the listing alone, so
+        connector-built and lookup-built instruments agree. Economic exposure is `exposure_code`."""
+        return multiplier_coin(self.base)
+
+    @property
+    def exposure_code(self) -> str:
+        """What the listing is a contract on (NVDA.XNAS for a bStock, XAU for PAXG); `asset` when the underlying is unknown."""
+        return self.underlying.code if self.underlying is not None else self.asset
+
+    def is_listed_at(self, time: datetime | str) -> bool:
+        """listed_at <= time < delisted_at, an unknown date leaving that side open."""
+        t = to_utc_naive(time)
+        return (self.listed_at is None or to_utc_naive(self.listed_at) <= t) and (
+            self.delisted_at is None or t < to_utc_naive(self.delisted_at)
+        )
 
     def is_futures(self) -> bool:
         return self.market_type in [MarketType.FUTURE, MarketType.SWAP]
@@ -386,41 +501,74 @@ class Instrument:
         # TODO: handle margin better
         return self.market_type in [MarketType.SPOT, MarketType.MARGIN]
 
+    @property
+    def min_notional_on_reduce(self) -> bool:
+        """Whether min_notional binds a reducing order: spot by default, derivatives close reduce-only.
+
+        A venue may override it per listing; the override is not a field, so the lookup cache format
+        is unchanged.
+        """
+        override = self.__dict__.get("_min_notional_on_reduce")
+        return self.is_spot() if override is None else override
+
+    @min_notional_on_reduce.setter
+    def min_notional_on_reduce(self, value: bool | None) -> None:
+        self.__dict__["_min_notional_on_reduce"] = value
+
+    def tradeable_size(self, qty: float, price: float | None = None) -> float:
+        """Signed part of |qty| the venue accepts in one order: floored to the lot, 0 below min_size,
+        0 below min_notional when the notional rule applies and price is known."""
+        if qty == 0 or self.lot_size <= 0:
+            return 0.0
+        size = grid_floor(qty, self.lot_size)
+        if abs(size) < self.min_size:
+            return 0.0
+        if self._applies_min_notional(price) and self._notional(size, price) < self.min_notional:  # type: ignore[arg-type]
+            return 0.0
+        return size
+
+    def _applies_min_notional(self, price: float | None) -> bool:
+        return price is not None and np.isfinite(price) and self.min_notional > 0 and self.min_notional_on_reduce
+
+    def _notional(self, size: float, price: float) -> float:
+        return abs(size) * self.contract_size * (1.0 if self.inverse else price)
+
+    def is_dust(self, qty: float, price: float | None = None) -> bool:
+        return qty != 0 and self.tradeable_size(qty, price) == 0
+
     def round_size_down(self, size: float) -> float:
         """
-        Round down size to specified precision
+        Round size down onto the lot grid.
 
-        i.size_precision == 3
-        i.round_size_up(0.1234) -> 0.123
+        i.lot_size == 0.001 -> i.round_size_down(0.1234) -> 0.123
+        i.lot_size == 10    -> i.round_size_down(157)    -> 150.0
         """
-        return prec_floor(size, self.size_precision)
+        return grid_floor(size, self.lot_size)
 
     def round_size_up(self, size: float) -> float:
         """
-        Round up size to specified precision
+        Round size up onto the lot grid.
 
-        i.size_precision == 3
-        i.round_size_up(0.1234) -> 0.124
+        i.lot_size == 0.001 -> i.round_size_up(0.1234) -> 0.124
+        i.lot_size == 10    -> i.round_size_up(157)    -> 160.0
         """
-        return prec_ceil(size, self.size_precision)
+        return grid_ceil(size, self.lot_size)
 
     def round_price_down(self, price: float) -> float:
         """
-        Round down price to specified precision
+        Round price down onto the tick grid.
 
-        i.price_precision == 3
-        i.round_price_down(1.234999, 3) -> 1.234
+        i.tick_size == 0.001 -> i.round_price_down(1.234999) -> 1.234
         """
-        return prec_floor(price, self.price_precision)
+        return grid_floor(price, self.tick_size)
 
     def round_price_up(self, price: float) -> float:
         """
-        Round up price to specified precision
+        Round price up onto the tick grid.
 
-        i.price_precision == 3
-        i.round_price_up(1.234999) -> 1.235
+        i.tick_size == 0.001 -> i.round_price_up(1.234999) -> 1.235
         """
-        return prec_ceil(price, self.price_precision)
+        return grid_ceil(price, self.tick_size)
 
     def service_signal(
         self,
@@ -499,6 +647,11 @@ class Instrument:
             return False
         return str(self) == str(other)
 
+    def __lt__(self, other: "Instrument") -> bool:
+        if not isinstance(other, Instrument):
+            return NotImplemented
+        return (self.symbol, self.market_type, self.exchange) < (other.symbol, other.market_type, other.exchange)
+
     def __str__(self) -> str:
         return ":".join([self.exchange, self.market_type, self.symbol])
 
@@ -552,11 +705,10 @@ class Instrument:
   Min Size:          {self.min_size}
   Min Notional:      {self.min_notional}
   Contract Size:     {self.contract_size}
-  Contract Mult:     {self.contract_multiplier}
-  Initial Margin:    {self.initial_margin}
-  Maint. Margin:     {self.maint_margin}
-  Onboard Date:      {self.onboard_date}
-  Delist Date:       {self.delist_date}
+  Underlying:        {self.underlying}
+  Calendar:          {self.calendar}
+  Listed At:         {self.listed_at}
+  Delisted At:       {self.delisted_at}
 """
         print(info_str)
 
@@ -662,6 +814,24 @@ class Deal:
     aggressive: bool
     fee_amount: float | None = None
     fee_currency: str | None = None
+
+
+def _add_exact(quantity: float, amount: float) -> float:
+    # - venue balances carry at most 8 decimals; 12 drops the float noise of the sum
+    return round(quantity + amount, 12)
+
+
+def deal_base_fee(instrument: Instrument, deal: Deal) -> float:
+    """The deal's fee when it was charged in the instrument's base asset (a spot buy's fee on
+    Binance), else 0."""
+    if (
+        not deal.fee_amount
+        or deal.fee_currency is None
+        or not instrument.is_spot()
+        or deal.fee_currency.upper() != instrument.base.upper()
+    ):
+        return 0.0
+    return deal.fee_amount
 
 
 class OrderType(StrEnum):
@@ -789,6 +959,25 @@ def resolve_reduce_only(options: dict[str, Any]) -> bool | None:
     return None
 
 
+class RejectCause(StrEnum):
+    """
+    Why a venue refused an order, cancel or update, in terms a caller can act on.
+
+    ``OrderRejectedEvent.code`` keeps the venue's own value — a ccxt exception class, a Lighter
+    numeric code — which is what a log reader wants. This is the portable reading of it, so a
+    strategy can say "give up on repeated INSUFFICIENT_MARGIN, keep retrying NOT_FILLABLE"
+    without a per-venue lookup table. Anything a connector does not map stays UNKNOWN.
+    """
+
+    INSUFFICIENT_MARGIN = "INSUFFICIENT_MARGIN"
+    NOT_FILLABLE = "NOT_FILLABLE"  # - post-only that would have crossed
+    RATE_LIMITED = "RATE_LIMITED"
+    TOO_SMALL = "TOO_SMALL"  # - below min size / min notional
+    NOT_FOUND = "NOT_FOUND"  # - cancel/update of an order the venue does not have
+    SEQUENCE = "SEQUENCE"  # - venue-ordering refusal; the connector rewrites it
+    UNKNOWN = "UNKNOWN"
+
+
 class OrderChange(StrEnum):
     """What happened to an order, paired with it on ApplyResult. Covers the cases
     order.status can't express on its own: UPDATED (status unchanged), CANCEL_REJECTED/
@@ -863,13 +1052,17 @@ class Order:
     accepted_at: dt_64 | None = None
     # Last update timestamp: the VENUE's update time when we have it (snapshot order
     # `lastUpdateTimestamp`/`updateTime`, or the venue event's own ts), else our local
-    # processing time as a fallback. The single canonical update clock — drives the Differ
-    # grace gate, terminal eviction, and the reconciler's monotonic guard.
+    # processing time when the venue drove the change. Locally driven transitions — arming
+    # PENDING_* on our own request, or reverting it because the venue refused — leave it
+    # alone (AccountState keeps a separate pending_since for those). Drives the Differ grace
+    # gate, terminal eviction, and the reconciler's monotonic guard.
     last_update_time: dt_64 | None = None
     rejected_reason: str | None = None
     # venue/connector error code accompanying a reject (e.g. the ccxt error class name);
     # None when the reject path carries no code (synthetic reconcile rejects).
     error_code: str | None = None
+    # the portable reading of that code; UNKNOWN when the connector does not map it
+    reject_cause: RejectCause = RejectCause.UNKNOWN
     reduce_only: bool = False
     post_only: bool = False
     # Defaults to FRAMEWORK (the common case); the snapshot/external materialization
@@ -911,10 +1104,28 @@ class Balance:
     free: float = 0.0
     locked: float = 0.0
     total: float = 0.0
-    # Venue update timestamp (venue clock). Available only from the WS push (event time `E`);
-    # the REST balance snapshot carries none on Binance UM (account updateTime=0). See the
-    # reconciliation design doc.
+    # Venue update timestamp (venue clock). From the WS push (event time `E`), or a REST row that
+    # carries one (Binance PM papi balance `updateTime`); the Binance UM REST snapshot carries none
+    # (account updateTime=0). See the reconciliation design doc.
     last_update_time: dt_64 | None = None
+    # per-sub-wallet split where the venue has several (Binance PM margin/futures, OKX/Bybit
+    # trading|unified/funding); every leg is listed, zeros included. None on single-wallet venues
+    # or when the split wasn't observed. Sums to `total` except the OKX/Bybit funding leg, shown
+    # here but excluded from `total`. Snapshot-only: pushes don't carry it.
+    wallets: dict[str, float] | None = None
+    # owed in this currency by kind: `borrowed`, `interest`, `negative`; zero kinds omitted, None when nothing owed.
+    # Informational, not additive to `total`: per venue `borrowed` / `negative` may already be reflected
+    # in `total`, so never compute `total - debt`.
+    liabilities: dict[str, float] | None = None
+    # sum of liabilities; same caveat — never `total - debt`
+    debt: float = 0.0
+    # exact signed net holding of the asset, negative when borrowed (Binance PM cross margin); None
+    # where it is `total`. A balance-backed spot position takes its size from it.
+    holding: float | None = None
+
+    @property
+    def net_holding(self) -> float:
+        return self.total if self.holding is None else self.holding
 
     def __str__(self) -> str:
         return f"{self.exchange}:{self.currency} free={self.free:.2f} locked={self.locked:.2f} total={self.total:.2f}"
@@ -926,6 +1137,10 @@ class Balance:
         self.locked = balance.locked
         self.total = balance.total
         self.last_update_time = balance.last_update_time
+        self.wallets = balance.wallets
+        self.liabilities = balance.liabilities
+        self.debt = balance.debt
+        self.holding = balance.holding
 
 
 class TransferStatus(StrEnum):
@@ -983,6 +1198,122 @@ class Transfer:
         }
 
 
+@dataclass(frozen=True)
+class CurrencyConversion:
+    """The outcome of one ``IConnector.convert_currency`` call: cash swapped at a venue.
+
+    Delivered to ``IStrategy.on_currency_conversion`` — exactly one record per accepted
+    ``convert_currency`` call, whatever happened. Not an order and not a position: the venue
+    trade behind it is never registered with the AccountManager, so the only trace it leaves
+    in the framework is the balances of the next account snapshot. A partial or empty fill is
+    a normal outcome (the conversion is submitted IOC) and so is FAILED — reported here rather
+    than raised, so a caller tracking a pending conversion always gets its answer.
+    """
+
+    conversion_id: str  # the id convert_currency returned, and the venue order's client id
+    exchange: str
+    from_currency: str
+    to_currency: str
+    requested: float  # in from_currency, as asked (before rounding to the market's step)
+    filled_from: float  # spent, in from_currency
+    filled_to: float  # received, in to_currency
+    status: Literal["FILLED", "PARTIAL", "UNFILLED", "FAILED"]
+    avg_price: float | None = None  # venue fill price of the market's own pair, None when unfilled
+    venue_order_id: str | None = None
+    failure_reason: str | None = None  # populated when status is FAILED
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conversion_id": self.conversion_id,
+            "exchange": self.exchange,
+            "from_currency": self.from_currency,
+            "to_currency": self.to_currency,
+            "requested": self.requested,
+            "filled_from": self.filled_from,
+            "filled_to": self.filled_to,
+            "status": self.status,
+            "avg_price": self.avg_price,
+            "venue_order_id": self.venue_order_id,
+            "failure_reason": self.failure_reason,
+        }
+
+
+@dataclass(frozen=True)
+class WalletMove:
+    """One wallet-to-wallet move a connector supports (keys from the ``Balance.wallets`` vocabulary)."""
+
+    src: str
+    dst: str
+    amount_required: bool  # False: the venue moves everything eligible and takes no amount
+
+
+@dataclass(frozen=True)
+class FundsMoved:
+    """The outcome of one ``IConnector.move_funds`` call: cash moved between wallets of one account.
+
+    Delivered to ``IStrategy.on_funds_moved`` — exactly one record per accepted ``move_funds``
+    call, FAILED / UNKNOWN included. Never registered with the AccountManager: the only trace it leaves
+    in the framework is the balances of the next account snapshot.
+    """
+
+    move_id: str  # the id move_funds returned
+    exchange: str
+    currency: str | None  # None: every eligible currency (e.g. Binance PM auto-collection)
+    src: str
+    dst: str
+    requested: float | None
+    # UNKNOWN: the request may have been applied (timeout, dropped connection, 5xx) — confirm
+    # from the next snapshot's wallets/liabilities before retrying
+    status: Literal["DONE", "FAILED", "UNKNOWN"]
+    venue_ref: str | None = None
+    failure_reason: str | None = None  # populated when status is FAILED or UNKNOWN
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "move_id": self.move_id,
+            "exchange": self.exchange,
+            "currency": self.currency,
+            "src": self.src,
+            "dst": self.dst,
+            "requested": self.requested,
+            "status": self.status,
+            "venue_ref": self.venue_ref,
+            "failure_reason": self.failure_reason,
+        }
+
+
+@dataclass(frozen=True)
+class DebtRepaid:
+    """The outcome of one ``IConnector.repay_debt`` call: debt in one currency paid down.
+
+    Delivered to ``IStrategy.on_debt_repaid`` — exactly one record per accepted ``repay_debt``
+    call, FAILED / UNKNOWN included. Never registered with the AccountManager: the only trace it leaves
+    in the framework is the balances of the next account snapshot.
+    """
+
+    repay_id: str  # the id repay_debt returned
+    exchange: str
+    currency: str
+    # the amount sent to the venue (resolved from the balance when repay_debt got None); None: nothing resolved
+    requested: float | None
+    # UNKNOWN: the request may have been applied (timeout, dropped connection, 5xx) — confirm
+    # from the next snapshot's wallets/liabilities before retrying
+    status: Literal["DONE", "FAILED", "UNKNOWN"]
+    venue_ref: str | None = None
+    failure_reason: str | None = None  # populated when status is FAILED or UNKNOWN
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repay_id": self.repay_id,
+            "exchange": self.exchange,
+            "currency": self.currency,
+            "requested": self.requested,
+            "status": self.status,
+            "venue_ref": self.venue_ref,
+            "failure_reason": self.failure_reason,
+        }
+
+
 DEFAULT_MAINTENANCE_MARGIN = 0.05
 
 # - venue leverage applied to every perp on universe add unless the config or the strategy says
@@ -1011,6 +1342,7 @@ class Position:
     _initial_margin_external: bool = False  # If True, initial_margin is managed by exchange (skip recalculation)
     maint_margin: float = 0.0
     _maint_margin_external: bool = False  # If True, maint_margin is managed by exchange (skip recalculation)
+    maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN  # fraction of notional, set from the account config
 
     # ADL queue position from the exchange (None if not reported).
     # Lower values = more likely to be auto-deleveraged.
@@ -1036,8 +1368,12 @@ class Position:
     commissions_at_open: float = 0.0
     cumulative_funding_at_open: float = 0.0
 
+    dust_band: float = 1.25  # notional dust is left only at min_notional * dust_band
+
     # - helpers for position processing
     _qty_multiplier: float = 1.0
+    _dust_qty: float = np.nan  # quantity the dust latch was evaluated at
+    _dust_latched: bool = False
     __pos_incr_qty: float = 0
 
     def __init__(
@@ -1119,6 +1455,10 @@ class Position:
         self.__pos_incr_qty = 0
         self._qty_multiplier = self.instrument.quantity_multiplier
 
+    def sync_instrument_specs(self) -> None:
+        """Re-read the cached contract size after the instrument was updated in place."""
+        self._qty_multiplier = self.instrument.quantity_multiplier
+
     def flatten(self) -> None:
         """
         Mark the position flat WITHOUT trading: zero quantity and the derived
@@ -1131,14 +1471,16 @@ class Position:
         r_pnl so the record stays identical to a normally-closed position.
 
         Episodes: no explicit change here. Going flat ends the current episode via the
-        canonical flat predicate (``abs(quantity) < lot_size``); the episode baselines are
+        canonical flat predicate (``is_open``); the episode baselines are
         left untouched so the closed episode's final values stay readable via the accessors.
         """
         self.quantity = 0.0
         self.market_value = 0.0
         self.market_value_funds = 0.0
         self.initial_margin = 0.0
+        self._initial_margin_external = False
         self.maint_margin = 0.0
+        self._maint_margin_external = False
         self.pnl = self.r_pnl  # unrealized PnL is zero at zero quantity
         self.__pos_incr_qty = 0
 
@@ -1212,9 +1554,26 @@ class Position:
         *,
         realize_only: bool = False,
     ) -> tuple[float, float]:
+        # - both operands are lot multiples, so add in whole lots: 28.2 + (-28.1) is 282 + (-281)
+        #   ticks, exactly one tick. Flooring the float sum loses a lot whenever subtraction leaves
+        #   the result a few ulp short of the grid, which is how a position reached 0.0 locally
+        #   while the venue still held one lot.
+        lot = self.instrument.lot_size
+        if self.instrument.is_spot() and not is_lot_multiple(self.quantity, lot):
+            # - a spot holding a base-asset fee left off the grid: the venue holds the exact sum
+            new_quantity = _add_exact(self.quantity, amount)
+        else:
+            if not is_lot_multiple(self.quantity, lot) or not is_lot_multiple(amount, lot):
+                # - stale instrument metadata or a connector fault. Reported, then booked to the
+                #   nearest lot: dropping the deal is the worse error.
+                logger.error(
+                    f"[{self.instrument.symbol}] booking {self.quantity} + {amount} is not on the "
+                    f"lot grid (lot_size {lot}) — rounding to the nearest lot"
+                )
+            new_quantity = add_in_lots(self.quantity, amount, lot)
         return self.update_position(
             timestamp,
-            self.instrument.round_size_down(self.quantity + amount),
+            new_quantity,
             exec_price,
             fee_amount,
             conversion_rate=conversion_rate,
@@ -1291,12 +1650,10 @@ class Position:
             if has_opening:
                 _abs_qty_open = abs(qty_opening)
 
-                pos_avg_price_raw = (_abs_qty_open * exec_price + self.__pos_incr_qty * self.position_avg_price) / (
-                    self.__pos_incr_qty + _abs_qty_open
-                )
-
-                # - round position average price to be in line with how it's calculated by broker
-                self.position_avg_price = self.instrument.round_price_down(pos_avg_price_raw)
+                # - unrounded, like the broker's entry price: rounding each step ratchets the average off the fills
+                self.position_avg_price = (
+                    _abs_qty_open * exec_price + self.__pos_incr_qty * self.position_avg_price
+                ) / (self.__pos_incr_qty + _abs_qty_open)
                 self.__pos_incr_qty += _abs_qty_open
 
             # - update position and position's price
@@ -1336,16 +1693,36 @@ class Position:
         self, deal: Deal, conversion_rate: float = 1, *, realize_only: bool = False
     ) -> tuple[float, float]:
         time = deal.time.as_unit("ns").asm8 if isinstance(deal.time, pd.Timestamp) else deal.time
+        fee = deal.fee_amount or 0
+        if (base_fee := deal_base_fee(self.instrument, deal)) and not realize_only:
+            # - the fee came out of the bought asset: the position takes the net holding, off the
+            #   lot grid as the venue holds it; commissions take the fee's quote value
+            exact = _add_exact(self.quantity, deal.amount - base_fee)
+            return self.update_position(time, exact, deal.price, base_fee * deal.price, conversion_rate)
         return self.change_position_by(
             timestamp=time,
             amount=deal.amount,
             exec_price=deal.price,
-            fee_amount=deal.fee_amount or 0,
+            fee_amount=fee * deal.price if base_fee else fee,
             conversion_rate=conversion_rate,
             realize_only=realize_only,
         )
         # - deal contains cumulative amount
         # return self.update_position(time, deal.amount, deal.price, deal.aggressive, conversion_rate)
+
+    def book_accounting(self, deal: Deal, conversion_rate: float = 1) -> tuple[float, float]:
+        """Book a deal the held size already carries (a venue holding that counted it): realize and move
+        the average against the size before the deal, and keep the size."""
+        held = self.quantity
+        self.quantity = _add_exact(held, -(deal.amount - deal_base_fee(self.instrument, deal)))
+        self.__pos_incr_qty = abs(self.quantity)
+        try:
+            return self.update_position_by_deal(deal, conversion_rate)
+        finally:
+            self.quantity = held
+            self.update_market_price(
+                self.last_update_time, self.last_update_price, self.last_update_conversion_rate, stamp_update_time=False
+            )
 
     def update_market_price(
         self, timestamp: dt_64, price: float, conversion_rate: float, *, stamp_update_time: bool = True
@@ -1437,7 +1814,29 @@ class Position:
         return self.episode_pnl() - self.episode_commissions()
 
     def is_open(self) -> bool:
-        return abs(self.quantity) >= self.instrument.lot_size
+        """Non-zero and tradeable: a dust remainder (see ``is_dust``) counts as closed."""
+        return self.quantity != 0 and not self.is_dust()
+
+    @property
+    def tradeable_quantity(self) -> float:
+        return self.instrument.tradeable_size(self.quantity, self.last_update_price)
+
+    def is_dust(self) -> bool:
+        """Non-zero but not tradeable in one order. The notional clause latches: entered below
+        min_notional, left only at min_notional * dust_band; a size change re-evaluates from scratch."""
+        q = self.quantity
+        if q != self._dust_qty:
+            self._dust_qty = q
+            self._dust_latched = False
+        inst = self.instrument
+        if (size := inst.tradeable_size(q)) == 0:
+            return q != 0
+        if not inst._applies_min_notional(self.last_update_price):
+            self._dust_latched = False
+            return False
+        band = self.dust_band if self._dust_latched else 1.0
+        self._dust_latched = inst._notional(size, self.last_update_price) < inst.min_notional * band
+        return self._dust_latched
 
     def get_amount_released_funds_after_closing(self, to_remain: float = 0.0) -> float:
         """
@@ -1507,6 +1906,14 @@ class Position:
         self._initial_margin_external = True
 
     def _update_maint_margin(self) -> None:
+        # A flat position reserves nothing. Venues report margins for OPEN positions only
+        # (HL clearinghouseState / Binance positionRisk omit flat ones), so a venue-reported
+        # value has no refresh path after a close — drop it, and its flag, on going flat.
+        if not self.is_open():
+            self.maint_margin = 0.0
+            self._maint_margin_external = False
+            return
+
         # Skip recalculation if margin is managed externally (live trading with exchange-provided values)
         if self._maint_margin_external:
             return
@@ -1514,27 +1921,60 @@ class Position:
         # Only apply maintenance margin for leveraged instruments (futures/swaps)
         # Spot positions don't have margin requirements since you own the actual asset
         if self.instrument.is_futures():
-            maint_margin = self.instrument.maint_margin or DEFAULT_MAINTENANCE_MARGIN
-            self.maint_margin = maint_margin * abs(self.quantity) * self._qty_multiplier * self.last_update_price
+            self.maint_margin = (
+                self.maint_margin_rate * abs(self.quantity) * self._qty_multiplier * self.last_update_price
+            )
         else:
             self.maint_margin = 0.0
 
     def _update_initial_margin(self) -> None:
+        # Same flat guard as _update_maint_margin: a venue-reported value has no refresh path once flat.
+        if not self.is_open():
+            self.initial_margin = 0.0
+            self._initial_margin_external = False
+            return
+
         # Skip recalculation if margin is managed externally (live trading with exchange-provided values)
         if self._initial_margin_external:
             return
 
-        # Only apply initial margin for leveraged instruments (futures/swaps).
-        # Use the per-asset initial_margin fraction from instrument metadata when
-        # populated; otherwise leave at 0.0 (the framework can't infer a sensible
-        # default without the per-instrument leverage setting, which lives on
-        # the account processor).
-        if self.instrument.is_futures() and self.instrument.initial_margin > 0:
-            self.initial_margin = (
-                self.instrument.initial_margin * abs(self.quantity) * self._qty_multiplier * self.last_update_price
-            )
-        else:
-            self.initial_margin = 0.0
+        # Without a venue-reported value the framework can't infer one: it depends on the
+        # per-instrument leverage setting, which lives on the account processor.
+        self.initial_margin = 0.0
+
+
+VENUE_SETTINGS_EVENT = "venue_settings"
+
+
+@dataclass(frozen=True, slots=True)
+class VenueSettingsUpdate:
+    """A per-instrument venue setting the connector just learned — from the venue's ack of our
+    own write, from a push, or from a sweep. Not an error; the mirror of VenueOperationError.
+
+    Only the fields the connector actually learned are set; None means "nothing new about this
+    one", never "the venue cleared it". Where the connector learned it is deliberately not
+    carried: the account manager applies an update to an instrument it already tracks and drops
+    it otherwise, and that rule does not depend on provenance.
+
+    ``instrument.exchange`` must be the key the connector is registered under in the account
+    manager, or the update is warned about and dropped.
+    """
+
+    instrument: Instrument
+    leverage: float | None = None  # configured leverage as the venue holds it now
+    margin_mode: Literal["cross", "isolated"] | None = None
+    # - the venue's notional cap AT that configured leverage. None means this update does not
+    #   carry one, never "the venue has no cap" — a venue with no cap reports inf.
+    max_notional: float | None = None
+
+
+def create_venue_settings_event(update: VenueSettingsUpdate) -> tuple[None, str, VenueSettingsUpdate, bool]:
+    """Wrap an update as a channel tuple, the way ``create_error_event`` wraps an error.
+
+    The instrument slot is None deliberately: ``ProcessingManager`` routes on the type string
+    and the update carries its own instrument, so this never looks like market data.
+    """
+    return None, VENUE_SETTINGS_EVENT, update, False
 
 
 class CtrlChannel:
@@ -1794,8 +2234,40 @@ class RestoredState:
     positions: dict[Instrument, Position]
 
 
+@dataclass(frozen=True)
+class InstrumentChanges:
+    """What a lookup refresh changed, as the refreshed (new) objects."""
+
+    updated: list[Instrument] = field(default_factory=list)  # - same symbol, other venue facts
+    listed: list[Instrument] = field(default_factory=list)  # - symbols the previous snapshot did not have
+
+    def __bool__(self) -> bool:
+        return bool(self.updated or self.listed)
+
+
+@dataclass(frozen=True)
+class InstrumentUpdate:
+    """A held instrument updated in place: `changes` is {field: (old, new)}."""
+
+    instrument: Instrument
+    changes: dict[str, tuple[Any, Any]]
+
+
+InstrumentChangesListener: TypeAlias = Callable[[InstrumentChanges], None]
+
+
 class InstrumentsLookup:
+    def add_changes_listener(self, listener: InstrumentChangesListener) -> None:
+        """Call `listener(changes)` after each refresh that changed something, on the refreshing thread.
+        Lookups that never refresh never call it."""
+
+    def remove_changes_listener(self, listener: InstrumentChangesListener) -> None: ...
+
     def get_lookup(self) -> dict[str, Instrument]: ...
+
+    def get_listings(self) -> list[Instrument]:
+        """Every listing, including the earlier, delisted incarnations of relisted symbols that get_lookup() drops."""
+        return list(self.get_lookup().values())
 
     def find(
         self,
@@ -1835,6 +2307,10 @@ class InstrumentsLookup:
 
         return None
 
+    def find_listings(self, exchange: str, symbol: str, market_type: MarketType | None = None) -> list[Instrument]:
+        """Every listing a symbol has had, the current (find_symbol) one first."""
+        return [i for i in [self.find_symbol(exchange, symbol, market_type)] if i is not None]
+
     def find_instruments(
         self,
         exchange: str,
@@ -1845,32 +2321,33 @@ class InstrumentsLookup:
     ) -> list[Instrument]:
         """
         Find instruments by exchange, quote, market type and as of date.
-        If as_of is not None, then only instruments that are not delisted after as_of date will be returned.
+        If as_of is not None, only instruments listed at that time are returned, delisted predecessors
+        of relisted symbols included (see get_listings).
         - exchange: str - exchange name
         - base: str | None - base currency
         - quote: str | None - quote currency
         - market_type: MarketType | None - market type
         - as_of is a string in format YYYY-MM-DD or pd.Timestamp or None
         """
-        _limit_time = pd.Timestamp(as_of) if as_of else None
-        return [
+        _limit_time = to_utc_naive(as_of) if as_of else None
+        matched = [
             i
-            for i in self.get_lookup().values()
+            for i in (self.get_lookup().values() if _limit_time is None else self.get_listings())
             if i.exchange == exchange
-            and (
-                base is None or (i.base == base or i.base == f"1000{base}")
-            )  # this is a hack to support 1000DOGEUSDT and others
+            and (base is None or i.base == base or i.asset == base)
             and (quote is None or i.quote == quote)
             and (market_type is None or i.market_type == market_type)
-            and (
-                _limit_time is None
-                or (i.onboard_date is None or pd.Timestamp(i.onboard_date).tz_localize(None) <= _limit_time)
-            )
-            and (
-                _limit_time is None
-                or (i.delist_date is None or pd.Timestamp(i.delist_date).tz_localize(None) >= _limit_time)
-            )
+            and (_limit_time is None or i.is_listed_at(_limit_time))
         ]
+        if base is not None:
+            aliases = sorted({i.base for i in matched} - {base})
+            if aliases and any(i.base == base for i in matched):
+                logger.warning(
+                    f"[lookup] {exchange} <y>{base}</y> is ambiguous: it also names the multiplier contracts "
+                    f"{aliases}; exact-base matches come first, pass a venue base (e.g. 1000{base}) to select one"
+                )
+                matched.sort(key=lambda i: i.base != base)
+        return matched
 
     def find_aux_instrument_for(
         self, instrument: Instrument, base_currency: str, market_type: MarketType | None = None

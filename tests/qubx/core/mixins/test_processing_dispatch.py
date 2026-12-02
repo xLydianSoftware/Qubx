@@ -6,13 +6,25 @@ import pytest
 
 from qubx import logger
 from qubx.core.account_manager.reducer import ApplyResult
-from qubx.core.basics import DataType, Deal, FundingPayment, MarketEvent, OrderChange
+from qubx.core.basics import (
+    CurrencyConversion,
+    DataType,
+    Deal,
+    DebtRepaid,
+    FundingPayment,
+    FundsMoved,
+    MarketEvent,
+    OrderChange,
+)
 from qubx.core.events import (
     AccountSnapshot,
     AccountSnapshotEvent,
     BalanceUpdateEvent,
+    CurrencyConversionEvent,
     DealEvent,
+    DebtRepaidEvent,
     FundingPaymentEvent,
+    FundsMovedEvent,
     OrderAcceptedEvent,
     OrderCancelRejectedEvent,
     OrderFilledEvent,
@@ -652,6 +664,7 @@ def test_funding_tuple_books_via_am_hook_before_strategy_reacts():
     pm._strategy.on_position_change.assert_called_once()
     assert pm._strategy.on_position_change.call_args.args[1] is position
     assert calls == ["book", "react"]
+    pm._logging.save_funding.assert_called_once_with(instrument, pm._time_provider.time.return_value)
 
 
 def test_funding_tuple_with_flat_position_does_not_book():
@@ -665,6 +678,7 @@ def test_funding_tuple_with_flat_position_does_not_book():
 
     pm._account_manager.apply.assert_not_called()
     pm._strategy.on_market_data.assert_called_once()
+    pm._logging.save_funding.assert_not_called()
 
 
 def test_on_fit_pumping_events_does_not_retrigger_fit():
@@ -776,3 +790,78 @@ def test_raising_gatherer_on_order_does_not_halt_dispatch():
     pm._strategy.on_position_change.assert_called_once()
     pm._position_gathering.on_position_change.assert_called_once()
     assert any(name == "strategy_callback_errors" for name, _, _ in emitter.calls)
+
+
+def _conversion(status: str = "FILLED") -> CurrencyConversion:
+    return CurrencyConversion(
+        conversion_id="conv1",
+        exchange="BINANCE.PM",
+        from_currency="USDC",
+        to_currency="USDT",
+        requested=6844.38,
+        filled_from=6844.0,
+        filled_to=6845.37,
+        status=status,  # type: ignore[arg-type]
+    )
+
+
+def test_currency_conversion_routes_to_the_strategy_and_never_to_the_account_manager():
+    # A conversion moves cash, not exposure: the AM must never see it (it would become an
+    # order and a position), and the strategy gets the record as it stands.
+    pm = make_pm()
+    record = _conversion()
+
+    pm.process_event(CurrencyConversionEvent(instrument=None, conversion=record))
+
+    pm._account_manager.apply.assert_not_called()
+    pm._strategy.on_currency_conversion.assert_called_once()
+    assert pm._strategy.on_currency_conversion.call_args.args[1] is record
+
+
+def test_failed_conversion_fires_the_same_callback():
+    # One guaranteed path per conversion: a caller clearing a pending flag must not have to
+    # watch two callbacks, or a failure leaves it pending forever.
+    pm = make_pm()
+    record = _conversion(status="FAILED")
+
+    pm.process_event(CurrencyConversionEvent(instrument=None, conversion=record))
+
+    pm._strategy.on_currency_conversion.assert_called_once()
+    assert pm._strategy.on_currency_conversion.call_args.args[1].status == "FAILED"
+
+
+def test_strategy_raising_in_on_currency_conversion_is_isolated():
+    pm = make_pm()
+    pm._strategy.on_currency_conversion.side_effect = RuntimeError("boom")
+
+    pm.process_event(CurrencyConversionEvent(instrument=None, conversion=_conversion()))  # must not raise
+
+
+def test_funds_moved_routes_to_the_strategy_and_never_to_the_account_manager():
+    pm = make_pm()
+    record = FundsMoved(
+        move_id="mv1",
+        exchange="BINANCE.PM",
+        currency=None,
+        src="futures_um",
+        dst="margin",
+        requested=None,
+        status="DONE",
+    )
+
+    pm.process_event(FundsMovedEvent(instrument=None, moved=record))
+
+    pm._account_manager.apply.assert_not_called()
+    pm._strategy.on_funds_moved.assert_called_once()
+    assert pm._strategy.on_funds_moved.call_args.args[1] is record
+
+
+def test_debt_repaid_routes_to_the_strategy_and_never_to_the_account_manager():
+    pm = make_pm()
+    record = DebtRepaid(repay_id="rp1", exchange="BINANCE.PM", currency="USDT", requested=None, status="DONE")
+
+    pm.process_event(DebtRepaidEvent(instrument=None, repaid=record))
+
+    pm._account_manager.apply.assert_not_called()
+    pm._strategy.on_debt_repaid.assert_called_once()
+    assert pm._strategy.on_debt_repaid.call_args.args[1] is record

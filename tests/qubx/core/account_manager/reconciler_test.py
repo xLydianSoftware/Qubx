@@ -24,14 +24,27 @@ from qubx.core.account_manager.reconciler import (
     RouteEvent,
 )
 from qubx.core.account_manager.state import AccountState
-from qubx.core.basics import Balance, Deal, Instrument, Order, OrderOrigin, OrderSide, OrderStatus, OrderType, Position
+from qubx.core.basics import (
+    Balance,
+    Deal,
+    Instrument,
+    Order,
+    OrderOrigin,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+    RejectCause,
+)
 from qubx.core.events import (
     AccountSnapshot,
     DealEvent,
     OrderAcceptedEvent,
     OrderCanceledEvent,
+    OrderCancelRejectedEvent,
     OrderLostEvent,
     OrderPartiallyFilledEvent,
+    OrderUpdateRejectedEvent,
 )
 from qubx.core.lookups import lookup
 
@@ -155,6 +168,12 @@ def _reconciler() -> Reconciler:
 
 def _passed_seconds(base, s: int):
     return base + np.timedelta64(s, "s")
+
+
+def _arm_pending(st: AccountState, cid: str, status: OrderStatus, at: np.datetime64) -> None:
+    # The trading mixin's path: a locally-driven PENDING_* marker, stamped on the local clock
+    # (pending_since) and leaving the order's venue clock (last_update_time) untouched.
+    reducer.transition(st, cid, status, at, venue_state=False)
 
 
 def _mark_in_session(st: AccountState) -> None:
@@ -374,13 +393,73 @@ def test_snapshot_still_adopts_a_genuinely_higher_filled():
     assert o.filled_quantity == 0.6  # type: ignore
 
 
-def test_snapshot_does_not_wipe_pending_cancel_marker():
+def test_snapshot_does_not_wipe_a_fresh_pending_cancel_marker():
     D_ON()
-    # our cancel is in flight (PENDING_CANCEL). A snapshot poll still showing the order live
-    # (non-terminal) must NOT wipe the pending marker — the venue resolves the race itself.
-    rec = _reconciler()
-    st = _local(_order("order1", status=OrderStatus.PENDING_CANCEL))
+    # our cancel is in flight (PENDING_CANCEL) and was armed a moment ago. A snapshot poll still
+    # showing the order live was fetched before the cancel landed, so it must NOT wipe the marker.
+    rec = _reconciler()  # order_confirm_wait = 2s
+    st = _local(_order("order1"))
+    _arm_pending(st, "order1", OrderStatus.PENDING_CANCEL, _passed_seconds(T0, 4))
     a = rec.on_snapshot(
+        st,
+        _origin(
+            as_of=_passed_seconds(T0, 5),
+            open_orders=[_order("order1", status=OrderStatus.ACCEPTED, last_update_time=_passed_seconds(T0, 5))],
+        ),
+        _passed_seconds(T0, 5),  # marker is 1s old — inside the window
+    )
+    assert a == []  # nothing reconciled / routed
+    assert st.get_order("order1").status == OrderStatus.PENDING_CANCEL  # type: ignore # marker preserved
+    D_OFF()
+
+
+def test_a_pending_cancel_past_the_confirm_window_yields_to_the_venue():
+    D_ON()
+    # the cancel never reached the venue (measured on LIGHTER: both writes refused for nonce, the
+    # sender gave up). The order sat PENDING_CANCEL locally and ACCEPTED at the venue for minutes,
+    # every snapshot logging the mismatch and doing nothing. Past the window the venue wins, which
+    # is what a delivered cancel-reject would have done — and OrderManager.sync then re-cancels.
+    rec = _reconciler()  # order_confirm_wait = 2s
+    st = _local(_order("order1"))
+    _arm_pending(st, "order1", OrderStatus.PENDING_CANCEL, SETTLED)  # marker stamped at SETTLED
+    rec.on_snapshot(
+        st,
+        _origin(
+            as_of=_passed_seconds(T0, 5),
+            open_orders=[_order("order1", status=OrderStatus.ACCEPTED, last_update_time=_passed_seconds(T0, 4))],
+        ),
+        _passed_seconds(T0, 5),  # marker is 35s old — past the window
+    )
+    assert st.get_order("order1").status == OrderStatus.ACCEPTED  # type: ignore
+    D_OFF()
+
+
+def test_a_pending_marker_stamped_after_the_venue_still_yields_past_the_window():
+    D_ON()
+    # measured on LIGHTER: the cancel was armed at 14:25:25 on the local clock, while the order's
+    # venue updated_at was still the 14:25:10 amend. Comparing the two made the snapshot look older
+    # than the marker, so the order never left PENDING_CANCEL and LOE stalled on it for minutes.
+    rec = _reconciler()  # order_confirm_wait = 2s
+    st = _local(_order("order1"))
+    _arm_pending(st, "order1", OrderStatus.PENDING_CANCEL, _passed_seconds(T0, 4))
+    rec.on_snapshot(
+        st,
+        _origin(
+            as_of=_passed_seconds(T0, 40),
+            open_orders=[_order("order1", status=OrderStatus.ACCEPTED, last_update_time=SETTLED)],
+        ),
+        _passed_seconds(T0, 40),  # marker is 36s old — past the window
+    )
+    assert st.get_order("order1").status == OrderStatus.ACCEPTED  # type: ignore
+    D_OFF()
+
+
+def test_a_pending_update_past_the_window_yields_the_same_way():
+    D_ON()
+    rec = _reconciler()
+    st = _local(_order("order1"))
+    _arm_pending(st, "order1", OrderStatus.PENDING_UPDATE, SETTLED)
+    rec.on_snapshot(
         st,
         _origin(
             as_of=_passed_seconds(T0, 5),
@@ -388,8 +467,53 @@ def test_snapshot_does_not_wipe_pending_cancel_marker():
         ),
         _passed_seconds(T0, 5),
     )
-    assert a == []  # nothing reconciled / routed
-    assert st.get_order("order1").status == OrderStatus.PENDING_CANCEL  # type: ignore # marker preserved
+    assert st.get_order("order1").status == OrderStatus.ACCEPTED  # type: ignore
+    D_OFF()
+
+
+def test_a_pending_marker_with_no_since_falls_back_to_last_update_time():
+    # An order added already pending (restored state) never went through transition_order,
+    # so it has no pending_since; the marker's age then reads off last_update_time as before.
+    rec = _reconciler()  # order_confirm_wait = 2s
+    st = _local(_order("order1", status=OrderStatus.PENDING_CANCEL, last_update_time=_passed_seconds(T0, 4)))
+    venue = [_order("order1", status=OrderStatus.ACCEPTED, last_update_time=_passed_seconds(T0, 5))]
+    rec.on_snapshot(st, _origin(as_of=_passed_seconds(T0, 5), open_orders=venue), _passed_seconds(T0, 5))
+    assert st.get_order("order1").status == OrderStatus.PENDING_CANCEL  # type: ignore  # 1s old: defended
+    rec.on_snapshot(st, _origin(as_of=_passed_seconds(T0, 40), open_orders=venue), _passed_seconds(T0, 40))
+    assert st.get_order("order1").status == OrderStatus.ACCEPTED  # type: ignore  # 36s old: yields
+
+
+def test_the_cancel_loop_no_longer_hides_a_missing_order_from_the_snapshot():
+    # The prod wedge, snapshot path only (the rejection is applied to state, not routed to the
+    # reconciler, so the probe #434 spawns on it is out of the picture). X1's last venue state
+    # is at SETTLED; from T0 our cancel is armed and refused every 5s. Each hop used to stamp
+    # the local clock into last_update_time, so at the snapshot the order looked 4s fresh and
+    # the grace gate (5s) swallowed the diff — every 5 minutes, for 20 hours.
+    rec = _reconciler()  # differ grace 5s
+    st = _local(_order("X1"))
+    for offset in range(0, 30, 5):
+        _arm_pending(st, "X1", OrderStatus.PENDING_CANCEL, _passed_seconds(T0, offset))
+        reducer.apply(st, _cancel_rejected("X1"), _passed_seconds(T0, offset + 1))
+    assert st.get_order("X1").status == OrderStatus.ACCEPTED  # type: ignore
+    assert st.get_order("X1").last_update_time == SETTLED  # type: ignore  # the venue said nothing new
+
+    rec.on_snapshot(st, _origin(as_of=_passed_seconds(T0, 30), open_orders=[]), _passed_seconds(T0, 30))
+    assert rec.active_keys() == {"X1"}  # missing past grace -> ResolveMissingOrder owns it
+
+
+def test_a_locally_terminal_order_is_never_reopened_by_a_snapshot():
+    D_ON()
+    rec = _reconciler()
+    st = _local(_order("order1", status=OrderStatus.CANCELED))
+    rec.on_snapshot(
+        st,
+        _origin(
+            as_of=_passed_seconds(T0, 5),
+            open_orders=[_order("order1", status=OrderStatus.ACCEPTED, last_update_time=_passed_seconds(T0, 4))],
+        ),
+        _passed_seconds(T0, 5),
+    )
+    assert st.get_order("order1").status == OrderStatus.CANCELED  # type: ignore
     D_OFF()
 
 
@@ -495,7 +619,7 @@ def test_in_session_position_size_diff_spawns_confirm_task():
     pos = st.get_position(_inst())
     assert pos.quantity == 0.005  # type: ignore
     assert pos.r_pnl == 5.0  # type: ignore
-    assert rec.active_keys() == {"BTCUSDT"}  # ConfirmPositionBySnapshot task owns the symbol
+    assert rec.active_keys() == {str(_inst())}  # ConfirmPositionBySnapshot task owns the symbol
     assert a == []
 
 
@@ -570,7 +694,7 @@ def test_position_confirm_late_deal_arrives_drops_task_without_fetch():
     st.set_position(_inst(), _position(0.003, ts=_passed_seconds(T0, -10)))
     _mark_in_session(st)
     rec.on_snapshot(st, _origin(positions=[_position(0.005, ts=T0)]), T0)
-    assert rec.active_keys() == {"BTCUSDT"}
+    assert rec.active_keys() == {str(_inst())}
 
     a = rec.on_event(st, _deal(_passed_seconds(T0, 1)), _passed_seconds(T0, 1))
     assert rec.active_keys() == set()  # recovered by the arriving deal -> task dropped
@@ -622,7 +746,7 @@ def test_local_position_missing_flattens_and_spawns_confirm_task():
     pos = st.get_position(_inst())
     assert pos.quantity == 0.0  # type: ignore # flattened (venue authoritative)
     assert pos.r_pnl == 7.0  # type: ignore # local accounting preserved
-    assert rec.active_keys() == {"BTCUSDT"}  # confirm task to recover the closing deals
+    assert rec.active_keys() == {str(_inst())}  # confirm task to recover the closing deals
     assert a == []
     D_OFF()
 
@@ -656,6 +780,66 @@ def test_original_balance_missing_applied_from_snapshot():
     D_OFF()
 
 
+def test_wallets_and_debt_refresh_without_a_balance_diff():
+    # a PM collect reshuffles wallets and interest accrues debt with total/free/locked unchanged:
+    # no BalanceMismatch, yet the breakdown must still land
+    rec = _reconciler()
+    st = _local()
+    local = _balance("USDT", free=100.0)
+    local.wallets = {"margin": 150.0, "futures_um": -50.0}
+    st.update_balance("USDT", local)
+    snap_bal = _balance("USDT", free=100.0)
+    snap_bal.wallets = {"margin": 100.0}
+    snap_bal.liabilities = {"borrowed": 1.5, "interest": 0.5}
+    snap_bal.debt = 2.0
+    snap = _origin(balances=[snap_bal])
+
+    assert Differ(grace="5s").diff(st, snap) == []  # no BalanceMismatch
+
+    a = rec.on_snapshot(st, snap, T0)
+
+    bal = st.get_balance("USDT")
+    assert bal.wallets == {"margin": 100.0}  # type: ignore
+    assert bal.liabilities == {"borrowed": 1.5, "interest": 0.5}  # type: ignore
+    assert bal.debt == 2.0  # type: ignore
+    assert bal.total == 100.0  # type: ignore
+    assert a == []
+
+
+def _held_with_breakdown(st, currency: str, free: float) -> None:
+    local = _balance(currency, free=free)
+    local.wallets = {"margin": free + 50.0, "futures_um": -50.0}
+    local.liabilities = {"borrowed": 50.0}
+    local.debt = 50.0
+    st.update_balance(currency, local)
+
+
+def test_breakdown_clears_for_a_held_currency_missing_from_observed_balances():
+    # zero-total rows drop out of the snapshot; the held breakdown must not go stale
+    rec = _reconciler()
+    st = _local()
+    _held_with_breakdown(st, "USDT", 100.0)
+    _held_with_breakdown(st, "BNB", 3.0)
+
+    rec.on_snapshot(st, _origin(balances=[_balance("USDT", free=100.0)]), T0)
+
+    bnb = st.get_balance("BNB")
+    assert (bnb.wallets, bnb.liabilities, bnb.debt) == (None, None, 0.0)  # type: ignore
+    assert (bnb.total, bnb.free, bnb.locked) == (3.0, 3.0, 0.0)  # type: ignore
+
+
+def test_breakdown_kept_when_balances_not_observed():
+    rec = _reconciler()
+    st = _local()
+    _held_with_breakdown(st, "BNB", 3.0)
+
+    rec.on_snapshot(st, _origin(balances=None), T0)
+
+    bnb = st.get_balance("BNB")
+    assert bnb.wallets == {"margin": 53.0, "futures_um": -50.0}  # type: ignore
+    assert (bnb.liabilities, bnb.debt) == ({"borrowed": 50.0}, 50.0)  # type: ignore
+
+
 def test_position_decrease_the_deals_arrived_with_small_latency():
     # The missed CLOSING deal (traded BEFORE the snapshot, venue ts <= watermark) is DELIVERED late
     # by WS but still within the confirm window. AM0 routes every DealEvent to BOTH reducer.apply
@@ -671,7 +855,7 @@ def test_position_decrease_the_deals_arrived_with_small_latency():
     # snapshot decrease -> size-only reconcile (+ watermark=T0 + confirm task), pnl NOT realized
     rec.on_snapshot(st, _origin(positions=[_position(0.003, avg=59_000.0, ts=T0)]), T0)
     assert st.get_position(_inst()).quantity == 0.003  # type: ignore
-    assert rec.active_keys() == {"BTCUSDT"}
+    assert rec.active_keys() == {str(_inst())}
     assert rec.on_tick(st, T0) == []  # nothing fetched at spawn (inside the window)
 
     # the FULL missed close (-0.002, == the missed delta) arrives late but within the 2s window. It
@@ -703,13 +887,13 @@ def test_position_decrease_partial_deal_still_fetches_remainder():
     st.set_position(_inst(), _position(0.005, avg=59_000.0, ts=_passed_seconds(T0, -10)))
     _mark_in_session(st)
     rec.on_snapshot(st, _origin(positions=[_position(0.003, avg=59_000.0, ts=T0)]), T0)
-    assert rec.active_keys() == {"BTCUSDT"}  # missed delta = 0.002
+    assert rec.active_keys() == {str(_inst())}  # missed delta = 0.002
 
     # only half the missed delta is delivered live within the window
     half = _deal(_passed_seconds(T0, -1), amount=-0.001, price=59_500.0, trade_id="hist1", venue_id="v_hist")
     reducer.apply(st, half, _passed_seconds(T0, 1))
     assert rec.on_event(st, half, _passed_seconds(T0, 1)) == []  # partial — does NOT drop yet
-    assert rec.active_keys() == {"BTCUSDT"}  # still armed: 0.001 of 0.002 outstanding
+    assert rec.active_keys() == {str(_inst())}  # still armed: 0.001 of 0.002 outstanding
 
     # window elapses with the remainder still missing -> fetch it for the record
     out = rec.on_tick(st, _passed_seconds(T0, 3))
@@ -735,7 +919,7 @@ def test_position_decrease_then_pushed_historical_deals_end_to_end():
     pos = st.get_position(_inst())
     assert pos.quantity == 0.003  # type: ignore # size corrected from the snapshot
     assert pos.r_pnl == 0.0  # type: ignore # snapshot is size-only — no realized pnl yet
-    assert rec.active_keys() == {"BTCUSDT"}
+    assert rec.active_keys() == {str(_inst())}
 
     assert rec.on_tick(st, T0) == []  # inside the window
     assert rec.on_tick(st, _passed_seconds(T0, 1)) == []
@@ -786,3 +970,260 @@ def test_first_snapshot_is_full_then_light_then_full_after_sweep():
 
     # once the full-sweep interval elapses, the next due request is FULL again (WS-drop backstop)
     assert RequestSnapshot(ex, include_orders=True) in rec.on_tick(st, _passed_seconds(T0, 300))
+
+
+def _settings_pos(qty: float, *, avg: float = 59_000.0, ts: np.datetime64 = T0, adl=2, lev=10.0, cap=1e6) -> Position:
+    p = _position(qty, avg=avg, ts=ts)
+    p.adl_level = adl
+    p.leverage = lev
+    p.margin_mode = "cross"
+    p.max_notional = cap
+    return p
+
+
+def test_settings_refresh_when_snapshot_produces_no_diff_at_all():
+    # the steady state (and the WS-fill-books-before-the-snapshot race): local already agrees on
+    # size/avg/margin, so the differ emits nothing — the settings must still land.
+    rec = _reconciler()
+    st = _local()
+    st.set_position(_inst(), _position(0.003, avg=59_000.0, ts=_passed_seconds(T0, -10)))
+    _mark_in_session(st)
+    snap = _origin(positions=[_settings_pos(0.003)])
+
+    assert Differ(grace="5s").diff(st, snap) == []  # no diff atom for this position
+
+    changed: list[Position] = []
+    a = rec.on_snapshot(st, snap, T0, changed_positions=changed)
+
+    pos = st.get_position(_inst())
+    assert (pos.adl_level, pos.leverage, pos.margin_mode, pos.max_notional) == (2, 10.0, "cross", 1e6)  # type: ignore
+    assert changed == []  # no on_position_change fired for a settings-only refresh
+    assert a == []
+    assert rec.active_keys() == set()  # no task spawned
+
+
+def test_settings_refresh_repeats_on_every_snapshot_without_a_diff():
+    # a venue-side adl/leverage move must propagate even though nothing else ever diffs
+    rec = _reconciler()
+    st = _local()
+    st.set_position(_inst(), _position(0.003, avg=59_000.0, ts=_passed_seconds(T0, -10)))
+    _mark_in_session(st)
+    rec.on_snapshot(st, _origin(positions=[_settings_pos(0.003)]), T0)
+
+    t1 = _passed_seconds(T0, 30)
+    changed: list[Position] = []
+    rec.on_snapshot(
+        st, _origin(positions=[_settings_pos(0.003, ts=t1, adl=4, lev=20.0)], as_of=t1), t1, changed_positions=changed
+    )
+
+    pos = st.get_position(_inst())
+    assert (pos.adl_level, pos.leverage) == (4, 20.0)  # type: ignore
+    assert changed == []
+
+
+def test_settings_applied_alongside_a_position_size_diff():
+    # when the position IS diffed, the snapshot's settings still win and the diff path keeps
+    # producing exactly its own single change entry
+    rec = _reconciler()
+    st = _local()
+    st.set_position(_inst(), _position(0.003, avg=59_000.0, r_pnl=5.0, ts=_passed_seconds(T0, -10)))
+    _mark_in_session(st)
+
+    changed: list[Position] = []
+    rec.on_snapshot(st, _origin(positions=[_settings_pos(0.005, avg=59_100.0)]), T0, changed_positions=changed)
+
+    pos = st.get_position(_inst())
+    assert pos.quantity == 0.005  # type: ignore # size handling unchanged
+    assert pos.r_pnl == 5.0  # type: ignore
+    assert (pos.adl_level, pos.leverage, pos.margin_mode, pos.max_notional) == (2, 10.0, "cross", 1e6)  # type: ignore
+    assert changed == [pos]  # exactly one entry, from the size diff — not doubled by the refresh
+
+
+def test_settings_refresh_does_not_materialize_an_unheld_position():
+    # an immaterial snapshot position for an instrument we don't hold raises no presence diff;
+    # the settings refresh must stay a no-op rather than inventing a local position
+    rec = _reconciler()
+    st = _local()
+    _mark_in_session(st)
+    snap = _origin(positions=[_settings_pos(0.0)])
+
+    assert Differ(grace="5s").diff(st, snap) == []
+
+    changed: list[Position] = []
+    rec.on_snapshot(st, snap, T0, changed_positions=changed)
+
+    assert st.get_position(_inst()) is None
+    assert st.get_positions() == {}
+    assert changed == []
+
+
+def test_settings_refresh_survives_the_stale_snapshot_guard():
+    # a snapshot older than a locally booked deal is skipped for size (rewind guard), but the
+    # venue settings it carries are size-independent and must still land
+    rec = _reconciler()
+    st = _local()
+    st.set_position(_inst(), _position(0.005, avg=59_100.0, ts=T0))
+    _mark_in_session(st)
+    st.mark_position_deal_booked(_inst(), _passed_seconds(T0, 2))  # a deal booked AFTER the snapshot as_of
+    before_qty = st.get_position(_inst()).quantity  # type: ignore
+
+    changed: list[Position] = []
+    rec.on_snapshot(st, _origin(positions=[_settings_pos(0.003)]), T0, changed_positions=changed)
+
+    pos = st.get_position(_inst())
+    assert pos.quantity == before_qty  # type: ignore # rewind guard intact
+    assert (pos.adl_level, pos.leverage) == (2, 10.0)  # type: ignore
+    assert changed == []
+
+
+# --------------------------------------------------------------------------- #
+# Ia. A cancel/update rejection is not proof the order is alive
+# --------------------------------------------------------------------------- #
+# Prod wedge 2026-09-19 (HYPERLIQUID.F 0GUSDC): a maker order filled at the venue, its
+# terminal event was lost, and the executor then repriced it. HL answered the modifies with
+# "Cannot modify canceled or filled order" and every later cancel with "Order was never
+# placed, already canceled, or filled" — for 20h, once every 5s, while the AM held the order
+# ACCEPTED and logged "order is STILL ALIVE at the venue". Both statements are the venue
+# saying the order is GONE; neither is evidence that it is live.
+
+
+def _prime_snapshot_timer(rec: Reconciler, st: AccountState) -> None:
+    # A reconciler's very first tick is always snapshot-due; consume that so the scenario
+    # ticks below carry only what the task under test asked for.
+    rec.on_tick(st, _passed_seconds(T0, -1))
+
+
+def _cancel_rejected(cid: str, *, venue_id=_GEN, cause: RejectCause = RejectCause.UNKNOWN) -> OrderCancelRejectedEvent:
+    vid = f"v_{cid}" if venue_id is _GEN else venue_id
+    return OrderCancelRejectedEvent(
+        instrument=_inst(),
+        client_order_id=cid,
+        venue_order_id=vid,
+        reason="Order was never placed, already canceled, or filled. asset=210",
+        cause=cause,
+    )
+
+
+def _update_rejected(cid: str, *, venue_id=_GEN) -> OrderUpdateRejectedEvent:
+    vid = f"v_{cid}" if venue_id is _GEN else venue_id
+    return OrderUpdateRejectedEvent(
+        instrument=_inst(),
+        client_order_id=cid,
+        venue_order_id=vid,
+        reason="Cannot modify canceled or filled order",
+    )
+
+
+def test_cancel_rejection_spawns_a_resolve_task():
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    actions = rec.on_event(st, _cancel_rejected("X1"), T0)
+    assert rec.active_keys() == {"X1"}  # the rejection is a reason to ASK the venue
+    assert actions == []  # ...after the wait window, not synchronously
+    assert st.get_order("X1").status == OrderStatus.ACCEPTED  # never blind-terminalized
+
+
+def test_update_rejection_spawns_a_resolve_task():
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    rec.on_event(st, _update_rejected("X1"), T0)
+    assert rec.active_keys() == {"X1"}
+
+
+def test_rejection_for_a_terminal_order_spawns_nothing():
+    rec = _reconciler()
+    st = _local(_order("X1", status=OrderStatus.FILLED))
+    rec.on_event(st, _cancel_rejected("X1"), T0)
+    assert rec.active_keys() == set()
+
+
+def test_rejection_for_an_unknown_order_spawns_nothing():
+    rec = _reconciler()
+    st = _local()
+    rec.on_event(st, _cancel_rejected("X1"), T0)
+    assert rec.active_keys() == set()
+
+
+def test_cancel_rejection_does_not_resolve_the_resolve_task():
+    # The wedge: the executor re-issues the cancel every tick, so a rejection lands well
+    # inside the task's wait window. Treating it as "an event for our id arrived" retired the
+    # task before it ever fetched a status — forever.
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    rec.on_snapshot(st, _origin(open_orders=[]), T0)
+    assert rec.active_keys() == {"X1"}
+
+    rec.on_event(st, _cancel_rejected("X1"), _passed_seconds(T0, 1))
+    assert rec.active_keys() == {"X1"}  # still ours — a rejection resolves nothing
+
+    actions = rec.on_tick(st, _passed_seconds(T0, 3))
+    assert actions == [RequestStatus(cid="X1", venue_id="v_X1", instrument=_inst())]
+
+
+def test_repeated_cancel_rejections_end_in_lost():
+    # End to end on the prod shape: nothing but rejections ever arrives. The budget must
+    # still run down and route LOST, so the strategy's slot can clear.
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    _prime_snapshot_timer(rec, st)
+
+    rec.on_event(st, _cancel_rejected("X1"), T0)  # spawns the task
+    for offset in (1, 2, 4, 6):  # the 5s cancel loop, interleaved with the ticks below
+        rec.on_event(st, _cancel_rejected("X1"), _passed_seconds(T0, offset))
+    rec.on_tick(st, _passed_seconds(T0, 3))  # retry 1 -> RequestStatus
+    rec.on_tick(st, _passed_seconds(T0, 5))  # retry 2 -> RequestStatus
+    out = rec.on_tick(st, _passed_seconds(T0, 7))  # exhausted -> LOST
+
+    assert [type(a) for a in out] == [RouteEvent]
+    assert isinstance(out[0].event, OrderLostEvent) and out[0].event.client_order_id == "X1"
+    assert rec.active_keys() == set()
+
+
+def test_the_venue_answer_to_a_rejection_driven_status_fetch_resolves_it():
+    # The happy path the fix buys: HL's orderStatus reply says `filled`, the normal event
+    # path terminalizes the order, and the task drops without a LOST.
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    _prime_snapshot_timer(rec, st)
+    rec.on_event(st, _cancel_rejected("X1"), T0)
+    assert rec.on_tick(st, _passed_seconds(T0, 3)) == [RequestStatus(cid="X1", venue_id="v_X1", instrument=_inst())]
+
+    rec.on_event(
+        st,
+        OrderCanceledEvent(instrument=_inst(), client_order_id="X1", venue_order_id="v_X1"),
+        _passed_seconds(T0, 4),
+    )
+    assert rec.active_keys() == set()
+
+
+def test_a_rate_limited_rejection_does_not_spawn_a_probe():
+    # RATE_LIMITED means our own gate refused to send the request: the venue never saw it,
+    # so the order's state is by definition unchanged. Probing it would only add a read at
+    # the one moment we are trying to shed load.
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    rec.on_event(st, _cancel_rejected("X1", cause=RejectCause.RATE_LIMITED), T0)
+    assert rec.active_keys() == set()
+
+
+def test_a_rate_limited_rejection_still_does_not_resolve_a_task():
+    # Not starting a probe is not the same as answering one: a throttled request carries no
+    # venue state either, so an existing task keeps waiting for a real answer.
+    rec = _reconciler()
+    st = _local(_order("X1"))
+    rec.on_snapshot(st, _origin(open_orders=[]), T0)
+    rec.on_event(st, _cancel_rejected("X1", cause=RejectCause.RATE_LIMITED), _passed_seconds(T0, 1))
+    assert rec.active_keys() == {"X1"}
+
+
+def test_cancel_rejection_does_not_confirm_a_sent_order():
+    # Same rule for AwaitOrderConfirm: a rejection carries no venue state, so it cannot
+    # stand in for the accept we are waiting on.
+    rec = _reconciler()
+    order = _order("X1", status=OrderStatus.SUBMITTED)
+    st = _local(order)
+    rec.on_order_sent(st, order, T0)
+    assert rec.active_keys() == {"X1"}
+
+    rec.on_event(st, _cancel_rejected("X1"), _passed_seconds(T0, 1))
+    assert rec.active_keys() == {"X1"}

@@ -43,6 +43,8 @@ from qubx.core.events import (
 )
 from qubx.core.lookups import lookup
 
+_BOOKED_AT = np.datetime64("2026-08-28T00:00:00", "ns")
+
 T0 = np.datetime64("2026-05-28T00:00:00", "ns")
 T1 = np.datetime64("2026-05-28T00:01:00", "ns")
 
@@ -71,13 +73,19 @@ def _fill(trade_id: str = "t1", amount: float = 0.5, price: float = 100.0) -> De
     return Deal(trade_id=trade_id, order_id="v1", time=T0, amount=amount, price=price, aggressive=True)
 
 
-def _order(state: AccountState, cid: str = "c1", status: OrderStatus = OrderStatus.SUBMITTED, venue_id=None) -> Order:
+def _order(
+    state: AccountState,
+    cid: str = "c1",
+    status: OrderStatus = OrderStatus.SUBMITTED,
+    venue_id=None,
+    side: OrderSide = OrderSide.BUY,
+) -> Order:
     order = Order(
         client_order_id=cid,
         type=OrderType.LIMIT,
         instrument=BTC,
         quantity=1.0,
-        side=OrderSide.BUY,
+        side=side,
         time_in_force="gtc",
         status=status,
         venue_order_id=venue_id,
@@ -606,6 +614,31 @@ def test_futures_fee_debits_settle_balance():
     assert _present(state.get_balance("USDT")).total == 998.0
 
 
+def test_closing_fill_clears_venue_reported_margins():
+    # Venues report margins for OPEN positions only, so a value a snapshot stamped on the
+    # position (set_external_*_margin) has no refresh path once the deal ledger books the size
+    # to zero. The closing fill itself must drop it — otherwise total_maint_margin() and
+    # margin_ratio() keep reporting a maintenance requirement with no position behind it.
+    state = _state()
+    _seed_usdt(state, 1000.0)
+    _order(state, status=OrderStatus.ACCEPTED)
+    apply(state, OrderFilledEvent(instrument=None, client_order_id="c1", fill=_fill("t1", 0.5, 50_000.0)), T1)
+
+    pos = _present(state.get_position(BTC))
+    pos.set_external_maint_margin(107.40)  # as reconcile_position_from_snapshot does
+    pos.set_external_initial_margin(268.5)
+    assert state.total_maint_margin() == 107.40
+    assert state.margin_ratio() < 100.0
+
+    _order(state, cid="c2", status=OrderStatus.ACCEPTED, side=OrderSide.SELL)
+    apply(state, OrderFilledEvent(instrument=None, client_order_id="c2", fill=_fill("t2", -0.5, 51_000.0)), T1)
+
+    assert pos.quantity == 0.0
+    assert state.total_maint_margin() == 0.0
+    assert state.total_initial_margin() == 0.0
+    assert state.margin_ratio() == 100.0
+
+
 # --------------------------------------------------------------------------- #
 # 4.4 — update / cancel-rejected / update-rejected
 # --------------------------------------------------------------------------- #
@@ -648,6 +681,28 @@ def test_cancel_rejected_reverts_to_pre_pending():
     r = apply(state, OrderCancelRejectedEvent(instrument=None, client_order_id="c1", reason="too late"), T1)
     assert r.order is not None and r.order.status is OrderStatus.ACCEPTED
     assert r.order_change is OrderChange.CANCEL_REJECTED
+
+
+def test_cancel_rejected_does_not_advance_last_update_time():
+    # The venue refusing our cancel says nothing new about the order; stamping `now` here is
+    # what starved the Differ's grace gate for 20h in prod (2026-09-19).
+    state = _state()
+    _order(state, status=OrderStatus.ACCEPTED)
+    _present(state.get_order("c1")).last_update_time = T0
+    state.transition_order("c1", OrderStatus.PENDING_CANCEL, T0, venue_state=False)
+    r = apply(state, OrderCancelRejectedEvent(instrument=None, client_order_id="c1", reason="gone"), T1)
+    assert r.order is not None and r.order.status is OrderStatus.ACCEPTED
+    assert r.order.last_update_time == T0
+
+
+def test_update_rejected_does_not_advance_last_update_time():
+    state = _state()
+    _order(state, status=OrderStatus.ACCEPTED)
+    _present(state.get_order("c1")).last_update_time = T0
+    state.transition_order("c1", OrderStatus.PENDING_UPDATE, T0, venue_state=False)
+    r = apply(state, OrderUpdateRejectedEvent(instrument=None, client_order_id="c1", reason="gone"), T1)
+    assert r.order is not None and r.order.status is OrderStatus.ACCEPTED
+    assert r.order.last_update_time == T0
 
 
 def test_cancel_rejected_wrong_state_is_noop():
@@ -814,8 +869,8 @@ USDC_PERP = Instrument(
 def test_futures_deal_marks_settle_currency_as_cash():
     # Round trip on a USDC-settled perp inside a USDT-based state: buy 1 @ 100, sell 1 @ 110.
     state = AccountState("hyperliquid", "USDT")
-    reducer._book_deal(state, USDC_PERP, _fill(amount=1.0, price=100.0))
-    reducer._book_deal(state, USDC_PERP, _fill(trade_id="t2", amount=-1.0, price=110.0))
+    reducer._book_deal(state, USDC_PERP, _fill(amount=1.0, price=100.0), _BOOKED_AT)
+    reducer._book_deal(state, USDC_PERP, _fill(trade_id="t2", amount=-1.0, price=110.0), _BOOKED_AT)
 
     assert state.conversion_rate_to_base("USDC") == 1.0
     assert state.get_balance("USDC").total == pytest.approx(10.0)
@@ -840,9 +895,187 @@ BTC_PERP = Instrument(
 def test_btc_settled_deal_does_not_become_cash():
     # BINANCE.UM:ETHBTC is BTC-settled; 0.01 BTC of realized PnL is not 0.01 of capital.
     state = AccountState("binance.um", "USDT")
-    reducer._book_deal(state, BTC_PERP, _fill(amount=1.0, price=0.05))
-    reducer._book_deal(state, BTC_PERP, _fill(trade_id="t2", amount=-1.0, price=0.06))
+    reducer._book_deal(state, BTC_PERP, _fill(amount=1.0, price=0.05), _BOOKED_AT)
+    reducer._book_deal(state, BTC_PERP, _fill(trade_id="t2", amount=-1.0, price=0.06), _BOOKED_AT)
 
     assert state.conversion_rate_to_base("BTC") is None
     assert state.get_balance("BTC").total == pytest.approx(0.01)
     assert state.total_capital() == 0.0
+
+
+# - a two-stream venue (bybit/okx/bitfinex) delivers fills on watch_my_trades, separately from the
+#   order-status stream. A market order's fill can beat its own submit ack, and the order is already
+#   in state (registered before submit), so what resolves it decides whether it books correctly.
+def _two_stream_market_fill(deal_cid: str | None) -> tuple[AccountState, Order]:
+    state = _state()
+    order = _order(state, status=OrderStatus.SUBMITTED)  # registered, venue id not yet known
+    state.ensure_position(BTC)
+    deal = DealEvent(instrument=BTC, client_order_id=deal_cid, venue_order_id="v1", deal=_fill("t1", 1.0))
+    apply(state, deal, T0)  # the fill arrives FIRST
+    apply(state, OrderAcceptedEvent(instrument=BTC, client_order_id="c1", venue_order_id="v1", accepted_at=T1), T1)
+    apply(state, OrderFilledEvent(instrument=BTC, client_order_id="c1", venue_order_id="v1"), T1)
+    return state, order
+
+
+def test_venue_id_only_fill_before_ack_orphans_the_order():
+    """The defect the client-id seam exists to avoid: with no cid the deal cannot resolve an order
+    whose venue id is not mapped yet, so it materializes a phantom that absorbs the fill."""
+    state, order = _two_stream_market_fill(deal_cid=None)
+
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_quantity == 0.0  # the fill went somewhere else
+    phantom = _present(state.get_order("ext:v1"))
+    assert phantom.origin is OrderOrigin.EXTERNAL and phantom.filled_quantity == 1.0
+    assert state.ensure_position(BTC).quantity == 1.0  # the position is right either way
+
+
+def test_client_id_on_the_fill_resolves_the_real_order():
+    state, order = _two_stream_market_fill(deal_cid="c1")
+
+    assert order.status is OrderStatus.FILLED
+    assert order.filled_quantity == 1.0
+    assert state.get_order("ext:v1") is None  # no phantom
+    assert state.ensure_position(BTC).quantity == 1.0
+
+
+def test_redelivered_trade_does_not_double_book():
+    """The phantom keeps the seen-trade-ids while the venue-id index points at the real order, so a
+    re-delivery (ws replay, hist-deals) books twice. Resolving by cid keeps the dedup intact."""
+    state, _ = _two_stream_market_fill(deal_cid="c1")
+    apply(state, DealEvent(instrument=BTC, client_order_id="c1", venue_order_id="v1", deal=_fill("t1", 1.0)), T1)
+
+    assert state.ensure_position(BTC).quantity == 1.0
+
+
+def test_historical_refetch_of_a_booked_trade_after_eviction_is_a_noop():
+    # A trade booked live, its order then evicted (terminal retention), and the SAME trade
+    # re-fetched by RequestHistDeals behind a later size mismatch (a spot buy's base-asset fee
+    # trims the holding, so every PM spot buy takes this path). The refetch carries only the
+    # venue order id, which no longer resolves; it must not book its fee (or pnl) a second time.
+    state = _state()
+    _order(state, status=OrderStatus.ACCEPTED, venue_id="V1")
+    fill = Deal(
+        trade_id="t1",
+        order_id="V1",
+        time=T0,
+        amount=0.5,
+        price=100.0,
+        aggressive=True,
+        fee_amount=0.05,
+        fee_currency="USDT",
+    )
+    apply(state, OrderFilledEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", fill=fill), T0)
+    pos = _present(state.get_position(BTC))
+    assert pos.commissions == pytest.approx(0.05)
+
+    state.evict_to_history("c1")
+    state.mark_position_reconcile(BTC, T1)
+    r = apply(
+        state, DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=fill, historical=True), T1
+    )
+
+    assert r.deal is None
+    assert pos.commissions == pytest.approx(0.05)
+    assert state.get_order_by_venue_id("V1") is None  # no external phantom materialized
+
+
+def test_historical_trade_never_booked_still_realizes_after_eviction():
+    # The dedup is by trade id: a trade of an evicted order that was never booked live (WS fill
+    # missed) is still recovered realize-only.
+    state = _state()
+    _order(state, status=OrderStatus.ACCEPTED, venue_id="V1")
+    apply(state, OrderFilledEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", fill=_fill("t1", 0.5)), T0)
+    state.evict_to_history("c1")
+    state.mark_position_reconcile(BTC, T1)
+    missed = Deal(
+        trade_id="t2",
+        order_id="V1",
+        time=T0,
+        amount=0.5,
+        price=100.0,
+        aggressive=True,
+        fee_amount=0.05,
+        fee_currency="USDT",
+    )
+    r = apply(
+        state, DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=missed, historical=True), T1
+    )
+
+    assert r.deal is not None
+    assert _present(state.get_position(BTC)).commissions == pytest.approx(0.05)
+
+
+_TRX = Instrument(
+    symbol="TRXUSDT",
+    market_type=MarketType.SPOT,
+    exchange="binance",
+    base="TRX",
+    quote="USDT",
+    settle="USDT",
+    exchange_symbol="TRXUSDT",
+    tick_size=0.0001,
+    lot_size=0.1,
+    min_size=0.1,
+    contract_size=1.0,
+)
+
+
+def _spot_fill(state: AccountState, cid: str, tid: str, amount: float, price: float, fee: float, fee_ccy: str):
+    state.add_order(
+        Order(
+            client_order_id=cid,
+            type=OrderType.MARKET,
+            instrument=_TRX,
+            quantity=abs(amount),
+            side=OrderSide.BUY if amount > 0 else OrderSide.SELL,
+            time_in_force="gtc",
+            status=OrderStatus.ACCEPTED,
+            price=0.0,
+            origin=OrderOrigin.FRAMEWORK,
+        )
+    )
+    deal = Deal(tid, "v" + tid, T0, amount, price, True, fee_amount=fee, fee_currency=fee_ccy)
+    return apply(state, OrderFilledEvent(instrument=_TRX, client_order_id=cid, fill=deal), T1)
+
+
+def test_spot_buy_with_base_asset_fee_books_the_net_holding():
+    # Binance takes a spot buy's fee out of the bought asset: 36.3 bought, 36.2637 held. The fill
+    # books what the venue holds (off the lot grid), the fee's quote value as commission, and the
+    # base balance credited net. A later snapshot agrees: nothing to re-sync.
+    state = _state()
+    _seed_usdt(state, 100.0)
+    _spot_fill(state, "b1", "t1", 36.3, 0.3315, 0.0363, "TRX")
+    pos = _present(state.get_position(_TRX))
+    assert pos.quantity == pytest.approx(36.2637)
+    assert pos.commissions == pytest.approx(0.0363 * 0.3315)
+    assert pos.position_avg_price == pytest.approx(0.3315)
+    assert _present(state.get_balance("TRX")).total == pytest.approx(36.2637)
+    assert _present(state.get_balance("USDT")).total == pytest.approx(100.0 - 36.3 * 0.3315)
+
+    # - 36.2637 + 31 - 0.031
+    _spot_fill(state, "b2", "t2", 31.0, 0.3316, 0.031, "TRX")
+    assert pos.quantity == pytest.approx(67.2327)
+
+    # - a sell pays its fee in the quote: the lots go, the dust stays, as at the venue
+    _spot_fill(state, "s1", "t3", -67.2, 0.3314, 0.0223, "USDT")
+    assert pos.quantity == pytest.approx(0.0327)
+    assert not pos.is_open()
+    assert _present(state.get_balance("TRX")).total == pytest.approx(0.0327)
+
+
+def test_a_buy_on_top_of_dust_books_the_whole_holding():
+    # 0.0973 of dust + 45.2 bought - 0.0452 fee = 45.2521: a lot more than the fill alone nets
+    state = _state()
+    state.set_position(_TRX, Position(_TRX, quantity=0.0973, pos_average_price=0.33))
+    _spot_fill(state, "b1", "t1", 45.2, 0.3311, 0.0452, "TRX")
+    pos = _present(state.get_position(_TRX))
+    assert pos.quantity == pytest.approx(45.2521)
+    assert pos.is_open()
+
+
+def test_snapshot_size_is_the_exact_spot_holding():
+    state = _state()
+    state.set_position(_TRX, Position(_TRX, quantity=36.2637, pos_average_price=0.3315))
+    snap = Position(_TRX, quantity=36.2637, pos_average_price=0.33)
+    assert state.reconcile_position_from_snapshot(snap) is False  # same size: no change reported
+    assert _present(state.get_position(_TRX)).quantity == pytest.approx(36.2637)

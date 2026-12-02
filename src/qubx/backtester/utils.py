@@ -8,6 +8,7 @@ import pandas as pd
 
 from qubx import logger
 from qubx.core.basics import (
+    DEFAULT_MAINTENANCE_MARGIN,
     STABLE_CURRENCIES,
     Balance,
     CtrlChannel,
@@ -114,7 +115,10 @@ class SimulationSetup:
     signal_timeframe: str = "1Min"
     accurate_stop_orders_execution: bool = False
     enable_funding: bool = False
+    maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN
     base_currencies: dict[str, str] = field(init=False, default_factory=dict)
+    # - account -> the markets it trades, its own first, for accounts trading more; see set_accounts
+    account_markets: dict[str, tuple[str, ...]] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         # Per-exchange base currency: explicit mapping wins, else the venue's shared settle
@@ -145,6 +149,26 @@ class SimulationSetup:
             n = len(self.exchanges)
             per_exchange = float(self.capital) / n if n > 0 else float(self.capital)
             self.capital = {exchange: per_exchange for exchange in self.exchanges}
+
+    def set_accounts(self, accounts: dict[str, list[str]] | dict[str, tuple[str, ...]]) -> None:
+        """Trade each account's further markets on that account: one capital pool, their capital
+        merged into the account's. Each market keeps its own simulated exchange (fees, execution).
+        Markets not traded in this setup are ignored."""
+        assert isinstance(self.capital, dict)
+        for account, markets in accounts.items():
+            further = [m for m in markets if m != account and m in self.exchanges]
+            if not further:
+                continue
+            if account not in self.exchanges:
+                raise SimulationConfigError(f"account {account}: not traded in this setup")
+            for market in further:
+                if self.base_currencies[market] != self.base_currencies[account]:
+                    raise SimulationConfigError(
+                        f"account {account}: market {market} has another base currency "
+                        f"({self.base_currencies[market]} vs {self.base_currencies[account]})"
+                    )
+                self.capital[account] = self.capital.get(account, 0.0) + self.capital.pop(market, 0.0)
+            self.account_markets[account] = (account, *further)
 
     def __str__(self) -> str:
         return f"{self.name} {self.setup_type} capital {self.capital} {self.base_currency} for [{','.join(map(lambda x: x.symbol, self.instruments))}] @ {self.exchanges}[{self.commissions}]"
@@ -405,6 +429,7 @@ def recognize_simulation_configuration(
     accurate_stop_orders_execution: bool,
     run_separate_instruments: bool = False,
     enable_funding: bool = False,
+    maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN,
 ) -> list[SimulationSetup]:
     """
     Recognize and create setups based on the provided simulation configuration.
@@ -426,6 +451,7 @@ def recognize_simulation_configuration(
     - accurate_stop_orders_execution (bool): If True, enables more accurate stop order execution simulation.
     - run_separate_instruments (bool): If True, creates separate setups for each instrument.
     - enable_funding (bool): If True, enables funding rate simulation, default is False.
+    - maint_margin_rate (float): Maintenance margin as a fraction of notional for simulated positions.
 
     Returns:
     - list[SimulationSetup]: A list of SimulationSetup objects, each representing a
@@ -447,7 +473,7 @@ def recognize_simulation_configuration(
                 recognize_simulation_configuration(
                     _n + n, v, instruments, exchanges, capital, basic_currency, commissions, 
                     signal_timeframe, accurate_stop_orders_execution, run_separate_instruments,
-                    enable_funding
+                    enable_funding, maint_margin_rate
                 )
             )
 
@@ -468,14 +494,14 @@ def recognize_simulation_configuration(
             if run_separate_instruments:
                 # Create separate setups for each instrument
                 for instrument in setup_instruments:
-                    _s1 = c1[instrument.symbol] if isinstance(_s, pd.DataFrame) else _s
+                    _s1 = _s[instrument.symbol] if isinstance(_s, pd.DataFrame) else _s
                     r.append(
                         SimulationSetup(
                             _t, f"{name}/{instrument.symbol}", _s1, c1,   # type: ignore
                             [instrument],
                             exchanges, capital, basic_currency, commissions, 
                             signal_timeframe, accurate_stop_orders_execution,
-                            enable_funding
+                            enable_funding, maint_margin_rate
                         )
                     )
             else:
@@ -485,7 +511,7 @@ def recognize_simulation_configuration(
                         setup_instruments,
                         exchanges, capital, basic_currency, commissions, 
                         signal_timeframe, accurate_stop_orders_execution,
-                        enable_funding
+                        enable_funding, maint_margin_rate
                     )
                 )
         else:
@@ -495,7 +521,7 @@ def recognize_simulation_configuration(
                         # name + "/" + str(j), s, instruments, exchange, capital, basic_currency, commissions
                         name, s, instruments, exchanges, capital, basic_currency, commissions,  # type: ignore
                         signal_timeframe, accurate_stop_orders_execution, run_separate_instruments,
-                        enable_funding
+                        enable_funding, maint_margin_rate
                     )
                 )
 
@@ -509,7 +535,7 @@ def recognize_simulation_configuration(
                         f"{name}/{instrument.symbol}", configs, None, [instrument],
                         exchanges, capital, basic_currency, commissions, 
                         signal_timeframe, accurate_stop_orders_execution,
-                        enable_funding
+                        enable_funding, maint_margin_rate
                     )
                 )
         else:
@@ -519,7 +545,7 @@ def recognize_simulation_configuration(
                     name, configs, None, instruments,
                     exchanges, capital, basic_currency, commissions, 
                     signal_timeframe, accurate_stop_orders_execution,
-                    enable_funding
+                    enable_funding, maint_margin_rate
                 )
             )
 
@@ -538,7 +564,7 @@ def recognize_simulation_configuration(
                         f"{name}/{instrument.symbol}", _c1, None, [instrument],
                         exchanges, capital, basic_currency, commissions, 
                         signal_timeframe, accurate_stop_orders_execution,
-                        enable_funding
+                        enable_funding, maint_margin_rate
                     )
                 )
         else:
@@ -548,7 +574,7 @@ def recognize_simulation_configuration(
                     name, c1, None, setup_instruments,
                     exchanges, capital, basic_currency, commissions, 
                     signal_timeframe, accurate_stop_orders_execution,
-                    enable_funding
+                    enable_funding, maint_margin_rate
                 )
             )
 

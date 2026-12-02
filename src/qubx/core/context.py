@@ -29,6 +29,7 @@ from qubx.core.basics import (
     TargetPosition,
     TransactionCostsCalculator,
     Transfer,
+    WalletMove,
     dt_64,
     td_64,
 )
@@ -68,7 +69,10 @@ from qubx.core.interfaces import (
     StrategyState,
 )
 from qubx.core.loggers import StrategyLogging
+from qubx.core.lookups import LookupsManager
 from qubx.core.mixins.instrument_service import InstrumentServiceManager
+from qubx.core.mixins.instrument_updates import InstrumentUpdateManager
+from qubx.core.mixins.utils import EXCHANGE_MAPPINGS
 from qubx.core.status import ContextStatus, QubxStatusInfo
 from qubx.data.storage import IStorage
 from qubx.gathering.simplest import SimplePositionGatherer
@@ -105,6 +109,14 @@ def check_transfer_manager(func: Callable) -> Callable:
     return wrapper
 
 
+def _producer_name(producer: Any) -> str:
+    """Label a data provider / connector for the channel-invariant error message."""
+    _exchange = getattr(producer, "exchange", None)
+    if callable(_exchange):
+        return str(_exchange())
+    return str(getattr(producer, "exchange_name", None) or type(producer).__name__)
+
+
 class StrategyContext(IStrategyContext):
     _market_data_provider: IMarketManager
     _universe_manager: IUniverseManager
@@ -117,6 +129,7 @@ class StrategyContext(IStrategyContext):
     _data_providers: list[IDataProvider]  # market data provider
     _logging: StrategyLogging  # recording all activities for the strat: execs, positions, portfolio
     _scheduler: BasicScheduler
+    _channel: CtrlChannel  # the one data bus: connectors publish, the ProcessorThread drains
     _initial_instruments: list[Instrument]
     _strategy_name: str
     _delisting_detector: DelistingDetector
@@ -154,6 +167,7 @@ class StrategyContext(IStrategyContext):
         data_providers: list[IDataProvider],
         account_manager: AccountManager,
         scheduler: BasicScheduler,
+        channel: CtrlChannel,
         time_provider: ITimeProvider,
         instruments: list[Instrument],
         logging: StrategyLogging,
@@ -202,6 +216,19 @@ class StrategyContext(IStrategyContext):
         self._data_providers = data_providers
         self._logging = logging
         self._scheduler = scheduler
+        self._channel = channel
+        # - one bus per context: a producer on a different channel would publish into a
+        #   queue nobody drains, so its events would simply never arrive. `channel` reaches
+        #   connectors through ChannelEmitter rather than the IConnector protocol, so one
+        #   without the attribute is simply not checked.
+        for _label, _producers in (("data provider", tuple(data_providers)), ("connector", tuple(connectors.values()))):
+            for _producer in _producers:
+                _producer_channel = getattr(_producer, "channel", None)
+                if _producer_channel is not None and _producer_channel is not channel:
+                    raise ValueError(
+                        f"{_label} {_producer_name(_producer)} is bound to a different channel "
+                        "than the one passed to StrategyContext"
+                    )
         self._initial_instruments = instruments
 
         self._exporter = exporter
@@ -242,11 +269,17 @@ class StrategyContext(IStrategyContext):
         # Inert (a single None check) in simulation and inline mode.
         self._fit_state = FitCycleState()
 
+        # - a market traded on another market's account (BINANCE spot on a BINANCE.PM account) is
+        #   served by that account's data provider
+        _market_data_providers = _account_market_data_providers(self._data_providers, self._account_manager)
         self._subscription_manager = SubscriptionManager(
             time_provider=self._time_provider,
             data_providers=self._data_providers,
+            market_data_providers=_market_data_providers,
+            channel=self._channel,
             health_monitor=self._health_monitor,
             strategy_state=self._strategy_state,
+            status=self._status,
             default_base_subscription=DataType.ORDERBOOK[0, 1]
             if not self._data_providers[0].is_simulation
             else DataType.NONE,
@@ -259,6 +292,7 @@ class StrategyContext(IStrategyContext):
         self._market_data_provider = MarketManager(
             time_provider=self._time_provider,
             data_providers=self._data_providers,
+            market_data_providers=_market_data_providers,
             universe_manager=self,
             aux_data_storage=aux_data_storage,
             max_buffer_size=_mc_default_length,
@@ -317,6 +351,13 @@ class StrategyContext(IStrategyContext):
             fit_executor=fit_executor,
             fit_soft_deadline_s=fit_soft_deadline_s,
             fit_state=self._fit_state,
+        )
+
+        self._instrument_update_manager = InstrumentUpdateManager(
+            context=self,
+            strategy=self.strategy,
+            data_providers=self._data_providers,
+            check_delistings=self._processing_manager.check_delistings,
         )
 
         # Late-wire the processing manager into the account manager (the AM is built
@@ -419,7 +460,7 @@ class StrategyContext(IStrategyContext):
         self._scheduler.run()
 
         # - create incoming market data processing
-        databus = self._data_providers[0].channel
+        databus = self._channel
         databus.register(self)
 
         # - bring up exchange connectors (no-op in simulation)
@@ -461,6 +502,7 @@ class StrategyContext(IStrategyContext):
 
         # - for live we run loop
         if not self.is_simulation:
+            self._instrument_update_manager.start(LookupsManager())
             self._thread_data_loop = Thread(
                 target=self.__process_incoming_data_loop, args=(databus,), daemon=True, name="ProcessorThread"
             )
@@ -527,6 +569,11 @@ class StrategyContext(IStrategyContext):
 
         # PRIORITY 2: Stop data providers and thread
 
+        try:
+            self._instrument_update_manager.stop()
+        except Exception as e:
+            logger.error(f"[StrategyContext] :: Failed to stop instrument updates: {e}")
+
         # Close data providers
         if self._thread_data_loop:
             try:
@@ -543,7 +590,7 @@ class StrategyContext(IStrategyContext):
 
             # Stop the channel
             try:
-                self._data_providers[0].channel.stop()
+                self._channel.stop()
             except Exception as e:
                 logger.error(f"[StrategyContext] :: Failed to stop data channel: {e}")
 
@@ -580,6 +627,14 @@ class StrategyContext(IStrategyContext):
             self._health_monitor.stop()
         except Exception as e:
             logger.error(f"[StrategyContext] :: Failed to stop health monitor: {e}")
+            logger.opt(colors=False).error(traceback.format_exc())
+
+        # - stop the subscription watchdog thread (None in simulation): a context recreated
+        #   in-process must not leave a ticking thread bound to this (now-abandoned) status
+        try:
+            self._subscription_manager.stop()
+        except Exception as e:
+            logger.error(f"[StrategyContext] :: Failed to stop subscription watchdog: {e}")
             logger.opt(colors=False).error(traceback.format_exc())
 
         # PRIORITY 5: Stop metric emitter and data exporter
@@ -641,6 +696,11 @@ class StrategyContext(IStrategyContext):
         return self._status.info
 
     @property
+    def channel(self) -> CtrlChannel:
+        # - framework-internal: not on IStrategyContext, strategies wake handlers via post_event()
+        return self._channel
+
+    @property
     def is_simulation(self) -> bool:
         return self._data_providers[0].is_simulation
 
@@ -675,6 +735,12 @@ class StrategyContext(IStrategyContext):
 
     def get_base_currency(self, exchange: str | None = None) -> str:
         return self.account.get_base_currency(exchange)
+
+    def get_account_markets(self) -> dict[str, tuple[str, ...]]:
+        return self.account.get_account_markets()
+
+    def account_of(self, exchange: str) -> str:
+        return self.account.account_of(exchange)
 
     # balance and position information
     def get_balances(self, exchange: str | None = None) -> list[Balance]:
@@ -786,6 +852,9 @@ class StrategyContext(IStrategyContext):
     def get_withdrawable_balance(self, exchange: str | None = None) -> float:
         return self.account.get_withdrawable_balance(exchange)
 
+    def get_collateral_equity(self, exchange: str | None = None) -> float:
+        return self.account.get_collateral_equity(exchange)
+
     def get_margin_ratio(self, exchange: str | None = None) -> float:
         return self.account.get_margin_ratio(exchange)
 
@@ -835,6 +904,35 @@ class StrategyContext(IStrategyContext):
         # TODO: we need to generate target position and apply it in the processing manager
         # - one of the options is to have multiple entry levels in TargetPosition class
         return self._trading_manager.trade(instrument, amount, price, time_in_force, **options)
+
+    def convert_currency(
+        self,
+        exchange: str,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        *,
+        limit_price: float | None = None,
+        max_slippage_bps: float = 10.0,
+    ) -> str:
+        self._assert_not_fit_thread("convert_currency")
+        return self._trading_manager.convert_currency(
+            exchange, from_currency, to_currency, amount, limit_price=limit_price, max_slippage_bps=max_slippage_bps
+        )
+
+    def wallet_moves(self, exchange: str) -> list[WalletMove]:
+        return self._trading_manager.wallet_moves(exchange)
+
+    def move_funds(self, exchange: str, currency: str | None, src: str, dst: str, amount: float | None = None) -> str:
+        self._assert_not_fit_thread("move_funds")
+        return self._trading_manager.move_funds(exchange, currency, src, dst, amount)
+
+    def debt_repayments(self, exchange: str) -> list[str]:
+        return self._trading_manager.debt_repayments(exchange)
+
+    def repay_debt(self, exchange: str, currency: str, amount: float | None = None) -> str:
+        self._assert_not_fit_thread("repay_debt")
+        return self._trading_manager.repay_debt(exchange, currency, amount)
 
     def submit_orders(self, order_requests: list[OrderRequest]) -> list[Order]:
         self._assert_not_fit_thread("submit_orders")
@@ -1049,6 +1147,25 @@ class StrategyContext(IStrategyContext):
         self._assert_not_fit_thread("schedule")
         return self._processing_manager.schedule(cron_schedule, method)
 
+    def register_handler(self, name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        self._assert_not_fit_thread("register_handler")
+        self._processing_manager.register_handler(name, method)
+
+    def has_handler(self, name: str) -> bool:
+        # - a dict membership read: no fit-thread tripwire, safe from any thread
+        return self._processing_manager.has_handler(name)
+
+    def post_event(self, name: str, payload: Any = None) -> None:
+        # - live, the channel send is a Queue.put_nowait, so this is callable from any thread
+        #   and the handler runs on the ProcessorThread; SimulatedCtrlChannel instead dispatches
+        #   synchronously on the caller, so in simulation post only from the strategy thread.
+        #   The payload is handed over, not copied — see IStrategyContext.post_event.
+        # - the guard: an unknown name would decay into a bogus MarketEvent(instrument=None)
+        #   delivered to on_market_data (ProcessingManager._process_custom_event)
+        if not self._processing_manager.has_handler(name):
+            raise ValueError(f"post_event: '{name}' has no registered handler (call register_handler first)")
+        self._channel.send((None, name, payload, False))
+
     def unschedule(self, event_id: str) -> bool:
         self._assert_not_fit_thread("unschedule")
         return self._processing_manager.unschedule(event_id)
@@ -1175,3 +1292,17 @@ class StrategyContext(IStrategyContext):
         __strategy.ctx = self
         set_parameters_to_object(__strategy, **config if config else {})
         return __strategy
+
+
+def _account_market_data_providers(
+    data_providers: list[IDataProvider], account_manager: AccountManager
+) -> dict[str, IDataProvider]:
+    """Market -> its account's data provider, for each market without a provider of its own."""
+    by_exchange = {dp.exchange(): dp for dp in data_providers}
+    out: dict[str, IDataProvider] = {}
+    for account, markets in account_manager.get_account_markets().items():
+        provider = by_exchange.get(account) or by_exchange.get(EXCHANGE_MAPPINGS.get(account, ""))
+        if provider is None:
+            continue
+        out |= {market: provider for market in markets if market not in by_exchange and market != account}
+    return out

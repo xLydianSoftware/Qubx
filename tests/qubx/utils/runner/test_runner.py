@@ -42,6 +42,18 @@ def _wait_until(condition, timeout: float = 10.0, poll: float = 0.05) -> bool:
     return condition()
 
 
+def _returns_data_provider(mock_get_data_provider, mock_data_provider):
+    """Patched ConnectorRegistry.get_data_provider that adopts the channel the runner built,
+    the way a real provider does — StrategyContext requires one bus across every producer."""
+
+    def _build(_name, build_ctx):
+        mock_data_provider.channel = build_ctx.channel
+        return mock_data_provider
+
+    mock_get_data_provider.side_effect = _build
+    return mock_data_provider
+
+
 class TestRunStrategyYaml:
     @pytest.fixture
     def temp_config_file(self):
@@ -230,7 +242,7 @@ class TestRunStrategyYaml:
         from qubx.utils.runner.configs import load_strategy_config_from_yaml
         from qubx.utils.runner.runner import create_strategy_context
 
-        mock_create_data_provider.return_value = mock_data_provider
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
         mock_live_time_provider_class.return_value = mock_time_provider
 
         # - no warmup: focus the test on construction-time wiring (warmup is exercised elsewhere)
@@ -300,7 +312,7 @@ class TestRunStrategyYaml:
         from qubx.utils.runner.configs import load_strategy_config_from_yaml
         from qubx.utils.runner.runner import create_strategy_context
 
-        mock_create_data_provider.return_value = mock_data_provider
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
         mock_live_time_provider_class.return_value = mock_time_provider
 
         config = load_strategy_config_from_yaml(temp_config_file)
@@ -353,7 +365,7 @@ class TestRunStrategyYaml:
         from qubx.utils.runner.configs import load_strategy_config_from_yaml
         from qubx.utils.runner.runner import create_strategy_context
 
-        mock_create_data_provider.return_value = mock_data_provider
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
         mock_live_time_provider_class.return_value = mock_time_provider
         # Faithful to live: the PM data provider self-reports the venue name (the
         # data-side EXCHANGE_MAPPINGS fallback bridges quote lookups by BINANCE.UM).
@@ -411,6 +423,241 @@ class TestRunStrategyYaml:
         ctx.account.on_market_quote(btc, quote)
         assert ctx.account.get_position(btc).last_update_price == quote.mid_price()
 
+    @pytest.mark.parametrize(
+        "paper_block, accounts_file, capital, commissions",
+        [
+            ({"capital": 10_000.0, "commissions": "vip1_usdt"}, None, 10_000.0, "vip1_usdt"),
+            (None, 'initial_capital = 5000.0\ncommissions = "vip9_usdt"\n', 5_000.0, "vip9_usdt"),
+            (
+                {"capital": 10_000.0, "commissions": "vip1_usdt"},
+                'initial_capital = 5000.0\ncommissions = "vip9_usdt"\n',
+                10_000.0,
+                "vip1_usdt",
+            ),
+            (None, None, 100_000.0, None),
+        ],
+        ids=["config-only", "accounts-file-only", "config-wins-over-accounts-file", "neither-gives-defaults"],
+    )
+    @patch("qubx.utils.runner.runner.LiveTimeProvider")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
+    def test_paper_capital_and_commissions_source(
+        self,
+        mock_create_data_provider,
+        mock_live_time_provider_class,
+        paper_block,
+        accounts_file,
+        capital,
+        commissions,
+        tmp_path,
+        temp_config_file,
+        mock_data_provider,
+        mock_time_provider,
+    ):
+        mock_live_time_provider_class.return_value = mock_time_provider
+        ctx = self._capital_and_fees_context(
+            mock_create_data_provider, mock_data_provider, tmp_path, temp_config_file, paper_block, accounts_file
+        )
+
+        assert ctx.account.get_balance("USDT", exchange="BINANCE.UM").total == capital
+        expected_fees = lookup.find_fees("BINANCE.UM", commissions)
+        fees = ctx.account.get_fees_calculator("BINANCE.UM")
+        assert (fees.maker, fees.taker) == (expected_fees.maker, expected_fees.taker)
+
+    @patch("qubx.utils.runner.runner.LiveTimeProvider")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_connector")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
+    def test_live_run_ignores_the_paper_block(
+        self,
+        mock_create_data_provider,
+        mock_get_connector,
+        mock_live_time_provider_class,
+        tmp_path,
+        temp_config_file,
+        mock_data_provider,
+        mock_time_provider,
+    ):
+        mock_live_time_provider_class.return_value = mock_time_provider
+        mock_get_connector.side_effect = lambda _name, build_ctx: MagicMock(channel=build_ctx.channel)
+        ctx = self._capital_and_fees_context(
+            mock_create_data_provider,
+            mock_data_provider,
+            tmp_path,
+            temp_config_file,
+            paper_block={"capital": 10_000.0, "commissions": "vip1_usdt"},
+            accounts_file='initial_capital = 5000.0\ncommissions = "vip9_usdt"\n',
+            paper=False,
+        )
+
+        expected_fees = lookup.find_fees("BINANCE.UM", "vip9_usdt")
+        fees = ctx.account.get_fees_calculator("BINANCE.UM")
+        assert (fees.maker, fees.taker) == (expected_fees.maker, expected_fees.taker)
+        # - a live account starts empty until the venue snapshot arrives
+        assert ctx.account.get_total_capital("BINANCE.UM") == 0.0
+
+    def _capital_and_fees_context(
+        self,
+        mock_create_data_provider,
+        mock_data_provider,
+        tmp_path,
+        temp_config_file,
+        paper_block: dict | None,
+        accounts_file: str | None,
+        paper: bool = True,
+    ):
+        from qubx.utils.runner.configs import load_strategy_config_from_yaml
+        from qubx.utils.runner.runner import create_strategy_context
+
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
+
+        raw = yaml.safe_load(temp_config_file.read_text())
+        if paper_block is not None:
+            raw["live"]["exchanges"]["BINANCE.UM"]["paper"] = paper_block
+        config_path = tmp_path / "paper.yml"
+        config_path.write_text(yaml.dump(raw))
+        config = load_strategy_config_from_yaml(config_path)
+        config.live.warmup = None
+
+        accounts_path = tmp_path / "accounts.toml"
+        if accounts_file is not None:
+            accounts_path.write_text('[[defaults]]\nexchange = "BINANCE.UM"\n' + accounts_file)
+        acc_manager = AccountConfigurationManager(account_config=accounts_path)
+
+        class MockStrategy(IStrategy):
+            def on_init(self, initializer: IStrategyInitializer) -> None:
+                initializer.set_base_subscription(DataType.OHLC["1h"])
+
+        with patch(
+            "qubx.utils.runner.runner.class_import",
+            side_effect=lambda arg: MockStrategy if arg == "strategy" else class_import(arg),
+        ):
+            return create_strategy_context(
+                config=config,
+                account_manager=acc_manager,
+                paper=paper,
+                restored_state=None,
+                stg_name="capital_and_fees_test",
+            )
+
+    def _pm_spot_context(
+        self,
+        mock_create_data_provider,
+        mock_data_provider,
+        temp_config_file,
+        venue="BINANCE.PM",
+        markets=("BINANCE.UM", "BINANCE"),
+        ignore_assets=(),
+    ):
+        from qubx.utils.runner.configs import load_strategy_config_from_yaml
+        from qubx.utils.runner.runner import create_strategy_context
+
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
+        mock_data_provider.exchange.return_value = venue
+        config = load_strategy_config_from_yaml(temp_config_file)
+        config.live.warmup = None
+        section = config.live.exchanges["BINANCE.UM"]
+        section.universe = ["BTCUSDT", "BINANCE:BTCUSDT"]
+        section.markets = list(markets)
+        section.ignore_assets = list(ignore_assets) if ignore_assets else None
+        config.live.exchanges = {venue: section}
+
+        class MockStrategy(IStrategy):
+            def on_init(self, initializer: IStrategyInitializer) -> None:
+                initializer.set_base_subscription(DataType.OHLC["1h"])
+
+        acc_manager = MagicMock(spec=AccountConfigurationManager)
+        acc_manager.get_exchange_settings.return_value = MagicMock(
+            base_currency="USDT", initial_capital=100_000.0, commissions="vip0_usdt", testnet=False
+        )
+        with patch(
+            "qubx.utils.runner.runner.class_import",
+            side_effect=lambda arg: MockStrategy if arg == "strategy" else class_import(arg),
+        ):
+            return create_strategy_context(
+                config=config,
+                account_manager=acc_manager,
+                paper=True,
+                restored_state=None,
+                stg_name="pm_spot_test",
+            )
+
+    @patch("qubx.utils.runner.runner.LiveTimeProvider")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
+    def test_pm_account_trades_spot_as_a_market_of_its_own(
+        self,
+        mock_create_data_provider,
+        mock_live_time_provider_class,
+        temp_config_file,
+        mock_data_provider,
+        mock_time_provider,
+    ):
+        mock_live_time_provider_class.return_value = mock_time_provider
+        ctx = self._pm_spot_context(mock_create_data_provider, mock_data_provider, temp_config_file)
+
+        # - one account (BINANCE.UM) trading two markets; paper simulates each market's execution and fees
+        assert ctx.exchanges == ["BINANCE.UM"]
+        assert ctx.account.get_account_markets() == {"BINANCE.UM": ("BINANCE.UM", "BINANCE")}
+        assert ctx.account.account_of("BINANCE") == "BINANCE.UM"
+        assert set(ctx._connectors) == {"BINANCE.UM", "BINANCE"}
+        assert {i.exchange for i in ctx._initial_instruments} == {"BINANCE.UM", "BINANCE"}
+        assert ctx.account.get_fees_calculator("BINANCE").taker != ctx.account.get_fees_calculator("BINANCE.UM").taker
+        # - the capital is seeded once, into the account
+        assert ctx.account.get_total_capital() == 100_000.0
+
+        # - a spot order executes on the spot market's connector; spot data comes from the PM provider
+        spot = self._find_instrument("BINANCE", "BTCUSDT")
+        quote = Quote(time=np.datetime64("now"), bid=100_000.0, ask=100_001.0, bid_size=1.0, ask_size=1.0)
+        ctx._connectors["BINANCE"].process_market_data(spot, quote)
+        order = ctx.trade(spot, 0.01)
+        assert order.instrument == spot
+        assert ctx._market_data_provider._get_data_provider("BINANCE") is mock_data_provider
+        assert ctx._subscription_manager._get_data_provider("BINANCE") is mock_data_provider
+
+    @patch("qubx.utils.runner.runner.LiveTimeProvider")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
+    def test_a_market_the_venue_account_cannot_trade_is_rejected(
+        self,
+        mock_create_data_provider,
+        mock_live_time_provider_class,
+        temp_config_file,
+        mock_data_provider,
+        mock_time_provider,
+    ):
+        mock_live_time_provider_class.return_value = mock_time_provider
+        with pytest.raises(ValueError, match="cannot trade"):
+            self._pm_spot_context(
+                mock_create_data_provider,
+                mock_data_provider,
+                temp_config_file,
+                venue="BINANCE.UM",
+                markets=("BINANCE.UM", "BINANCE"),
+            )
+        with pytest.raises(ValueError, match="own market"):
+            self._pm_spot_context(mock_create_data_provider, mock_data_provider, temp_config_file, markets=("BINANCE",))
+
+    @patch("qubx.utils.runner.runner.LiveTimeProvider")
+    @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
+    def test_ignore_assets_needs_an_account_that_trades_spot(
+        self,
+        mock_create_data_provider,
+        mock_live_time_provider_class,
+        temp_config_file,
+        mock_data_provider,
+        mock_time_provider,
+    ):
+        mock_live_time_provider_class.return_value = mock_time_provider
+        ctx = self._pm_spot_context(
+            mock_create_data_provider, mock_data_provider, temp_config_file, ignore_assets=("bnb",)
+        )
+        assert ctx.exchanges == ["BINANCE.UM"]
+        with pytest.raises(ValueError, match="ignore_assets"):
+            self._pm_spot_context(
+                mock_create_data_provider,
+                mock_data_provider,
+                temp_config_file,
+                markets=("BINANCE.UM",),
+                ignore_assets=("BNB",),
+            )
+
     @patch("qubx.utils.runner.runner.LiveTimeProvider")
     @patch("qubx.utils.runner.runner.ConnectorRegistry.get_data_provider")
     @patch("qubx.utils.runner.runner.CtrlChannel")
@@ -431,7 +678,7 @@ class TestRunStrategyYaml:
         assert isinstance(channel, CtrlChannel)
 
         mock_ctrl_channel_class.return_value = channel
-        mock_create_data_provider.return_value = mock_data_provider
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
         mock_live_time_provider_class.return_value = mock_time_provider
 
         # Create mock restored state with positions
@@ -531,7 +778,7 @@ class TestRunStrategyYaml:
         assert isinstance(channel, CtrlChannel)
 
         mock_ctrl_channel_class.return_value = channel
-        mock_create_data_provider.return_value = mock_data_provider
+        _returns_data_provider(mock_create_data_provider, mock_data_provider)
         mock_live_time_provider_class.return_value = mock_time_provider
 
         QubxLogConfig.set_log_level("DEBUG")

@@ -18,9 +18,10 @@ paths need from market data is `lowercaseId`/`symbol`/contract flags.
 
 import asyncio
 
+import ccxt
 import pytest
 
-from qubx.connectors.ccxt.exchanges.binance.exchange import BinanceQVUSDM
+from qubx.connectors.ccxt.exchanges.binance.exchange import BINANCE_UM_MM, BinancePortfolioMargin, BinanceQVUSDM
 
 
 def run(coro):
@@ -70,7 +71,7 @@ def _usdm_market(base: str, amount_precision: float, price_precision: float) -> 
             "cost": {"min": None, "max": None},
             "leverage": {"min": 1, "max": 125},
         },
-        "info": {},
+        "info": {"orderTypes": ["LIMIT", "MARKET", "STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"]},
         "created": None,
         "marginModes": {"cross": True, "isolated": True},
     }
@@ -145,14 +146,17 @@ class TestBinanceUsdmWsUrlSplit:
         assert url.startswith("wss://fstream.binance.com/market/ws/"), url
 
     def test_private_ws_url_uses_split_path(self, offline_binance_usdm):
-        url = offline_binance_usdm.get_private_ws_url("future", "DUMMY_LISTEN_KEY")
+        ex = offline_binance_usdm
+        market_type = ex.get_market_type("watchOrders", ex.market("BTC/USDT:USDT"))
+        url = ex.get_private_ws_url(market_type, "DUMMY_LISTEN_KEY")
         assert url == "wss://fstream.binance.com/private/ws?listenKey=DUMMY_LISTEN_KEY"
 
     def test_spot_and_delivery_hosts_are_unchanged(self, offline_binance_usdm):
         # Binance's migration only affects USDⓈ-M. Spot and Coin-M stay legacy.
+        # ccxt 4.5.89 keys the Coin-M url "inverse" (was "delivery").
         ex = offline_binance_usdm
         assert ex.get_ws_url("spot", "public") == "wss://stream.binance.com:9443/ws"
-        assert ex.get_ws_url("delivery", "public") == "wss://dstream.binance.com/ws"
+        assert ex.get_ws_url("inverse", "public") == "wss://dstream.binance.com/ws"
 
 
 class TestBinanceUnWatchBidsAsks:
@@ -287,3 +291,142 @@ class TestBinanceCidOnlyEditRequest:
         assert "newClientOrderId" not in captured
         assert captured["origClientOrderId"] == "qubx-cid-1"
         assert captured["symbol"] == "BTCUSDT"
+
+
+class TestBinanceUsdmDescribeChain:
+    """ccxt 4.5.89's pro binanceusdm.describe builds on describe_data(), skipping BinanceQV.describe
+    in this MRO — BinanceQVUSDM merges BinanceQV's additions itself."""
+
+    @pytest.mark.parametrize("cls", [BinanceQVUSDM, BinancePortfolioMargin, BINANCE_UM_MM])
+    def test_qv_additions_reach_usdm_subclasses(self, cls):
+        ex = cls({})
+        try:
+            assert ex.options["watchTrades"]["name"] == "aggTrade"
+            with pytest.raises(ccxt.InsufficientFunds):
+                ex.handle_errors(
+                    400,
+                    "Bad Request",
+                    "https://fapi.binance.com/fapi/v1/order",
+                    "POST",
+                    {},
+                    '{"code":-2019,"msg":"Margin is insufficient."}',
+                    {"code": -2019, "msg": "Margin is insufficient."},
+                    None,
+                    None,
+                )
+        finally:
+            run(ex.close())
+
+
+class TestBinanceUsdmOrderWs:
+    def test_create_and_cancel_order_ws_use_the_fapi_ws_api(self, offline_binance_usdm):
+        ex = offline_binance_usdm
+        ex.apiKey, ex.secret = "k", "s"
+        urls = []
+
+        async def fake_watch(url, *args, **kwargs):
+            urls.append(url)
+            return {}
+
+        ex.watch = fake_watch
+        run(ex.create_order_ws("BTC/USDT:USDT", "limit", "buy", 0.01, 25000.0, {"clientOrderId": "qubx-1"}))
+        run(ex.cancel_order_ws("123", "BTC/USDT:USDT"))
+        assert urls == ["wss://ws-fapi.binance.com/ws-fapi/v1"] * 2
+
+
+class TestListenKeyKeepAlive:
+    """The user-data listen key must be kept alive for as long as its stream is subscribed.
+
+    ccxt 4.5.89 re-arms ``keep_alive_listen_key`` only after finding a client that holds the
+    stream's subscription, but looks the clients up with ``safe_dict``, which returns None for a
+    ``Client`` object: the keep-alive ran once and never again. On a quiet account (no user-data
+    events, so ``watch_orders`` never re-authenticated) the key expired ~60 min later and the
+    stream went silent with no error. Measured on BINANCE.PM 2026-10-23 with a 15 s refresh rate:
+    1 PUT in 70 s on ccxt 4.5.89, 4 on 4.5.46.
+    """
+
+    @staticmethod
+    async def _count_keep_alives(ex, put_name: str, auth_type: str, url: str, subscribed: bool, fail: bool = False):
+        ex.asyncio_loop = asyncio.get_running_loop()
+        ex.options["listenKeyRefreshRate"] = 20
+        ex.options[auth_type] = {"listenKey": "LK", "lastAuthenticatedTime": 0}
+        calls = []
+
+        async def put(params={}):
+            calls.append(params)
+            if fail:
+                raise ccxt.NetworkError("down")
+            return {}
+
+        setattr(ex, put_name, put)
+        client = ex.client(url)
+        if subscribed:
+            client.subscriptions[auth_type] = True
+        await ex.keep_alive_listen_key({"portfolioMargin": True} if put_name.startswith("papi") else {})
+        await asyncio.sleep(0.25)
+        client.subscriptions.clear()  # - stop the chain before the loop closes
+        await asyncio.sleep(0.05)
+        await ex.close()
+        return len(calls)
+
+    def test_pm_keep_alive_rearms_while_the_stream_is_subscribed(self):
+        ex = BinancePortfolioMargin({})
+        n = run(self._count_keep_alives(ex, "papiPutListenKey", "linear", "wss://fstream.binance.com/pm/ws/LK", True))
+        assert n >= 3, n
+
+    def test_um_keep_alive_rearms_while_the_stream_is_subscribed(self):
+        ex = BinanceQVUSDM({})
+        n = run(
+            self._count_keep_alives(
+                ex, "fapiPrivatePutListenKey", "linear", "wss://fstream.binance.com/private/ws?listenKey=LK", True
+            )
+        )
+        assert n >= 3, n
+
+    def test_keep_alive_stops_once_nothing_is_subscribed(self):
+        ex = BinancePortfolioMargin({})
+        n = run(self._count_keep_alives(ex, "papiPutListenKey", "linear", "wss://fstream.binance.com/pm/ws/LK", False))
+        assert n == 1, n
+
+    def test_failed_keep_alive_is_not_rearmed(self):
+        # - ccxt drops the key on failure; the next authenticate() creates a fresh one
+        ex = BinancePortfolioMargin({})
+        n = run(
+            self._count_keep_alives(
+                ex, "papiPutListenKey", "linear", "wss://fstream.binance.com/pm/ws/LK", True, fail=True
+            )
+        )
+        assert n == 1, n
+
+
+class TestListenKeyExpired:
+    """Binance pushes ``listenKeyExpired`` on the user stream and then delivers nothing more on it. ccxt has no handler
+    for the event, so the stream went silent with no error (measured BINANCE.PM 2026-10-23: event at +80 min, an order
+    filled 10 min later produced no message). The watcher must fail, so the connector's loop re-authenticates."""
+
+    def test_expiry_rejects_the_watchers_and_drops_the_key(self):
+        async def go():
+            ex = BinancePortfolioMargin({})
+            ex.asyncio_loop = asyncio.get_running_loop()
+            ex.options["linear"] = {"listenKey": "LK", "lastAuthenticatedTime": 123}
+            client = ex.client("wss://fstream.binance.com/pm/ws/LK")
+            future = client.future("orders")
+            ex.handle_message(client, {"e": "listenKeyExpired", "E": 1792715176064, "listenKey": "LK"})
+            with pytest.raises(ccxt.NetworkError):
+                await asyncio.wait_for(future, 1)
+            options = dict(ex.options["linear"])
+            assert "wss://fstream.binance.com/pm/ws/LK" not in ex.clients
+
+            async def post(params={}):
+                return {"listenKey": "LK2"}
+
+            ex.papiPostListenKey = post
+            ex.delay = lambda *a: None  # - no keep-alive chain in the test
+            await ex.authenticate({"portfolioMargin": True})
+            renewed = ex.options["linear"]["listenKey"]
+            await ex.close()
+            return options, renewed
+
+        options, renewed = run(go())
+        assert options["listenKey"] is None and options["lastAuthenticatedTime"] == 0
+        assert renewed == "LK2"

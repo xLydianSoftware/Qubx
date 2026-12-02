@@ -16,7 +16,7 @@ import datetime
 import traceback
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, runtime_checkable
 
 import numpy as np
 import pandas as pd
@@ -25,8 +25,13 @@ from qubx import logger
 from qubx.core.basics import (
     Balance,
     CtrlChannel,
+    CurrencyConversion,
     Deal,
+    DebtRepaid,
+    FundsMoved,
     Instrument,
+    InstrumentChanges,
+    InstrumentUpdate,
     ITimeProvider,
     MarketEvent,
     MarketType,
@@ -42,6 +47,7 @@ from qubx.core.basics import (
     TransactionCostsCalculator,
     Transfer,
     TriggerEvent,
+    WalletMove,
     dt_64,
     td_64,
 )
@@ -51,6 +57,9 @@ from qubx.core.helpers import set_parameters_to_object
 from qubx.core.series import OHLCV, Bar, GenericSeries, Quote
 from qubx.core.status import NORMAL_STATUS, ContextStatus, QubxStatusInfo
 from qubx.data.storage import IReader, IStorage
+
+if TYPE_CHECKING:
+    from qubx.health.status import ExchangeDataStatus
 
 RemovalPolicy = Literal["close", "wait_for_close", "wait_for_change"]
 
@@ -196,6 +205,17 @@ class ITradeDataExport:
         """
         pass
 
+    def get_export_info(self) -> dict[str, list[str]]:
+        """
+        Describe what this exporter publishes: export kind -> destination identifiers.
+
+        Kinds are "signals", "targets", "position_changes"; destinations are e.g.
+        Redis stream names. Read once at startup for the runtime-info blob, so the
+        platform can join exported streams to their consumers. Exporters that
+        publish nothing (or have nothing enabled) return an empty dict.
+        """
+        return {}
+
     def stop(self) -> None:
         """Stop the exporter and release resources.
 
@@ -214,6 +234,21 @@ class IAccountViewer:
 
     account_id: str
 
+    def get_account_markets(self) -> dict[str, tuple[str, ...]]:
+        """Every account -> the markets it trades, its own first.
+
+        An account is named after its own market and usually trades only that one. A venue account
+        may trade more (``ExchangeConfig.markets``): a BINANCE.PM portfolio-margin account is
+        ``BINANCE.UM`` and trades ``(BINANCE.UM, BINANCE)``, perps and spot. Positions and orders
+        are per market; capital, balances, leverage and margin are per account.
+        """
+        ...
+
+    def account_of(self, exchange: str) -> str:
+        """The account that trades the market ``exchange``: itself unless it is a market of another
+        account (BINANCE spot -> BINANCE.UM on a portfolio-margin account)."""
+        ...
+
     def get_base_currency(self, exchange: str | None = None) -> str:
         """Get the base currency for the account.
 
@@ -230,6 +265,16 @@ class IAccountViewer:
 
         Returns:
             float: Total account capital
+        """
+        ...
+
+    def get_collateral_equity(self, exchange: str | None = None) -> float:
+        """Equity after the venue's collateral discount (haircut) — what margin and
+        liquidation are measured against. Equals ``get_total_capital`` where the venue
+        reports no such figure (no haircut, simulation, backtests).
+
+        Returns:
+            float: Collateral equity in the account's base currency
         """
         ...
 
@@ -453,6 +498,12 @@ class IAccountViewer:
         (depends on the per-instrument leverage tier and margin mode).
         Useful for "can I open more?" sizing decisions.
 
+        In live this is the venue-reported account total when the venue provides
+        one (e.g. Binance ``totalInitialMargin``, OKX ``imr``); otherwise it is
+        summed over ``Position.initial_margin``. The venue total may be scoped
+        differently from a position sum (cross-only on some venues, or including
+        open-order margin) — it is the venue's requirement, not a re-sum of positions.
+
         Returns:
             float: Total initial margin
         """
@@ -465,6 +516,12 @@ class IAccountViewer:
         liquidated (typically lower than initial margin).  Useful for
         liquidation-distance / risk dashboards.
 
+        In live this is the venue-reported account total when the venue provides
+        one (e.g. Binance ``totalMaintMargin``, OKX ``mmr``); otherwise it is
+        summed over ``Position.maint_margin``. The venue total may be scoped
+        differently from a position sum (cross-only on some venues, or including
+        open-order margin) — it is the venue's requirement, not a re-sum of positions.
+
         Returns:
             float: Total maintenance margin
         """
@@ -476,11 +533,10 @@ class IAccountViewer:
         In live this is the venue-reported figure when the venue provides one
         (e.g. Binance ``availableBalance``); otherwise it derives as
         ``total_capital - total_initial_margin``. For an accurate derivation,
-        the connector must populate ``Position.initial_margin`` either via
+        the connector must populate ``Position.initial_margin`` via
         ``set_external_initial_margin(...)`` from venue data (e.g. HPL
-        ``marginUsed``) or via ``instrument.initial_margin`` in the metadata.
-        Connectors that populate neither will see this method return the full
-        capital.
+        ``marginUsed``). Connectors that don't will see this method return the
+        full capital.
 
         Returns:
             float: Available balance
@@ -556,6 +612,18 @@ class IAccountConfigurator:
         on the channel, not as a return value: a wide universe called this once per
         instrument on the ProcessorThread, and waiting for each round trip stalled event
         processing for tens of seconds.
+
+        The outcome arrives on the channel either way: the venue's acceptance as a
+        ``VenueSettingsUpdate``, which the AccountManager applies to the Position so every
+        reader of ``Position.leverage`` sees the new value within a tick; a refusal as a
+        ``VenueOperationError`` on the strategy's ``on_error``. The update never reaches
+        ``on_error`` — an accepted write is not an error.
+
+        A connector emitting one must set ``update.instrument.exchange`` to the key it is
+        registered under in the account manager (the venue alias, not the ccxt exchange name):
+        the AM resolves its state from that field alone, and a mismatch is warned about and
+        dropped rather than raised. The AM applies an update only to an instrument it already
+        tracks — a connector may announce freely, including symbols outside our universe.
         """
         ...
 
@@ -684,6 +752,13 @@ class IDataProvider:
         can answer authoritatively (e.g. ccxt via exchange.markets) override this.
         """
         return True
+
+    def on_instruments_changed(self, changes: InstrumentChanges) -> None:
+        """
+        The instrument lookup refreshed with changes; held instruments were already updated in place.
+        Connectors keeping their own copy of venue markets re-read it here. Runs on the strategy thread.
+        """
+        return None
 
     @property
     def is_simulation(self) -> bool:
@@ -990,6 +1065,72 @@ class ITradingManager:
         """
         ...
 
+    def convert_currency(
+        self,
+        exchange: str,
+        from_currency: str,
+        to_currency: str,
+        amount: float,
+        *,
+        limit_price: float | None = None,
+        max_slippage_bps: float = 10.0,
+    ) -> str:
+        """Swap ``amount`` of ``from_currency`` into ``to_currency`` on ``exchange``.
+
+        Cash, not exposure: the venue trade behind it is never registered with the
+        AccountManager, so it opens no position and the change shows up in the balances of
+        the next account snapshot. Returns the conversion's id immediately — the venue round
+        trip runs off the caller's thread and the outcome arrives at
+        ``IStrategy.on_currency_conversion``, exactly one record per accepted call (FILLED /
+        PARTIAL / UNFILLED / FAILED). Only argument mistakes raise here.
+
+        One IOC attempt, never retried: nothing rests on the book, and only the caller knows
+        how much it still needs once the balances have moved. ``limit_price``, in the venue
+        pair's own quote terms, bounds the fill absolutely; ``max_slippage_bps`` only bounds
+        it relative to the book, which a depeg moves. Venues with no cash market (simulation
+        included) raise NotImplementedError.
+        """
+        ...
+
+    def wallet_moves(self, exchange: str) -> list[WalletMove]:
+        """The wallet-to-wallet moves ``exchange`` supports; empty on single-wallet venues."""
+        ...
+
+    def move_funds(self, exchange: str, currency: str | None, src: str, dst: str, amount: float | None = None) -> str:
+        """Move cash between two wallets of ONE account on ``exchange`` (``Balance.wallets`` keys).
+
+        Never registered with the AccountManager — the change shows up in the balances of the
+        next account snapshot. Returns the move's id immediately; the venue round trip runs off
+        the caller's thread and the outcome arrives at ``IStrategy.on_funds_moved``, exactly one
+        record per accepted call (DONE / FAILED / UNKNOWN). UNKNOWN means the request may have
+        been applied (timeout, dropped connection): confirm from the next snapshot's
+        ``Balance.wallets`` before retrying. ``currency=None`` moves every eligible currency.
+        A move not listed by ``wallet_moves`` or bad arguments (``amount`` missing where
+        required, given where the venue takes none) raise ValueError here; venues without
+        wallets (simulation included) raise NotImplementedError. Collection without a currency
+        (Binance PM auto-collection) is venue-weight-heavy (750, ≤500/h) and shares the
+        order-placement weight budget — don't call it per bar.
+        """
+        ...
+
+    def debt_repayments(self, exchange: str) -> list[str]:
+        """The ``Balance.liabilities`` kinds ``repay_debt`` pays down on ``exchange``; empty where it can't."""
+        ...
+
+    def repay_debt(self, exchange: str, currency: str, amount: float | None = None) -> str:
+        """Pay down debt in ``currency`` on ``exchange`` from the account's own cash.
+
+        Never registered with the AccountManager — the change shows up in the balances of the
+        next account snapshot. Returns the repayment's id immediately; the venue round trip runs
+        off the caller's thread and the outcome arrives at ``IStrategy.on_debt_repaid``, exactly
+        one record per accepted call (DONE / FAILED / UNKNOWN). UNKNOWN means the request may
+        have been applied (timeout, dropped connection): confirm from the next snapshot's
+        ``Balance.liabilities`` before retrying. ``amount=None`` repays everything owed in
+        the kinds ``debt_repayments`` declares. Bad arguments raise ValueError here; venues that
+        can't repay (simulation included) raise NotImplementedError.
+        """
+        ...
+
     def set_deny_trading_when_degraded(self, enabled: bool) -> None:
         """While the context is degraded, refuse orders that would open or increase a
         position (QubxDegradedState). Applied from the initializer once on_init has run."""
@@ -1229,6 +1370,10 @@ class ISubscriptionManager:
         """
         ...
 
+    def stop(self) -> None:
+        """Stop the subscription watchdog thread, if one is running (no-op in simulation)."""
+        ...
+
     @property
     def is_warming_up(self) -> bool:
         """
@@ -1391,6 +1536,27 @@ class IProcessingManager:
         """
         ...
 
+    def register_handler(self, name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        """
+        Register ``method(ctx, payload)`` to run on the strategy thread when post_event(name)
+        is called — the on-demand counterpart of schedule(), with no cron armed.
+        Strategy-thread only; schedule()/delay() callbacks keep their ``method(ctx)`` shape
+        and share the name space with these.
+
+        Raises:
+            ValueError: the name is empty, already taken in either registry, collides with a
+                built-in event or data type, or the method cannot take (ctx, payload).
+        """
+        ...
+
+    def has_handler(self, name: str) -> bool:
+        """
+        True if a method was registered under this event name via register_handler. Safe to
+        call from any thread. Ids minted by schedule()/delay() are NOT covered — those
+        callbacks take (ctx) only and are not postable.
+        """
+        ...
+
     def unschedule(self, event_id: str) -> bool:
         """
         Unschedule a scheduled event.
@@ -1546,6 +1712,25 @@ class IStrategyContext(
         """
         ...
 
+    def post_event(self, name: str, payload: Any = None) -> None:
+        """
+        Wake a handler registered with register_handler(name), optionally carrying a payload.
+
+        The payload is HANDED OVER, not copied: the posting thread must not mutate it after
+        the call and the handler must treat it as read-only. A consumer that can re-read its
+        data from the source (e.g. a Redis stream) should post None and re-read on the
+        strategy thread instead.
+
+        Live: enqueued on the data channel and returns immediately, so it is callable from
+        any thread and the handler runs on the ProcessorThread; after the context stopped it
+        is a silent no-op. Simulation: the channel dispatches synchronously, so the handler
+        runs inline on the caller — post only from the strategy thread there.
+
+        Raises:
+            ValueError: no handler is registered under ``name``.
+        """
+        ...
+
     @property
     def is_simulation(self) -> bool:
         """Check if the strategy context is running in simulation mode."""
@@ -1621,8 +1806,9 @@ class IPositionGathering:
         """Order-lifecycle change for an order, fired to every gatherer right after the
         strategy's ``on_order`` (same ``ApplyResult``, error-isolated). ``order`` is in its
         post-change state; ``change`` is ACCEPTED / PARTIALLY_FILLED / FILLED / CANCELED /
-        EXPIRED / REJECTED / UPDATED / CANCEL_REJECTED / UPDATE_REJECTED. On CANCEL_REJECTED /
-        UPDATE_REJECTED the order is STILL ALIVE at the venue. Default no-op.
+        EXPIRED / REJECTED / UPDATED / CANCEL_REJECTED / UPDATE_REJECTED. A CANCEL_REJECTED /
+        UPDATE_REJECTED only says the venue refused the request — it is NOT proof the order
+        is still live (the reconciler probes the venue for its real status). Default no-op.
         """
         ...
 
@@ -2039,6 +2225,8 @@ class IHealthReader(Protocol):
 class IHealthMonitor(IHealthWriter, IHealthReader):
     """Interface for health metrics monitoring that combines writing and reading capabilities."""
 
+    time_provider: ITimeProvider
+
     def start(self) -> None:
         """Start the health metrics monitor."""
         ...
@@ -2073,6 +2261,10 @@ class IHealthMonitor(IHealthWriter, IHealthReader):
             instrument: The instrument being unsubscribed from
             event_type: The data type being unsubscribed from
         """
+        ...
+
+    def get_exchange_data_status(self, exchange: str, subscribed: dict[str, set[Instrument]]) -> "ExchangeDataStatus":
+        """Per-exchange data-flow facts. `subscribed` maps data type to instruments."""
         ...
 
 
@@ -2507,7 +2699,7 @@ class IStrategyInitializer:
         """
         Set the number of days ahead to check for delisting.
 
-        When an instrument has a delist_date set, this configuration determines how many
+        When an instrument has a delisted_at set, this configuration determines how many
         days before the delisting date the framework should:
         1. Filter the instrument out from universe updates
         2. Close positions and remove the instrument during the daily delisting check
@@ -2596,6 +2788,14 @@ class IStrategy(metaclass=Mixable):
         """
         return None
 
+    def on_instrument_update(self, ctx: IStrategyContext, updates: list[InstrumentUpdate]) -> None:
+        """
+        Called after held instruments were updated in place from a refreshed instrument lookup
+        (tick/lot/min sizes, contract size, delisting date ...). Strategies caching values derived
+        from those facts refresh them here. A newly set delisting date is acted on by the framework.
+        """
+        return None
+
     def on_event(self, ctx: IStrategyContext, event: TriggerEvent) -> list[Signal] | Signal | None:
         """Called on strategy events.
 
@@ -2629,9 +2829,11 @@ class IStrategy(metaclass=Mixable):
         UPDATED (price/quantity amended, status unchanged) / CANCEL_REJECTED /
         UPDATE_REJECTED. Suppressed events (late, duplicate, already-terminal) never reach
         here. For REJECTED inspect ``order.rejected_reason`` / ``order.error_code``. On
-        CANCEL_REJECTED / UPDATE_REJECTED the order is STILL ALIVE at the venue with its
-        prior status and parameters reverted; the venue's reject reason is warning-logged
-        by the framework, not stored on the order.
+        CANCEL_REJECTED / UPDATE_REJECTED the order keeps its prior status and parameters,
+        but that is bookkeeping, NOT proof it is still live at the venue: a venue may refuse
+        a cancel precisely because the order is already gone, so the reconciler fetches the
+        order's true status and terminalizes it (or routes LOST) on its own budget. The
+        venue's reject reason is warning-logged by the framework, not stored on the order.
 
         Fill details are not delivered here — implement :meth:`on_execution` for deals.
         """
@@ -2654,6 +2856,42 @@ class IStrategy(metaclass=Mixable):
         account state silently.
         """
         ...
+
+    def on_currency_conversion(self, ctx: IStrategyContext, conversion: CurrencyConversion) -> None:
+        """
+        Called with the outcome of a ``ctx.convert_currency`` request — exactly one record per
+        accepted call, whatever happened (FILLED / PARTIAL / UNFILLED / FAILED), so a strategy
+        tracking a pending conversion always gets its answer on one path.
+
+        Args:
+            ctx: Strategy context.
+            conversion: What the venue did, keyed by the id convert_currency returned.
+        """
+        pass
+
+    def on_funds_moved(self, ctx: IStrategyContext, moved: FundsMoved) -> None:
+        """
+        Called with the outcome of a ``ctx.move_funds`` request — exactly one record per
+        accepted call, whatever happened (DONE / FAILED / UNKNOWN). UNKNOWN means the request
+        may have been applied: confirm from the next snapshot's ``Balance.wallets`` before retrying.
+
+        Args:
+            ctx: Strategy context.
+            moved: What the venue did, keyed by the id move_funds returned.
+        """
+        pass
+
+    def on_debt_repaid(self, ctx: IStrategyContext, repaid: DebtRepaid) -> None:
+        """
+        Called with the outcome of a ``ctx.repay_debt`` request — exactly one record per
+        accepted call, whatever happened (DONE / FAILED / UNKNOWN). UNKNOWN means the request
+        may have been applied: confirm from the next snapshot's ``Balance.liabilities`` before retrying.
+
+        Args:
+            ctx: Strategy context.
+            repaid: What the venue did, keyed by the id repay_debt returned.
+        """
+        pass
 
     def on_error(self, ctx: IStrategyContext, error: BaseErrorEvent) -> None:
         """
@@ -2696,6 +2934,10 @@ class IStrategy(metaclass=Mixable):
             }
         """
         return None
+
+
+# - default retention cap for a strategy-owned table unless the caller says otherwise; None leaves it untouched
+DEFAULT_TABLE_TTL = "52 weeks"
 
 
 class IMetricEmitter:
@@ -2811,6 +3053,7 @@ class IMetricEmitter:
         symbol_columns: Sequence[str] = (),
         dedup_keys: Sequence[str] | None = None,
         partition_by: str = "DAY",
+        max_ttl: str | None = DEFAULT_TABLE_TTL,
     ) -> None:
         """
         Declare a strategy-owned table with an explicit schema.
@@ -2826,6 +3069,12 @@ class IMetricEmitter:
             symbol_columns: Column names to create as indexed SYMBOL columns
             dedup_keys: Optional designated-timestamp-first dedup key columns
             partition_by: Partitioning unit (default DAY)
+            max_ttl: Retention cap for the table (QuestDB TTL shorthand: "<n> hours|days|weeks|
+                months|years", or "30d"/"4h"/"2w"/"6M"/"1y"). Implementations apply it when the
+                table has no retention or a longer one and keep a shorter one, so an operator can
+                tighten retention per environment without a restart undoing it; raising retention
+                is a deliberate manual step. None leaves retention untouched. Backends without
+                retention accept and ignore it. Default DEFAULT_TABLE_TTL.
         """
         pass
 

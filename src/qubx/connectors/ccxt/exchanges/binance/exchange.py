@@ -4,7 +4,7 @@ import ccxt.pro as cxp
 import pandas as pd
 from ccxt.async_support.base.ws.cache import ArrayCache, ArrayCacheByTimestamp
 from ccxt.async_support.base.ws.client import Client
-from ccxt.base.errors import BadRequest, InsufficientFunds
+from ccxt.base.errors import BadRequest, InsufficientFunds, NetworkError
 from ccxt.base.precise import Precise
 from ccxt.base.types import (
     Any,
@@ -21,6 +21,20 @@ from qubx.utils.time import now_utc, to_timedelta
 
 from ..base import CcxtFuturePatchMixin
 
+_QV_DESCRIBE = {
+    "options": {
+        "watchTrades": {
+            "name": "aggTrade",
+        },
+        # "localOrderBookLimit": 50_000,  # set a large limit to avoid cutting off the orderbook
+    },
+    "exceptions": {
+        "exact": {
+            "-2019": InsufficientFunds,  # ccxt doesn't have this code for some weird reason !!
+        },
+    },
+}
+
 
 class BinanceQV(CcxtFuturePatchMixin, cxp.binance):
     """
@@ -34,22 +48,56 @@ class BinanceQV(CcxtFuturePatchMixin, cxp.binance):
         """
         Overriding watchTrades to use aggTrade instead of trade.
         """
-        return self.deep_extend(
-            super().describe(),
-            {
-                "options": {
-                    "watchTrades": {
-                        "name": "aggTrade",
-                    },
-                    # "localOrderBookLimit": 50_000,  # set a large limit to avoid cutting off the orderbook
-                },
-                "exceptions": {
-                    "exact": {
-                        "-2019": InsufficientFunds,  # ccxt doesn't have this code for some weird reason !!
-                    },
-                },
-            },
-        )
+        return self.deep_extend(super().describe(), _QV_DESCRIBE)
+
+    def delay(self, timeout, method, *args):
+        if getattr(method, "__name__", None) == "keep_alive_listen_key":
+            self._keep_alive_arms = getattr(self, "_keep_alive_arms", 0) + 1
+        return super().delay(timeout, method, *args)
+
+    async def keep_alive_listen_key(self, params={}):
+        """
+        Re-arms the listen-key keep-alive while its user-data stream is subscribed.
+
+        ccxt 4.5.89 re-arms it only after finding a client holding the stream's subscription, but
+        reads the clients with ``safe_dict``, which is None for a ``Client`` object, so the
+        keep-alive ran once (20 min after authenticate) and never again. On a quiet account
+        ``watch_orders`` never re-authenticates either, the key expires 60 min later and the
+        stream goes silent without an error: every fill then surfaced only via REST status
+        checks and snapshots (BINANCE.PM, farb-sp-pm 2026-10-22). Re-arms only when ccxt did not.
+        """
+        arms = getattr(self, "_keep_alive_arms", 0)
+        await super().keep_alive_listen_key(params)
+        if getattr(self, "_keep_alive_arms", 0) == arms and self._listen_key_stream_subscribed():
+            self.delay(
+                self.safe_integer(self.options, "listenKeyRefreshRate", 1200000), self.keep_alive_listen_key, params
+            )
+
+    def handle_message(self, client: Client, message):
+        if isinstance(message, dict) and message.get("e") == "listenKeyExpired":
+            self._handle_listen_key_expired(client, message)
+            return
+        return super().handle_message(client, message)
+
+    def _handle_listen_key_expired(self, client: Client, message: dict) -> None:
+        """
+        Binance pushes ``listenKeyExpired`` and then delivers nothing more on the stream; ccxt has no handler for it,
+        so the stream went silent without an error (BINANCE.PM 2026-10-23: event at +80 min, a later fill sent no
+        message). Drop the key and close the client: the watchers fail with a NetworkError, the connector's loop
+        retries and ``authenticate`` creates a new key on a new stream.
+        """
+        key = message.get("listenKey")
+        for options in self.options.values():
+            if isinstance(options, dict) and options.get("listenKey") and key in (None, options["listenKey"]):
+                options["listenKey"] = None
+                options["lastAuthenticatedTime"] = 0
+        client.reject(NetworkError(f"{self.id} user data stream listen key expired"))
+        client.on_close(1000)
+
+    def _listen_key_stream_subscribed(self) -> bool:
+        # - a failed keep-alive drops the key (the next authenticate creates one), close() drops the clients
+        keys = [o["listenKey"] for o in self.options.values() if isinstance(o, dict) and o.get("listenKey")]
+        return any(client.subscriptions and any(k in client.url for k in keys) for client in self.clients.values())
 
     async def un_watch_bids_asks(self, symbols: Strings = None, params: dict = {}) -> Any:
         """
@@ -400,9 +448,15 @@ class BinanceQVUSDM(cxp.binanceusdm, BinanceQV):
         BINANCE_UM_MM) inherit this fix via ``super().describe()``.
         Remove the ``has`` block below once we bump our minimum ccxt past
         the regression.
+
+        Since ccxt 4.5.89 pro binanceusdm builds on ``super().describe_data()``
+        rather than ``super().describe()``, so BinanceQV.describe never runs in
+        this MRO: its additions (aggTrade, -2019 InsufficientFunds) are merged
+        here explicitly.
         """
         return self.deep_extend(
             super().describe(),
+            _QV_DESCRIBE,
             {
                 "has": {
                     "watchOHLCV": True,  # handlers/ohlc.py:61
@@ -410,11 +464,6 @@ class BinanceQVUSDM(cxp.binanceusdm, BinanceQV):
                     "watchOrderBookForSymbols": True,  # handlers/orderbook.py:101
                     "watchTradesForSymbols": True,  # handlers/trade.py:76
                     "watchBidsAsks": True,  # handlers/quote.py:46
-                },
-                "options": {
-                    "watchTrades": {
-                        "name": "aggTrade",
-                    },
                 },
             },
         )
@@ -609,7 +658,7 @@ class BinanceQVUSDM(cxp.binanceusdm, BinanceQV):
         await self.load_markets()
         market = self.market(symbol)
         marketType = self.get_market_type("createOrderWs", market, params)
-        if marketType != "spot" and marketType != "future":
+        if marketType != "spot" and marketType != "linear":
             raise BadRequest(self.id + " createOrderWs only supports spot or swap markets")
         url = self.urls["api"]["ws"]["ws-api"][marketType]
         requestId = self.request_id(url)
@@ -731,9 +780,42 @@ class BinancePortfolioMargin(BinanceQVUSDM):
                     "defaultType": "swap",
                     "portfolioMargin": True,
                     "fetchMarkets": ["spot", "linear", "inverse"],
-                }
+                },
+                # ccxt's handle_errors reads the URL-scoped map BEFORE the global one, and its
+                # portfolioMargin group maps -2019 to OperationFailed — so a papi order refused
+                # for margin never reached BinanceQV's global "-2019": InsufficientFunds. It has
+                # to sit here, in the LAST describe of the chain: binanceusdm's own describe runs
+                # after BinanceQV's and would overwrite the group. Measured on BINANCE.PM: 105
+                # margin refusals arrived as OperationFailed and were logged as unexpected errors.
+                "exceptions": {
+                    "portfolioMargin": {
+                        "exact": {
+                            "-2019": InsufficientFunds,
+                        },
+                    },
+                },
             },
         )
+
+    def market(self, symbol):
+        # ccxt >= 4.5.89 resolves a listed spot symbol to its perpetual under defaultType "swap";
+        # the spot leg needs the spot market itself
+        if isinstance(symbol, str) and self.markets is not None and symbol in self.markets:
+            return self.markets[symbol]
+        return super().market(symbol)
+
+    def handle_sub_type_and_params(self, methodName, market=None, params={}, defaultValue=None):
+        # ccxt 4.5.89 moved these methods from the market's own flags to is_linear(type, subType), and
+        # a spot market inherits defaultSubType "linear" -> papi UM instead of papi margin. Only these:
+        # everywhere else a spot market already took that subType on 4.5.50.
+        if (
+            methodName in ("cancelOrder", "fetchOrder", "cancelAllOrders", "fetchOrders")
+            and market is not None
+            and market.get("spot")
+            and self.safe_string_2(params, "subType", "defaultSubType") is None
+        ):
+            return [None, params]
+        return super().handle_sub_type_and_params(methodName, market, params, defaultValue)
 
     def parse_balance_custom(self, response, type=None, marginMode=None, isPortfolioMargin=False) -> Balances:
         # With defaultType "swap" the routed type is linear, whose PM parse branch reports
@@ -751,11 +833,7 @@ class BinancePortfolioMargin(BinanceQVUSDM):
     # ``clientAlgoId``, id is ``algoId``. ALGO_UPDATE WS events did not fire for
     # NEW/CANCELED in testing — algo lifecycle is REST-confirmed; a triggered algo
     # spawns a real order (``actualOrderId``) whose ORDER_TRADE_UPDATE/fills arrive on
-    # the normal stream. ccxt has no implicit methods for these (its abstract API map
-    # is pre-generated), hence raw ``self.request`` calls.
-    _ALGO_ORDER_PATH = "um/algo/order"
-    _ALGO_QUERY_PATH = "um/algo/algoOrder"
-    _ALGO_OPEN_PATH = "um/algo/openAlgoOrders"
+    # the normal stream.
     _ALGO_STATUSES = {
         "NEW": "open",
         "WORKING": "open",
@@ -827,6 +905,9 @@ class BinancePortfolioMargin(BinanceQVUSDM):
                 raise BadRequest(f"{self.id} algo {algo_order_type} requires a price")
             request["price"] = self.price_to_precision(symbol, price)
             request["timeInForce"] = self.safe_string_upper(params, "timeInForce", "GTC")
+            # The algo endpoint has no postOnly flag — it must be expressed as GTX TIF.
+            if self.safe_bool(params, "postOnly", False):
+                request["timeInForce"] = "GTX"
         cid = self.safe_string_2(params, "clientOrderId", "newClientOrderId")
         if cid is not None:
             request["clientAlgoId"] = cid
@@ -835,7 +916,7 @@ class BinancePortfolioMargin(BinanceQVUSDM):
         working_type = self.safe_string(params, "workingType")
         if working_type is not None:
             request["workingType"] = working_type
-        response = await self.request(self._ALGO_ORDER_PATH, "papi", "POST", request)
+        response = await self.papiPostUmAlgoOrder(request)
         return self.parse_algo_order(response, market)
 
     async def cancel_order(self, id: str, symbol: str | None = None, params={}) -> Order:
@@ -853,7 +934,7 @@ class BinancePortfolioMargin(BinanceQVUSDM):
             request["clientAlgoId"] = cid
         else:
             raise BadRequest(f"{self.id} cancelOrder for algo orders requires an id or client order id")
-        response = await self.request(self._ALGO_ORDER_PATH, "papi", "DELETE", request)
+        response = await self.papiDeleteUmAlgoOrder(request)
         return self.safe_order(
             {
                 "info": response,
@@ -878,18 +959,26 @@ class BinancePortfolioMargin(BinanceQVUSDM):
             request["algoId"] = id
         elif cid is not None:
             request["clientAlgoId"] = cid
-        response = await self.request(self._ALGO_QUERY_PATH, "papi", "GET", request)
+        response = await self.papiGetUmAlgoAlgoOrder(request)
         return self.parse_algo_order(response, market)
 
     async def fetch_open_orders(self, symbol: str | None = None, since=None, limit=None, params={}) -> list[Order]:
         if not self.safe_bool_n(params, ["trigger", "stop", "conditional"], False):
+            if symbol is not None:
+                await self.load_markets()
+                market = self.market(symbol)
+                if market["spot"]:
+                    # ccxt takes the subType from defaultSubType (linear) for a spot market and
+                    # would query the UM book; spot orders live on the papi margin surface
+                    rows = await self.papiGetMarginOpenOrders(self.extend({"symbol": market["id"]}, params))
+                    return self.parse_orders(rows, market, since, limit)
             return await super().fetch_open_orders(symbol, since, limit, params)
         await self.load_markets()
         market = self.market(symbol) if symbol is not None else None
         request: dict = {}
         if market is not None:
             request["symbol"] = market["id"]
-        response = await self.request(self._ALGO_OPEN_PATH, "papi", "GET", request)
+        response = await self.papiGetUmAlgoOpenAlgoOrders(request)
         rows = response if isinstance(response, list) else []
         orders = [self.parse_algo_order(row, market) for row in rows]
         return self.filter_by_symbol_since_limit(orders, market["symbol"] if market else None, since, limit)

@@ -167,7 +167,7 @@ class FitContext(ITimeProvider):
         semantics, never inserted)."""
         if (pos := self._context.get_positions().get(instrument)) is not None:
             return pos
-        if instrument.exchange not in self._context.exchanges:
+        if self._context.account.account_of(instrument.exchange) not in self._context.exchanges:
             return None
         return Position(instrument=instrument)
 
@@ -243,6 +243,19 @@ class FitContext(ITimeProvider):
         _pm = self._context._processing_manager  # type: ignore[attr-defined]
         self._fit_state.record(partial(_pm._register_schedule, event_id, rule["schedule"], method))
         return event_id
+
+    def register_handler(self, name: str, method: Callable[["IStrategyContext", Any], None]) -> None:
+        # - validate eagerly, defer only the dict write: _handle_fit_commit merely LOGS a
+        #   deferred op's exception, so a name/arity rejected there would fail silently. The
+        #   duplicate check stays deferred — it depends on the registry's state at commit time.
+        _pm = self._context._processing_manager  # type: ignore[attr-defined]
+        _pm._validate_handler_name(name, method)
+        self._fit_state.record(partial(_pm.register_handler, name, method))
+
+    def post_event(self, name: str, payload: Any = None) -> None:
+        # - no deferral needed: the live channel's queue put is thread-safe (simulation
+        #   dispatches on the caller instead, but never constructs a FitContext)
+        self._context.post_event(name, payload)
 
     def delay(self, duration: str, method: Callable[["IStrategyContext"], None]) -> str:
         # - schedule-ish: deferred like schedule(); the delay countdown starts when the
@@ -360,6 +373,9 @@ class FitContext(ITimeProvider):
     set_default_instrument_leverage = _denied("set_default_instrument_leverage")
     set_margin_mode = _denied("set_margin_mode")
     transfer_funds = _denied("transfer_funds")
+    convert_currency = _denied("convert_currency")
+    move_funds = _denied("move_funds")
+    repay_debt = _denied("repay_debt")
     # subscription/schedule plumbing with no deferred story (on_init-time concerns)
     set_base_subscription = _denied("set_base_subscription", "an on_init-time setting")
     set_warmup = _denied("set_warmup", "an on_init-time setting")
@@ -425,11 +441,16 @@ _PASSTHROUGH_READS: tuple[str, ...] = (
     "is_instrument_listed",
     "instruments",
     "get_min_size",
+    "wallet_moves",
+    "debt_repayments",
     # account views returning scalars / single objects / fresh reports
     # (get_position and its four derivatives are explicit non-materializing
     # methods above — the real get_position writes into the live positions dict)
     "get_total_capital",
+    "get_collateral_equity",
     "get_base_currency",
+    "get_account_markets",
+    "account_of",
     "get_balance",
     "find_order_by_id",
     "find_order_by_client_id",
@@ -451,6 +472,7 @@ _PASSTHROUGH_READS: tuple[str, ...] = (
     "get_warmup",
     "auto_subscribe",
     "get_event_schedule",
+    "has_handler",  # dict membership read — safe from any thread
     "is_fitted",
     # (is_trading_allowed is an explicit method above — the real one can execute a
     # queued removal in place)

@@ -1,10 +1,27 @@
 from dataclasses import dataclass
+from datetime import date
 from typing import List, Union
 
+import numpy as np
 import pandas as pd
+import pytest
 from pytest import approx
 
-from qubx.core.basics import OrderOrigin, Position, TransactionCostsCalculator, classify_origin, resolve_reduce_only
+from qubx import logger
+from qubx.core.basics import (
+    AssetKind,
+    Balance,
+    Instrument,
+    InstrumentsLookup,
+    MarketType,
+    OrderOrigin,
+    Position,
+    TransactionCostsCalculator,
+    Underlying,
+    classify_origin,
+    multiplier_coin,
+    resolve_reduce_only,
+)
 from qubx.core.lookups import FileInstrumentsLookupWithCCXT, lookup
 from qubx.core.series import Quote, Trade, time_as_nsec
 from qubx.utils.time import convert_seconds_to_str
@@ -106,7 +123,7 @@ class TestBasics:
 
         p.update_market_price(0, 0.1538, 1)
         # - 2024-10-12: fixed after part position closing fix
-        assert p.position_avg_price == 0.1647  # , p.r_pnl, p.pnl - p.r_pnl, p.commissions, p.market_value
+        assert p.position_avg_price == approx(0.164886, rel=1e-5)  # VWAP of the open quantity, unrounded
 
         p.change_position_by(0, -211, 0.1620)
         assert p.position_avg_price == 0.0
@@ -354,6 +371,21 @@ def test_update_position_with_conversion_rate():
     assert pos.quantity == 0.0
 
 
+def test_avg_price_tracks_the_vwap_of_many_small_increments():
+    # rounding the running average down to tick on every increment ratchets it below the fills:
+    # FARB_SP paper 2026-10-29, ARKMUSDT short built in 62 slices at 0.1196..0.1229, avg stuck at 0.1194
+    inst = lookup.find_symbol("BINANCE.UM", "ARKMUSDT")
+    assert inst is not None and inst.tick_size == 0.0001
+    pos = Position(inst)
+    prices = np.linspace(0.1196, 0.1229, 62)
+    for n, price in enumerate(prices, start=1):
+        pos.update_position(TIME(n), -100.0 * n, float(price))
+
+    assert pos.position_avg_price == approx(prices.mean(), rel=1e-9)
+    pos.update_market_price(TIME(100), 0.1229, 1)
+    assert pos.unrealized_pnl() == approx(-6200.0 * (0.1229 - prices.mean()), rel=1e-6)
+
+
 def test_resolve_reduce_only_both_spellings_and_precedence():
     # Accepts either spelling.
     assert resolve_reduce_only({"reduceOnly": True}) is True
@@ -371,3 +403,267 @@ def test_resolve_reduce_only_unset_is_none():
     # None distinguishes 'unset' from an explicit False (callers auto-resolve on None).
     assert resolve_reduce_only({}) is None
     assert resolve_reduce_only({"post_only": True}) is None
+
+
+def _grid_instrument(lot_size: float, tick_size: float = 0.01) -> Instrument:
+    return Instrument(
+        symbol="TESTUSDT",
+        market_type=MarketType.SWAP,
+        exchange="TEST",
+        base="TEST",
+        quote="USDT",
+        settle="USDT",
+        exchange_symbol="TESTUSDT",
+        tick_size=tick_size,
+        lot_size=lot_size,
+        min_size=lot_size,
+    )
+
+
+def test_round_size_uses_the_lot_grid_not_a_decimal_precision():
+    """223 BYBIT.F and 37 KRAKEN.F markets have lot_size > 1; a precision cannot express one."""
+    assert _grid_instrument(100).round_size_down(150) == 100.0
+    assert _grid_instrument(100).round_size_up(150) == 200.0
+    assert _grid_instrument(10).round_size_down(37) == 30.0
+    assert _grid_instrument(10).round_size_up(37) == 40.0
+    assert _grid_instrument(5).round_size_down(13) == 10.0
+    assert _grid_instrument(5).round_size_up(13) == 15.0
+
+
+def test_round_size_on_a_sub_unit_lot_is_unchanged():
+    i = _grid_instrument(0.001)
+    assert i.round_size_down(0.1234) == 0.123
+    assert i.round_size_up(0.1234) == 0.124
+    # the noise snap prepare_ccxt_order_payload leans on
+    assert _grid_instrument(0.01).round_size_down(0.009999999999999998) == 0.01
+
+
+def test_round_price_uses_the_tick_grid():
+    i = _grid_instrument(1.0, tick_size=0.5)
+    assert i.round_price_down(101.7) == 101.5
+    assert i.round_price_up(101.7) == 102.0
+    j = _grid_instrument(1.0, tick_size=5e-05)
+    assert j.round_price_down(0.123456) == 0.12345
+    k = _grid_instrument(1.0, tick_size=0.001)
+    assert k.round_price_down(1.234999) == 1.234
+    assert k.round_price_up(1.234999) == 1.235
+
+
+def test_grid_rounding_leaves_the_precisions_alone():
+    """size_precision/price_precision stay display/encoding helpers — negative values must not leak
+    into f-string formats or Lighter's round(qty * 10**size_precision) wire encoding."""
+    i = _grid_instrument(100, tick_size=0.5)
+    assert i.size_precision == 2
+    assert i.price_precision == 0
+
+
+def _named_instrument(symbol: str, base: str, exchange: str = "BYBIT.F", quote: str = "USDT") -> Instrument:
+    return Instrument(
+        symbol=symbol,
+        market_type=MarketType.SWAP,
+        exchange=exchange,
+        base=base,
+        quote=quote,
+        settle=quote,
+        exchange_symbol=symbol,
+        tick_size=0.0001,
+        lot_size=10,
+        min_size=10,
+    )
+
+
+class TestMultiplierCoin:
+    @pytest.mark.parametrize(
+        "base,expected",
+        [
+            ("1000PEPE", "PEPE"),
+            ("10000SATS", "SATS"),
+            ("1000000MOG", "MOG"),
+            ("10000000AIDOGE", "AIDOGE"),
+            ("SHIB1000", "SHIB"),
+            ("1000X", "X"),
+            ("1000IQ50", "IQ50"),  # strip the prefix and stop; IQ50 is a real token
+        ],
+    )
+    def test_a_multiplier_is_stripped(self, base, expected):
+        assert multiplier_coin(base) == expected
+
+    @pytest.mark.parametrize(
+        "base",
+        [
+            "1INCH",
+            "1CAT",
+            "1DOLLAR",
+            "0G",
+            "1",
+            "4",
+            "42",  # names that start with digits
+            "10Y",
+            "2Y",
+            "30Y",
+            "US10Y",  # yield perps
+            "KODEX200",
+            "US2000",
+            "SMALL2000",
+            "NAS100",
+            "H100",
+            "JP225",
+            "MAG7",
+            "TOTAL2",  # index products
+            "API3",
+            "C98",
+            "LUNA2",
+            "PEPE2",
+            "USD1",
+            "RSS3",  # trailing digits in the name
+            "AI16Z",
+            "KP3R",
+            "A2Z",
+            "HPOS10I",  # digits mid-name
+            "BTC",
+            "PEPE",
+            "SHIB",
+        ],
+    )
+    def test_a_genuine_name_is_untouched(self, base):
+        assert multiplier_coin(base) == base
+
+    @pytest.mark.parametrize("base", ["kPEPE", "kNEIRO", "kBONK"])
+    def test_a_k_prefix_is_left_alone(self, base):
+        """hyperliquid's kNEIRO is 1000 NEIRO where binance's NEIRO is 1; frab hedges by contract
+        count, so folding them to one asset reports a 1000x imbalance as hedged."""
+        assert multiplier_coin(base) == base
+
+    def test_instrument_asset_uses_it(self):
+        assert _named_instrument("10000SATSUSDT", "10000SATS").asset == "SATS"
+        assert _named_instrument("1000000MOGUSDT", "1000000MOG").asset == "MOG"
+        assert _named_instrument("SHIB1000USDT", "SHIB1000").asset == "SHIB"
+        assert _named_instrument("1INCHUSDT", "1INCH").asset == "1INCH"
+
+
+class TestInstrumentShape:
+    def test_asset_is_the_venue_coin_and_exposure_the_underlying(self):
+        i = _named_instrument("NVDABUSDT", "NVDAB", exchange="BINANCE")
+        assert (i.asset, i.exposure_code) == ("NVDAB", "NVDAB")
+        i.underlying = Underlying(AssetKind.EQUITY, "NVDA.XNAS")
+        assert (i.asset, i.exposure_code) == ("NVDAB", "NVDA.XNAS")
+
+    def test_identity_ignores_metadata(self):
+        a = _named_instrument("BTCUSDT", "BTC")
+        b = _named_instrument("BTCUSDT", "BTC")
+        b.tick_size, b.listing_id, b.underlying = 1.0, "x", Underlying("CRYPTO", "BTC")
+        assert a == b and hash(a) == hash(b) and str(b) == "BYBIT.F:SWAP:BTCUSDT"
+
+    def test_ordering_is_by_symbol(self):
+        a, b = _named_instrument("ETHUSDT", "ETH"), _named_instrument("BTCUSDT", "BTC")
+        assert sorted([a, b]) == [b, a]
+
+    def test_venue_attributes_are_read_only_and_picklable(self):
+        import pickle
+
+        i = Instrument(
+            "BTCUSDT", MarketType.SWAP, "BINANCE.UM", "BTC", "USDT", "USDT", "BTCUSDT", 0.1, 0.001, 0.001,
+            venue_attributes={"contractType": "PERPETUAL"},
+        )  # fmt: skip
+        with pytest.raises(TypeError):
+            i.venue_attributes["contractType"] = "X"  # type: ignore[index]
+        with pytest.raises(TypeError):
+            i.venue_attributes.update(a=1)
+        j = pickle.loads(pickle.dumps(i))
+        assert j.venue_attributes == {"contractType": "PERPETUAL"}
+        with pytest.raises(TypeError):
+            j.venue_attributes["contractType"] = "X"  # type: ignore[index]
+
+    def test_fields_after_min_notional_are_keyword_only(self):
+        with pytest.raises(TypeError):
+            Instrument("BTCUSDT", MarketType.SWAP, "BINANCE.UM", "BTC", "USDT", "USDT", "BTCUSDT", 0.1, 0.001, 0.001, 5.0, 0.01)  # type: ignore[misc]  # fmt: skip
+
+    def test_quantity_multiplier_is_contract_size(self):
+        i = _named_instrument("BTCUSDT", "BTC")
+        i.contract_size = 0.01
+        assert i.quantity_multiplier == 0.01
+
+
+class TestFindInstrumentsByCoinName:
+    @staticmethod
+    def _lookup(*instruments: Instrument) -> InstrumentsLookup:
+        lk = InstrumentsLookup.__new__(InstrumentsLookup)
+        data = {f"{i.exchange}:{i.market_type}:{i.symbol}": i for i in instruments}
+        lk.get_lookup = lambda: data  # type: ignore[method-assign]
+        return lk
+
+    def test_as_of_takes_any_time_the_context_hands_out(self):
+        i = Instrument(
+            "BTCUSDT", MarketType.SWAP, "BYBIT.F", "BTC", "USDT", "USDT", "BTCUSDT", 0.1, 0.001, 0.001,
+            listed_at=pd.Timestamp("2020-01-01"), delisted_at=pd.Timestamp("2022-01-01"),
+        )  # fmt: skip
+        lk = self._lookup(i)
+        for as_of in (np.datetime64("2021-01-01T00:00:00", "ns"), date(2021, 1, 1), pd.Timestamp("2021-01-01").value):
+            assert lk.find_instruments("BYBIT.F", base="BTC", as_of=as_of) == [i]  # type: ignore[arg-type]
+        assert lk.find_instruments("BYBIT.F", base="BTC", as_of=np.datetime64("2022-01-01")) == []
+        assert i.is_listed_at(np.datetime64("2020-01-01")) and not i.is_listed_at(np.datetime64("2019-12-31"))
+
+    def test_a_trailing_multiplier_resolves(self):
+        """bybit spells it SHIB1000, every other venue puts the multiplier in front."""
+        lk = self._lookup(_named_instrument("SHIB1000USDT", "SHIB1000"))
+        assert [i.symbol for i in lk.find_instruments("BYBIT.F", base="SHIB")] == ["SHIB1000USDT"]
+
+    def test_multiplier_sizes_beyond_1000_resolve(self):
+        lk = self._lookup(
+            _named_instrument("10000SATSUSDT", "10000SATS"),
+            _named_instrument("1000000MOGUSDT", "1000000MOG"),
+        )
+        assert [i.symbol for i in lk.find_instruments("BYBIT.F", base="SATS")] == ["10000SATSUSDT"]
+        assert [i.symbol for i in lk.find_instruments("BYBIT.F", base="MOG")] == ["1000000MOGUSDT"]
+
+    def test_a_digit_bearing_name_is_not_confused_for_a_multiplier(self):
+        lk = self._lookup(_named_instrument("1INCHUSDT", "1INCH"))
+        assert [i.symbol for i in lk.find_instruments("BYBIT.F", base="1INCH")] == ["1INCHUSDT"]
+        assert lk.find_instruments("BYBIT.F", base="INCH") == []
+
+    def test_an_ambiguous_name_leads_with_the_exact_base(self):
+        """BINANCE.UM lists CAT (a Caterpillar equity perp) alongside 1000CAT (the meme). Both
+        answer to "CAT" and a name cannot say which was meant."""
+        lk = self._lookup(
+            _named_instrument("1000CATUSDT", "1000CAT", exchange="BINANCE.UM"),
+            _named_instrument("CATUSDT", "CAT", exchange="BINANCE.UM"),
+        )
+        found = lk.find_instruments("BINANCE.UM", base="CAT")
+        assert [i.symbol for i in found] == ["CATUSDT", "1000CATUSDT"]
+
+    def test_only_an_ambiguous_match_warns(self):
+        """qubx logs through loguru, which pytest's caplog does not capture."""
+        ambiguous = self._lookup(
+            _named_instrument("1000CATUSDT", "1000CAT", exchange="BINANCE.UM"),
+            _named_instrument("CATUSDT", "CAT", exchange="BINANCE.UM"),
+        )
+        plain = self._lookup(_named_instrument("SHIB1000USDT", "SHIB1000"))
+
+        sink: list[str] = []
+        handler = logger.add(sink.append, level="WARNING")
+        try:
+            ambiguous.find_instruments("BINANCE.UM", base="CAT")
+            assert any("1000CAT" in line for line in sink)
+            sink.clear()
+            plain.find_instruments("BYBIT.F", base="SHIB")
+            assert sink == []
+        finally:
+            logger.remove(handler)
+
+
+def test_reset_by_balance_copies_wallets_and_debt():
+    held = Balance("BINANCE.UM", "USDT", free=1.0, locked=0.0, total=1.0)
+    snap = Balance(
+        "BINANCE.UM",
+        "USDT",
+        free=99.75,
+        locked=0.0,
+        total=99.75,
+        wallets={"margin": 1500.25, "futures_um": -1400.5},
+        liabilities={"interest": 0.75},
+        debt=0.75,
+    )
+    held.reset_by_balance(snap)
+    assert held.wallets == {"margin": 1500.25, "futures_um": -1400.5}
+    assert held.liabilities == {"interest": 0.75}
+    assert held.debt == 0.75

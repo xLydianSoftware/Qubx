@@ -25,6 +25,7 @@ from qubx.core.mixins.processing import ProcessingManager
 from qubx.core.mixins.subscription import SUBSCRIPTION_SWAP_EVENT, SubscriptionManager
 from qubx.core.mixins.universe import UniverseManager
 from qubx.core.series import Bar, Quote
+from qubx.core.status import ContextStatus
 from qubx.utils.runner.configs import LiveConfig
 
 T0 = np.datetime64("2025-01-01T00:00:00", "ns")
@@ -35,7 +36,7 @@ def _mock_instrument(symbol: str = "BTCUSDT") -> MagicMock:
     instrument.symbol = symbol
     instrument.min_size = 0.001
     instrument.exchange = "BINANCE"
-    instrument.delist_date = None
+    instrument.delisted_at = None
     return instrument
 
 
@@ -64,6 +65,7 @@ def make_thread_pm(fit_executor: str = "thread", is_simulation: bool = False, **
         is_warmup_in_progress=False,
     )
     context._data_providers = [MagicMock(channel=channel)]
+    context.channel = channel
     context.emitter = None
     context._market_data_provider = MagicMock()  # FitContext snapshot reads
     context.initializer.get_fit_on_start.return_value = False  # a MagicMock would read as the knob being on
@@ -326,6 +328,34 @@ class TestThreadedBootFitOutcome:
 
         assert context._strategy_state.is_on_fit_called
         assert pm._boot.is_trading
+
+    def test_a_failed_replay_op_does_not_latch_the_fit_as_successful(self):
+        """A replay op raises after set_universe already added the subscriptions but before it
+        updated ctx.instruments. Latching success there trades a stale universe until the next
+        fit — bybit.nimble 09-20, where a kline 10006 cost a whole cycle."""
+        pm, context, channel = make_thread_pm()
+        pm._strategy.on_fit.side_effect = lambda ctx: ctx.set_universe([])
+        context.set_universe.side_effect = RuntimeError("bybit 10006")
+        pm._boot.advance(BootPhase.BOOT_FIT)
+        pm._boot.record_fit_attempt()
+
+        pm._handle_fit(None, "fit", (None, T0))
+        drain_until_committed(pm, channel)
+
+        assert not context._strategy_state.is_on_fit_called
+        assert pm._boot.phase == BootPhase.BOOT_FIT  # retry pending, not latched as trading
+
+    def test_a_failed_post_fit_subscription_commit_does_not_latch(self):
+        pm, context, channel = make_thread_pm()
+        pm._strategy.on_fit.side_effect = None
+        pm._subscription_manager.commit.side_effect = RuntimeError("commit boom")
+        pm._boot.advance(BootPhase.BOOT_FIT)
+        pm._boot.record_fit_attempt()
+
+        pm._handle_fit(None, "fit", (None, T0))
+        drain_until_committed(pm, channel)
+
+        assert not context._strategy_state.is_on_fit_called
 
     def test_threaded_boot_fit_blocks_when_attempts_exhausted(self):
         pm, context, channel = make_thread_pm()
@@ -731,7 +761,18 @@ class TestReviewFixes:
         context = MagicMock()
         context.get_positions.return_value = positions if positions is not None else {}
         context.exchanges = exchanges if exchanges is not None else ["BINANCE"]
+        context.account.account_of.side_effect = lambda exchange: exchange
         return FitContext(context, FitCycleState()), context
+
+    def test_a_market_traded_on_an_account_peeks_an_empty_position(self):
+        # - BINANCE spot on a BINANCE.PM account: not itself an exchange, but its account is
+        instrument = _mock_instrument()
+        fit_ctx, context = self._make_fit_ctx(exchanges=["ACCOUNT"])
+        context.account.account_of.side_effect = lambda exchange: "ACCOUNT"
+
+        pos = fit_ctx.get_position(instrument)
+        assert pos is not None and pos.instrument is instrument
+        assert fit_ctx.get_instrument_leverage(instrument) is None
 
     def test_get_position_never_materializes_into_account_state(self):
         instrument = _mock_instrument()
@@ -880,8 +921,10 @@ class TestDeferredSubscriptionCommit:
         sm = SubscriptionManager(
             time_provider=MagicMock(),
             data_providers=[dp],
+            channel=channel,
             health_monitor=MagicMock(),
             strategy_state=StrategyState(),
+            status=ContextStatus(),
             monitor_interval_seconds=3600.0,  # keep the live monitoring thread quiet
         )
         return sm, dp, channel
@@ -1054,8 +1097,10 @@ class TestDeferredSubscriptionCommit:
         sm = SubscriptionManager(
             time_provider=MagicMock(),
             data_providers=[dp],
+            channel=channel,
             health_monitor=MagicMock(),
             strategy_state=StrategyState(),
+            status=ContextStatus(),
             auto_subscribe=False,
             default_base_subscription=sub,
             monitor_interval_seconds=3600.0,

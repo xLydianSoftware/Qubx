@@ -15,7 +15,7 @@ from qubx.utils.time import floor_t64
 
 from ..exceptions import CcxtSymbolNotRecognized
 from ..subscription_config import SubscriptionConfiguration
-from ..utils import ccxt_convert_open_interest, ccxt_find_instrument
+from ..utils import ccxt_convert_open_interest, ccxt_find_instrument, ccxt_size_scale
 from .base import BaseDataTypeHandler
 
 
@@ -114,6 +114,8 @@ class OpenInterestDataHandler(BaseDataTypeHandler):
                     try:
                         # Fetch open interest data via REST API
                         oi_data = await self._exchange_manager.exchange.fetch_open_interest(symbol)
+                        instrument = ccxt_find_instrument(symbol, self._exchange_manager.exchange)
+                        scale = ccxt_size_scale(instrument)
 
                         # If USD value is missing, fetch mark price to calculate it
                         if oi_data.get("openInterestValue") is None and oi_data.get("openInterestAmount", 0) > 0:
@@ -122,7 +124,7 @@ class OpenInterestDataHandler(BaseDataTypeHandler):
                                 mark_price = ticker.get("last") or ticker.get("close", 0)
 
                                 if mark_price > 0:
-                                    calculated_usd = float(oi_data["openInterestAmount"]) * mark_price
+                                    calculated_usd = float(oi_data["openInterestAmount"]) * scale * mark_price
                                     oi_data["openInterestValue"] = calculated_usd
                             except Exception as price_error:
                                 logger.warning(
@@ -134,8 +136,7 @@ class OpenInterestDataHandler(BaseDataTypeHandler):
                         timestamp_ms = timestamp_ns // 1_000_000
                         oi_data["timestamp"] = timestamp_ms
 
-                        instrument = ccxt_find_instrument(symbol, self._exchange_manager.exchange)
-                        open_interest = ccxt_convert_open_interest(symbol, oi_data)
+                        open_interest = ccxt_convert_open_interest(symbol, oi_data, scale)
 
                         # Send individual update per instrument
                         channel.send((instrument, sub_type, open_interest, False))

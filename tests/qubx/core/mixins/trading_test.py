@@ -5,7 +5,15 @@ import pandas as pd
 import pytest
 
 from qubx.core.account_manager import SimulatedAccountManager
-from qubx.core.basics import Instrument, MarketType, Order, OrderOrigin, OrderStatus, Position
+from qubx.core.basics import (
+    Instrument,
+    MarketType,
+    Order,
+    OrderOrigin,
+    OrderStatus,
+    Position,
+    WalletMove,
+)
 from qubx.core.events import OrderCancelRejectedEvent, OrderUpdateRejectedEvent
 from qubx.core.exceptions import (
     InvalidOrderSize,
@@ -251,6 +259,7 @@ class TestTradingManagerClosePosition:
         # Given a closed position
         position = Mock(spec=Position)
         position.quantity = 0.0
+        position.is_open.return_value = False
         mock_account.get_position.return_value = position
 
         # When closing the position
@@ -266,13 +275,14 @@ class TestTradingManagerClosePosition:
         """Test closing a position that is below minimum size but not zero."""
         # Given a position below minimum size but not zero
         position = Mock(spec=Position)
-        position.quantity = 0.0001  # Below min_size of 0.001, but not zero
+        position.quantity = 0.0001  # Below min_size of 0.001, but a whole lot
+        position.is_open.return_value = True
         mock_account.get_position.return_value = position
 
         # When closing the position
         trading_manager.close_position(mock_instrument)
 
-        # Then a signal is emitted because quantity != 0 (new logic checks quantity == 0)
+        # Then a signal is emitted: the position is open (a lot or more), however small
         assert len(strategy_context.emitted_signals) == 1
         signal = strategy_context.emitted_signals[0]
         assert signal.signal == 0
@@ -513,6 +523,24 @@ class TestTradingManagerAutoReduceOnly:
         assert order.reduce_only is True
         # Propagates into the request options so the connector's min_notional check exempts it too.
         assert request.options.get("reduceOnly") is True
+
+    def test_gtx_order_is_recorded_as_post_only(self, trading_manager, mock_connector, mock_account):
+        """GTX rides ccxt's unified postOnly flag on the wire (prepare_ccxt_order_payload), so the
+        record must agree — otherwise a genuinely post-only order reports post_only=False."""
+        instr = self._instr()
+        self._set_long(mock_account, 0.0)
+
+        trading_manager.trade(instr, 0.1, price=50_000.0, time_in_force="gtx")
+
+        assert mock_account.add_order.call_args.args[0].post_only is True
+
+    def test_plain_limit_order_is_not_post_only(self, trading_manager, mock_connector, mock_account):
+        instr = self._instr()
+        self._set_long(mock_account, 0.0)
+
+        trading_manager.trade(instr, 0.1, price=50_000.0)
+
+        assert mock_account.add_order.call_args.args[0].post_only is False
 
     def test_increasing_order_not_reduce_only(self, trading_manager, mock_connector, mock_account):
         instr = self._instr()
@@ -1123,3 +1151,146 @@ class TestTradingWhileDegraded:
         tm = self._tm(mock_connector, mock_account, QubxStatusInfo(QubxStatus.NORMAL))
 
         assert tm.trade(instrument, 1.0) is not None
+
+
+class TestConvertCurrency:
+    """Cash conversion routes to the named venue's connector and returns its id."""
+
+    def test_routes_to_the_connector_for_the_exchange(self, trading_manager, mock_connector):
+        mock_connector.convert_currency = Mock(return_value="conv-1")
+
+        result = trading_manager.convert_currency("BINANCE.UM", "USDC", "USDT", 6844.38, limit_price=0.995)
+
+        assert result == "conv-1"  # the id the outcome event will carry
+        mock_connector.convert_currency.assert_called_once_with(
+            "USDC", "USDT", 6844.38, limit_price=0.995, max_slippage_bps=10.0
+        )
+
+    def test_unknown_exchange_raises(self, trading_manager):
+        with pytest.raises(ValueError, match="KRAKEN"):
+            trading_manager.convert_currency("KRAKEN", "USDC", "USDT", 100.0)
+
+    def test_blocked_when_read_only(self, read_only_trading_manager, mock_connector):
+        mock_connector.convert_currency = Mock()
+
+        with pytest.raises(ReadOnlyConnector):
+            read_only_trading_manager.convert_currency("BINANCE.UM", "USDC", "USDT", 100.0)
+
+        mock_connector.convert_currency.assert_not_called()
+
+
+class TestMoveFunds:
+    """Wallet moves route to the named venue's connector and return its id."""
+
+    def test_move_funds_delegates_to_the_exchange_connector(self, trading_manager, mock_connector):
+        mock_connector.move_funds = Mock(return_value="mv-1")
+
+        assert trading_manager.move_funds("BINANCE.UM", "USDT", "futures_um", "margin") == "mv-1"
+        mock_connector.move_funds.assert_called_once_with("USDT", "futures_um", "margin", None)
+
+    def test_wallet_moves_delegates(self, trading_manager, mock_connector):
+        mock_connector.wallet_moves = Mock(return_value=[WalletMove("futures_um", "margin", False)])
+
+        assert trading_manager.wallet_moves("BINANCE.UM") == [WalletMove("futures_um", "margin", False)]
+
+    def test_unknown_exchange_raises(self, trading_manager):
+        with pytest.raises(ValueError, match="KRAKEN"):
+            trading_manager.move_funds("KRAKEN", "USDT", "futures_um", "margin")
+
+    def test_blocked_when_read_only(self, read_only_trading_manager, mock_connector):
+        mock_connector.move_funds = Mock()
+
+        with pytest.raises(ReadOnlyConnector):
+            read_only_trading_manager.move_funds("BINANCE.UM", "USDT", "futures_um", "margin")
+
+        mock_connector.move_funds.assert_not_called()
+
+
+class TestRepayDebt:
+    """Debt repayments route to the named venue's connector and return its id."""
+
+    def test_repay_debt_delegates_to_the_exchange_connector(self, trading_manager, mock_connector):
+        mock_connector.repay_debt = Mock(return_value="rp-1")
+
+        assert trading_manager.repay_debt("BINANCE.UM", "USDT") == "rp-1"
+        mock_connector.repay_debt.assert_called_once_with("USDT", None)
+
+    def test_debt_repayments_delegates(self, trading_manager, mock_connector):
+        mock_connector.debt_repayments = Mock(return_value=["borrowed", "interest"])
+
+        assert trading_manager.debt_repayments("BINANCE.UM") == ["borrowed", "interest"]
+
+    def test_unknown_exchange_raises(self, trading_manager):
+        with pytest.raises(ValueError, match="KRAKEN"):
+            trading_manager.repay_debt("KRAKEN", "USDT")
+
+    def test_blocked_when_read_only(self, read_only_trading_manager, mock_connector):
+        mock_connector.repay_debt = Mock()
+
+        with pytest.raises(ReadOnlyConnector):
+            read_only_trading_manager.repay_debt("BINANCE.UM", "USDT", 1.0)
+
+        mock_connector.repay_debt.assert_not_called()
+
+
+class TestSpotDust:
+    """A spot holding a base-asset fee left off the lot grid: 45.2521 TRX, 0.0521 of it sub-lot dust."""
+
+    @pytest.fixture
+    def trx(self):
+        # - explicit: the lookup's venue metadata (min notional) differs between environments
+        return Instrument(
+            "TRXUSDT", MarketType.SPOT, "BINANCE", "TRX", "USDT", "USDT", "TRXUSDT", 0.0001, 0.1, 0.1, 5.0
+        )
+
+    def _hold(self, mock_account, trx, qty):
+        mock_account.get_position.return_value = Position(trx, quantity=qty, pos_average_price=0.33)
+
+    def test_a_reduce_never_rounds_up_past_the_whole_lots_held(self, trading_manager, mock_account, trx):
+        trading_manager._context.quote = Mock(return_value=None)
+        self._hold(mock_account, trx, 45.2521)
+        assert trading_manager._adjust_size(trx, -45.2521) == pytest.approx(45.2)
+        assert trading_manager._adjust_size(trx, -10.05) == pytest.approx(10.0)
+
+    def test_dust_alone_is_nothing_to_reduce(self, trading_manager, mock_account, trx):
+        # - before: -0.0521 rounded up to a 0.1 sell of a holding of 0.0521, refused by the venue
+        trading_manager._context.quote = Mock(return_value=None)
+        self._hold(mock_account, trx, 0.0521)
+        with pytest.raises(InvalidOrderSize):
+            trading_manager._adjust_size(trx, -0.0521)
+
+    def test_closing_dust_sends_nothing(self, trading_manager, mock_account, trx):
+        self._hold(mock_account, trx, 0.0521)
+        trading_manager.trade = Mock()
+        trading_manager.close_position(trx, without_signals=True)
+        trading_manager.trade.assert_not_called()
+
+    def _quote(self, trading_manager, mid):
+        quote = Mock()
+        quote.mid_price.return_value = mid
+        trading_manager._context.quote = Mock(return_value=quote)
+
+    def test_a_spot_reduce_is_bound_by_min_notional(self, trading_manager, mock_account, trx):
+        # - a spot sell is not exempt from min notional the way a reduce-only derivative close is
+        self._quote(trading_manager, 0.33)
+        self._hold(mock_account, trx, 45.2521)
+        assert trading_manager._get_min_size(trx, -10.0) == pytest.approx(5 / 0.33)
+        assert trading_manager.set_target_position(trx, 35.0) is None
+
+    def test_a_close_sells_the_tradeable_size(self, trading_manager, mock_account):
+        init = Instrument(
+            "INITUSDT", MarketType.SPOT, "BINANCE", "INIT", "USDT", "USDT", "INITUSDT", 0.0001, 0.1, 0.1, 5.0
+        )
+        self._quote(trading_manager, 0.134)
+        mock_account.get_position.return_value = Position(init, quantity=332.964, pos_average_price=0.13)
+        assert trading_manager._adjust_size(init, -332.964) == pytest.approx(332.9)
+
+    def test_notional_dust_is_nothing_to_reduce(self, trading_manager, mock_account, trx):
+        self._quote(trading_manager, 0.33)
+        self._hold(mock_account, trx, 10.0)  # - $3.3, below the 5 USDT min notional
+        with pytest.raises(InvalidOrderSize, match="only dust held"):
+            trading_manager._adjust_size(trx, -10.0)
+        mock_account.get_position.return_value.update_market_price(np.datetime64(0, "ns"), 0.33, 1)
+        trading_manager.trade = Mock()
+        trading_manager.close_position(trx, without_signals=True)
+        trading_manager.trade.assert_not_called()

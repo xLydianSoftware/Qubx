@@ -12,7 +12,8 @@ Pins the PM routing fix and the PM-specific connector subclass:
 3. ``parse_position_risk`` defaults marginMode to cross (papi payloads carry neither
    marginType nor isolatedMargin; PM is always cross).
 4. ``BinancePmCcxtConnector._extract_venue_figures`` reads the papiGetAccount dict the
-   exchange class grafts into fetch_balance's ``info`` (uniMMR sentinel mapped to None).
+   exchange class grafts into fetch_balance's ``info`` (uniMMR sentinel mapped to None,
+   account-wide margin totals passed through).
 5. The factory resolves ``CUSTOM_CONNECTORS`` by venue name first, canonical second.
 6. ``ccxt_extract_leverage_settings`` accepts papi's ``maxNotional`` spelling.
 
@@ -20,11 +21,14 @@ Everything here runs fully offline.
 """
 
 import asyncio
+import copy
 import io
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs
 
 from qubx import logger
-from qubx.connectors.ccxt.connector import CcxtConnector
+from qubx.connectors.ccxt.connector import CcxtConnector, VenueFigures
 from qubx.connectors.ccxt.exchanges import CUSTOM_CONNECTORS
 from qubx.connectors.ccxt.exchanges.binance.connector import BinancePmCcxtConnector
 from qubx.connectors.ccxt.exchanges.binance.exchange import BinancePortfolioMargin
@@ -55,6 +59,15 @@ class TestBinancePmRouting:
             assert ex.options["portfolioMargin"] is True
             # papi ws base must exist for the PM user-data stream
             assert ex.urls["api"]["ws"]["papi"].startswith("wss://")
+        finally:
+            run(ex.close())
+
+    def test_spot_markets_stay_loaded_for_cash_conversion(self):
+        """convert_currency trades the venue's spot pair (USDC/USDT) on the papi margin
+        surface — dropping "spot" from fetchMarkets would leave it unresolvable."""
+        ex = _pm_exchange()
+        try:
+            assert "spot" in ex.options["fetchMarkets"]
         finally:
             run(ex.close())
 
@@ -188,22 +201,35 @@ class TestBinancePmVenueFigures:
             data_provider=MagicMock(),
         )
 
-    def test_reads_grafted_papi_account(self):
+    def test_equity_is_nav_and_haircut_is_collateral_equity(self):
         figures = self._connector()._extract_venue_figures(
             {
                 "info": {
                     "balance": [{"asset": "USDT"}],
                     "account": {
-                        "accountEquity": "404.51",
-                        "totalAvailableBalance": "359.52",
-                        "uniMMR": "731.2",
-                        "accountMaintMargin": "0.55",
-                        "virtualMaxWithdrawAmount": "358.0",
+                        "uniMMR": "12.5",
+                        "accountEquity": "8500.0",
+                        "actualEquity": "10000.0",
+                        "accountInitialMargin": "4000.0",
+                        "accountMaintMargin": "680.0",
+                        "virtualMaxWithdrawAmount": "4500.0",
+                        "totalAvailableBalance": "4500.0",
                     },
                 }
             }
         )
-        assert figures == (404.51, 359.52, 731.2, 358.0)
+        assert figures.equity == 10000.0
+        assert figures.collateral_equity == 8500.0
+        assert figures.margin_ratio == 12.5
+        assert figures.available_margin == 4500.0
+
+    def test_missing_actual_equity_leaves_equity_unreported(self):
+        # an older papi payload without actualEquity must not fall back to the haircut figure
+        figures = self._connector()._extract_venue_figures(
+            {"info": {"balance": [], "account": {"accountEquity": "100.0", "accountMaintMargin": "0.0"}}}
+        )
+        assert figures.equity is None
+        assert figures.collateral_equity == 100.0
 
     def test_unimmr_sentinel_maps_to_none(self):
         # no positions: accountMaintMargin 0 and uniMMR is a 99999999 sentinel
@@ -213,19 +239,30 @@ class TestBinancePmVenueFigures:
                     "balance": [],
                     "account": {
                         "accountEquity": "404.51",
+                        "actualEquity": "404.51",
                         "totalAvailableBalance": "404.51",
                         "uniMMR": "99999999",
                         "accountMaintMargin": "0.0",
+                        "accountInitialMargin": "0.0",
                         "virtualMaxWithdrawAmount": "404.51",
                     },
                 }
             }
         )
-        assert figures == (404.51, 404.51, None, 404.51)
+        # the 0.0 margin totals are real venue values (no positions), not "unreported"
+        assert figures == VenueFigures(
+            equity=404.51,
+            available_margin=404.51,
+            margin_ratio=None,
+            withdrawable=404.51,
+            total_maint_margin=0.0,
+            total_initial_margin=0.0,
+            collateral_equity=404.51,
+        )
 
     def test_missing_graft_degrades_to_none(self):
         # raw papiGetBalance list info (graft failed) must not sink the snapshot
-        assert self._connector()._extract_venue_figures({"info": [{"asset": "USDT"}]}) == (None, None, None, None)
+        assert self._connector()._extract_venue_figures({"info": [{"asset": "USDT"}]}) == VenueFigures()
 
 
 DOGE_MARKET = {
@@ -263,7 +300,7 @@ DOGE_MARKET = {
         "cost": {"min": None, "max": None},
         "leverage": {"min": 1, "max": 75},
     },
-    "info": {},
+    "info": {"orderTypes": ["LIMIT", "MARKET", "STOP", "STOP_MARKET", "TAKE_PROFIT", "TAKE_PROFIT_MARKET"]},
     "created": None,
     "marginModes": {"cross": True, "isolated": False},
 }
@@ -290,20 +327,123 @@ ALGO_RESPONSE = {
 }
 
 
-def _pm_exchange_with_markets():
-    """PM exchange with preseeded DOGE market and a captured raw-request transport —
-    algo calls (place/cancel/query) never have implicit ccxt methods, so everything
-    goes through ``request``; capture it to assert paths and payloads offline."""
+def _pm_exchange_with_markets(response: Any = ALGO_RESPONSE):
+    """PM exchange with preseeded DOGE market and a captured HTTP transport: requests go
+    through ccxt's real sign(), so the captured (path, api, method, params) is what reaches
+    the wire. Only papi calls are recorded; anything else raises."""
     ex = _pm_exchange()
     ex.set_markets([DOGE_MARKET])
     calls = []
+    papi = ex.urls["api"]["papi"] + "/"
 
-    async def fake_request(path, api="public", method="GET", params={}, *args, **kwargs):
-        calls.append((path, api, method, dict(params)))
-        return dict(ALGO_RESPONSE)
+    async def fake_fetch(url, method="GET", headers=None, body=None):
+        base, _, query = url.partition("?")
+        if not base.startswith(papi):
+            raise AssertionError(f"unexpected non-papi request {method} {url}")
+        fields = parse_qs(body if body else query, keep_blank_values=True)
+        params = {k: v[0] for k, v in fields.items() if k not in ("timestamp", "signature", "recvWindow")}
+        calls.append((base[len(papi) :], "papi", method, params))
+        return copy.deepcopy(response)
 
-    ex.request = fake_request
+    ex.fetch = fake_fetch
     return ex, calls
+
+
+class TestBinancePmWallets:
+    @staticmethod
+    def _connector() -> BinancePmCcxtConnector:
+        return TestBinancePmVenueFigures._connector()
+
+    @staticmethod
+    def _raw(rows: list[dict]) -> dict:
+        total = {r["asset"]: float(r["totalWalletBalance"]) for r in rows}
+        used = {r["asset"]: float(r.get("crossMarginLocked", 0)) for r in rows}
+        return {"info": {"balance": rows, "account": {}}, "total": total, "used": used}
+
+    def test_usdt_split_between_margin_and_um(self):
+        row = {
+            "asset": "USDT",
+            "totalWalletBalance": "99.75",
+            "crossMarginAsset": "1500.25",
+            "crossMarginFree": "1500.25",
+            "crossMarginLocked": "0.0",
+            "crossMarginBorrowed": "0.0",
+            "crossMarginInterest": "0.75",
+            "umWalletBalance": "-1400.5",
+            "umUnrealizedPNL": "1200.0",
+            "cmWalletBalance": "0.0",
+            "negativeBalance": "0.0",
+        }
+        (usdt,) = self._connector()._convert_balances(self._raw([row]))
+        assert usdt.total == 99.75
+        assert usdt.wallets == {"margin": 1500.25, "futures_um": -1400.5, "futures_cm": 0.0}
+        assert usdt.liabilities == {"interest": 0.75}
+        assert usdt.debt == 0.75
+
+    def test_liabilities_break_down_by_kind(self):
+        row = {
+            "asset": "USDT",
+            "totalWalletBalance": "-20.0",
+            "crossMarginAsset": "0.0",
+            "crossMarginBorrowed": "100",
+            "crossMarginInterest": "0.5",
+            "umWalletBalance": "-20.0",
+            "cmWalletBalance": "0.0",
+            "negativeBalance": "-20",
+        }
+        (usdt,) = self._connector()._convert_balances(self._raw([row]))
+        assert usdt.liabilities == {"borrowed": 100.0, "interest": 0.5, "negative": 20.0}
+        assert usdt.debt == 120.5
+
+    def test_margin_only_asset_lists_zero_futures_legs(self):
+        row = {
+            "asset": "USDC",
+            "totalWalletBalance": "2500.5",
+            "crossMarginAsset": "2500.5",
+            "crossMarginFree": "2500.5",
+            "crossMarginLocked": "0.0",
+            "umWalletBalance": "0.0",
+            "cmWalletBalance": "0.0",
+            "negativeBalance": "0.0",
+        }
+        (usdc,) = self._connector()._convert_balances(self._raw([row]))
+        assert usdc.wallets == {"margin": 2500.5, "futures_um": 0.0, "futures_cm": 0.0}
+        assert usdc.liabilities is None
+        assert usdc.debt == 0.0
+
+    def test_missing_wallet_fields_are_zero_legs(self):
+        row = {"asset": "BNB", "totalWalletBalance": "3.0", "crossMarginAsset": "3.0"}
+        (bnb,) = self._connector()._convert_balances(self._raw([row]))
+        assert bnb.wallets == {"margin": 3.0, "futures_um": 0.0, "futures_cm": 0.0}
+
+    def test_negative_balance_counts_as_debt(self):
+        row = {
+            "asset": "USDT",
+            "totalWalletBalance": "-20.0",
+            "crossMarginAsset": "0.0",
+            "umWalletBalance": "-20.0",
+            "cmWalletBalance": "0.0",
+            "negativeBalance": "-20.0",
+        }
+        (usdt,) = self._connector()._convert_balances(self._raw([row]))
+        assert usdt.debt == 20.0
+
+    def test_positive_negative_balance_counts_as_debt(self):
+        row = {
+            "asset": "USDT",
+            "totalWalletBalance": "-20.0",
+            "crossMarginAsset": "0.0",
+            "umWalletBalance": "-20.0",
+            "cmWalletBalance": "0.0",
+            "negativeBalance": "20.0",
+        }
+        (usdt,) = self._connector()._convert_balances(self._raw([row]))
+        assert usdt.debt == 20.0
+
+    def test_raw_without_graft_falls_back_to_plain_balances(self):
+        raw = {"info": [{"asset": "USDT"}], "total": {"USDT": 10.0}, "used": {"USDT": 0.0}}
+        (usdt,) = self._connector()._convert_balances(raw)
+        assert usdt.total == 10.0 and usdt.wallets is None
 
 
 class TestPmAlgoOrders:
@@ -349,14 +489,29 @@ class TestPmAlgoOrders:
         finally:
             run(ex.close())
 
+    def test_stop_limit_post_only_reaches_the_venue_as_gtx(self):
+        """The algo endpoint takes no postOnly flag, only a TIF.
+
+        Post-only now arrives as ccxt's unified flag, so without translating it here a
+        post-only conditional order would silently go out GTC and could take.
+        """
+        ex, calls = _pm_exchange_with_markets()
+        try:
+            run(
+                ex.create_order(
+                    "DOGE/USDT:USDT", "limit", "sell", 300, 0.0501, {"triggerPrice": 0.05064, "postOnly": True}
+                )
+            )
+            _, _, _, req = calls[0]
+            assert req["timeInForce"] == "GTX"
+        finally:
+            run(ex.close())
+
     def test_non_trigger_orders_unaffected(self):
         ex, calls = _pm_exchange_with_markets()
         try:
-            try:
-                run(ex.create_order("DOGE/USDT:USDT", "limit", "buy", 300, 0.05, {}))
-            except Exception:
-                pass  # goes to the real papi order path (network) — only assert no algo call
-            assert calls == []
+            run(ex.create_order("DOGE/USDT:USDT", "limit", "buy", 300, 0.05, {}))
+            assert [c[:3] for c in calls] == [("um/order", "papi", "POST")]
         finally:
             run(ex.close())
 
@@ -378,12 +533,10 @@ class TestPmAlgoOrders:
         try:
             run(ex.fetch_order("4000001785373649", "DOGE/USDT:USDT", {"trigger": True}))
             assert calls[-1][:3] == ("um/algo/algoOrder", "papi", "GET")
-
-            async def fake_list(path, api="public", method="GET", params={}, *args, **kwargs):
-                calls.append((path, api, method, dict(params)))
-                return [dict(ALGO_RESPONSE)]
-
-            ex.request = fake_list
+        finally:
+            run(ex.close())
+        ex, calls = _pm_exchange_with_markets([ALGO_RESPONSE])
+        try:
             orders = run(ex.fetch_open_orders("DOGE/USDT:USDT", params={"trigger": True}))
             assert calls[-1][:3] == ("um/algo/openAlgoOrders", "papi", "GET")
             assert len(orders) == 1 and orders[0]["clientOrderId"] == "qubx_DOGEUSDT_1"
@@ -401,18 +554,24 @@ class TestPmAlgoOrders:
 
 
 class TestVenueErrorLogging:
-    def test_merge_open_orders_survives_html_error_text(self):
+    def test_snapshot_failure_log_survives_html_error_text(self):
         """Venue errors can carry raw HTML (Binance 404 pages). With a colorized sink,
         f-stringing that into loguru's format string raises ValueError inside the
         snapshot task — the positional-args form must survive it."""
         connector = TestBinancePmVenueFigures._connector()
         html_error = Exception("404 Not Found <!DOCTYPE html>\n<html>\n<head></head></html>")
-        sink_id = logger.add(io.StringIO(), colorize=True, level="WARNING")
+        ex = connector._em.exchange
+        ex.fetch_open_orders = AsyncMock(side_effect=html_error)
+        ex.fetch_positions = AsyncMock(return_value=[])
+        ex.fetch_balance = AsyncMock(return_value={"total": {}, "used": {}})
+
+        sink = io.StringIO()
+        sink_id = logger.add(sink, colorize=True, level="WARNING")
         try:
-            assert connector._merge_open_orders(html_error, []) is None
-            assert connector._merge_open_orders([], html_error) is None
+            asyncio.run(connector._snapshot_async())
         finally:
             logger.remove(sink_id)
+        assert "not emitting a partial snapshot" in sink.getvalue()
 
 
 class TestPmAdlLevels:

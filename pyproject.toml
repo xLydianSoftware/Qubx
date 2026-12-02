@@ -37,7 +37,7 @@ dependencies = [
     "orjson>=3.10.15,<4",
 
     # - - - Networking & async - - -
-    "aiohttp>=3.10.11,<3.11",
+    "aiohttp>=3.14.3,<4",
     "websockets==15.0.1",
     "uvloop>=0.22.1,<1; sys_platform != 'win32'",
     # httpx is imported by qubx.core.instrument_service (core module), so it must be a
@@ -62,7 +62,6 @@ dependencies = [
     "statsmodels>=0.14.6,<0.15",
 
     # - - - Database backends - - - 
-    "pymongo>=4.6.1,<5",
     "redis>=5.2.1,<6",
     "psycopg>=3.1.18,<4",
     "psycopg-binary>=3.1.19,<4",
@@ -99,11 +98,18 @@ tardis = "qubx.connectors.tardis.plugin:PLUGIN"
 # ============================================================
 [project.optional-dependencies]
 # - - - Exchange connectors (ccxt-based) - - - 
-connectors = ["ccxt>=4.5.46,<5"]
+connectors = ["ccxt>=4.5.89,<5"]
 # - - - Binance-specific (historical data utilities) - - - 
 binance = ["python-binance>=1.0.19,<2"]
 # - - - Bitfinex-specific (custom API client) - - - 
 bitfinex = ["qubx-bitfinex-api>=3.0.7,<4"]
+# - - - Yahoo Finance data (qubx.data.storages.yahoo) - - - 
+# - Yahoo rejects plain HTTP clients (429 even with browser headers and a session cookie);
+# - yfinance carries the browser-impersonation machinery that gets past it.
+yahoo = ["yfinance>=0.2.54"]
+# - - - Iceberg lake reader (qubx.data.storages.iceberg) - - -
+# - pinned: the reader streams through pyiceberg's private ArrowScan batch generator
+iceberg = ["pyiceberg[pyarrow]==0.12.0"]
 # - - - Visualization & charting - - - 
 viz = [
     "matplotlib>=3.8.4,<4",
@@ -170,7 +176,7 @@ dev = [
     "pytest-cov>=4.1.0,<5",
     "pytest-xdist>=3.6.1,<4",
     "pytest-textual-snapshot>=1.1.0,<2",
-    "mongomock>=4.3.0,<5",
+    "pyiceberg[pyarrow,sql-sqlite,pyiceberg-core]==0.12.0",
 
     # - - - Linting & formatting - - - 
     "ruff>=0.9.7,<1",

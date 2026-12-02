@@ -375,8 +375,98 @@ async def test_okx_snapshot_extracts_cashbal_balances() -> None:
     assert bal.free == 900.0
 
 
+def _okx_balance_payload(details: list[dict], funding: list[dict] | None) -> dict:
+    return {"info": {"data": [{"details": details, "totalEq": "1"}], "funding": funding}}
+
+
+def _okx_connector() -> OkxCcxtConnector:
+    conn, _sent, _ = _make_connector(OkxCcxtConnector)
+    return conn  # type: ignore[return-value]
+
+
+def test_okx_funding_leg_is_a_wallet_not_equity() -> None:
+    raw = _okx_balance_payload(
+        details=[{"ccy": "USDT", "cashBal": "11402.5", "frozenBal": "0", "liab": "0"}],
+        funding=[{"ccy": "USDT", "bal": "250"}, {"ccy": "ETH", "bal": "1.5"}, {"ccy": "BTC", "bal": "0"}],
+    )
+    balances = {b.currency: b for b in _okx_connector()._convert_balances(raw)}
+    assert set(balances) == {"USDT", "ETH"}
+    assert balances["USDT"].total == 11402.5
+    assert balances["USDT"].wallets == {"trading": 11402.5, "funding": 250.0}
+    eth = balances["ETH"]
+    assert (eth.total, eth.free, eth.locked) == (0.0, 0.0, 0.0)
+    assert eth.wallets == {"trading": 0.0, "funding": 1.5}
+
+
+def test_okx_empty_funding_read_lists_a_zero_funding_leg() -> None:
+    raw = _okx_balance_payload(details=[{"ccy": "USDT", "cashBal": "465.5", "frozenBal": "0"}], funding=[])
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.wallets == {"trading": 465.5, "funding": 0.0}
+
+
+def test_okx_currency_absent_from_funding_gets_a_zero_funding_leg() -> None:
+    raw = _okx_balance_payload(
+        details=[
+            {"ccy": "USDT", "cashBal": "100", "frozenBal": "0"},
+            {"ccy": "BTC", "cashBal": "0.25", "frozenBal": "0"},
+        ],
+        funding=[{"ccy": "USDT", "bal": "5"}],
+    )
+    balances = {b.currency: b for b in _okx_connector()._convert_balances(raw)}
+    assert balances["USDT"].wallets == {"trading": 100.0, "funding": 5.0}
+    assert balances["BTC"].wallets == {"trading": 0.25, "funding": 0.0}
+
+
+def test_okx_without_funding_graft_has_no_wallets() -> None:
+    raw = _okx_balance_payload(details=[{"ccy": "USDT", "cashBal": "465.5", "frozenBal": "0"}], funding=None)
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.wallets is None
+
+
+def test_okx_debt_is_the_liability_magnitude() -> None:
+    raw = _okx_balance_payload(
+        details=[{"ccy": "USDT", "cashBal": "-120.5", "frozenBal": "0", "liab": "-120.5"}], funding=None
+    )
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.liabilities == {"borrowed": 120.5}
+    assert usdt.debt == 120.5
+
+
+def test_okx_liabilities_split_borrowed_and_interest() -> None:
+    raw = _okx_balance_payload(
+        details=[{"ccy": "USDT", "cashBal": "-50", "frozenBal": "0", "liab": "-50", "interest": "0.2"}], funding=None
+    )
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.liabilities == {"borrowed": 50.0, "interest": 0.2}
+    assert usdt.debt == 50.2
+
+
+def test_okx_negatively_signed_interest_is_still_owed() -> None:
+    raw = _okx_balance_payload(
+        details=[{"ccy": "USDT", "cashBal": "-50", "frozenBal": "0", "liab": "-50", "interest": "-0.2"}], funding=None
+    )
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.liabilities == {"borrowed": 50.0, "interest": 0.2}
+
+
+def test_okx_nothing_owed_has_no_liabilities() -> None:
+    raw = _okx_balance_payload(details=[{"ccy": "USDT", "cashBal": "465.5", "frozenBal": "0"}], funding=None)
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.liabilities is None
+    assert usdt.debt == 0.0
+
+
+def test_okx_malformed_funding_rows_are_skipped() -> None:
+    raw = _okx_balance_payload(
+        details=[{"ccy": "USDT", "cashBal": "100", "frozenBal": "0"}],
+        funding=[None, {"bal": "5"}, {"ccy": "USDT", "bal": "x"}, {"ccy": "USDT", "bal": "7"}],
+    )
+    (usdt,) = _okx_connector()._convert_balances(raw)
+    assert usdt.wallets == {"trading": 100.0, "funding": 7.0}
+
+
 # --------------------------------------------------------------------------- #
-# OKX venue account figures (totalEq / mgnRatio / adjEq − imr from info.data[0])
+# OKX venue account figures (totalEq / mgnRatio / adjEq − imr / mmr / imr from info.data[0])
 # --------------------------------------------------------------------------- #
 @pytest.mark.asyncio
 async def test_okx_snapshot_extracts_venue_figures_multi_ccy() -> None:
@@ -391,6 +481,7 @@ async def test_okx_snapshot_extracts_venue_figures_multi_ccy() -> None:
                         "totalEq": "50000.5",
                         "adjEq": "49000.0",
                         "imr": "1200.0",
+                        "mmr": "600.0",
                         "mgnRatio": "35.5",
                         "details": [
                             {"ccy": "USDT", "cashBal": "40000.0", "frozenBal": "1200.0"},
@@ -408,6 +499,9 @@ async def test_okx_snapshot_extracts_venue_figures_multi_ccy() -> None:
     assert snap.available_margin == pytest.approx(47800.0)  # adjEq - imr
     assert snap.margin_ratio == 35.5  # mgnRatio
     assert snap.withdrawable is None  # max-withdrawal lives on a separate OKX endpoint
+    assert snap.total_maint_margin == 600.0  # mmr
+    assert snap.total_initial_margin == 1200.0  # imr
+    assert snap.collateral_equity == 49000.0  # adjEq
 
     # End-to-end: the snapshot lands in AM and the venue figures win over derived metrics.
     am = SimulatedAccountManager(
@@ -421,6 +515,8 @@ async def test_okx_snapshot_extracts_venue_figures_multi_ccy() -> None:
     assert am.get_margin_ratio("OKX.F") == 35.5
     # no venue withdrawable -> falls back to the (venue-preferred) available figure
     assert am.get_withdrawable_balance("OKX.F") == pytest.approx(47800.0)
+    assert am.get_total_maint_margin("OKX.F") == 600.0
+    assert am.get_total_initial_margin("OKX.F") == 1200.0
 
 
 @pytest.mark.asyncio
@@ -437,6 +533,7 @@ async def test_okx_snapshot_single_ccy_empty_fields_yield_none() -> None:
                         "totalEq": "1918.55678",
                         "adjEq": "",
                         "imr": "",
+                        "mmr": "",
                         "mgnRatio": "",
                         "details": [{"ccy": "BTC", "cashBal": "0.049", "frozenBal": "0"}],
                     }
@@ -451,6 +548,9 @@ async def test_okx_snapshot_single_ccy_empty_fields_yield_none() -> None:
     assert snap.available_margin is None
     assert snap.margin_ratio is None
     assert snap.withdrawable is None
+    assert snap.total_maint_margin is None
+    assert snap.total_initial_margin is None
+    assert snap.collateral_equity is None
 
 
 @pytest.mark.asyncio
@@ -476,6 +576,8 @@ async def test_okx_snapshot_survives_malformed_balance_payload(info) -> None:
     assert snap.available_margin is None
     assert snap.margin_ratio is None
     assert snap.withdrawable is None
+    assert snap.total_maint_margin is None
+    assert snap.total_initial_margin is None
     # The good legs still made it into the snapshot.
     assert snap.open_orders == []
     assert snap.positions == []
@@ -485,7 +587,8 @@ async def test_okx_snapshot_survives_malformed_balance_payload(info) -> None:
 async def test_base_snapshot_extracts_binance_figures_incl_withdrawable() -> None:
     # Base extractor maps the Binance fapi account payload (v2 and v3 both carry these
     # top-level): totalMarginBalance -> equity, availableBalance -> available_margin,
-    # maxWithdrawAmount -> withdrawable; Binance reports no margin ratio -> None.
+    # maxWithdrawAmount -> withdrawable, totalMaintMargin / totalInitialMargin -> the
+    # account margin totals; Binance reports no margin ratio -> None.
     exchange = _snapshot_exchange(
         {
             "total": {"USDT": 111.02},
@@ -494,6 +597,8 @@ async def test_base_snapshot_extracts_binance_figures_incl_withdrawable() -> Non
                 "totalMarginBalance": "111.02007243",
                 "availableBalance": "11.39894857",
                 "maxWithdrawAmount": "10.50000000",
+                "totalMaintMargin": "1.23456789",
+                "totalInitialMargin": "99.62112386",
             },
         }
     )
@@ -504,6 +609,8 @@ async def test_base_snapshot_extracts_binance_figures_incl_withdrawable() -> Non
     assert snap.available_margin == 11.39894857
     assert snap.margin_ratio is None
     assert snap.withdrawable == 10.5
+    assert snap.total_maint_margin == 1.23456789
+    assert snap.total_initial_margin == 99.62112386
 
 
 @pytest.mark.asyncio
@@ -579,6 +686,8 @@ async def test_bitfinex_snapshot_venue_figures_pinned_all_none() -> None:
     assert snap.available_margin is None
     assert snap.margin_ratio is None
     assert snap.withdrawable is None
+    assert snap.total_maint_margin is None
+    assert snap.total_initial_margin is None
     assert len(snap.balances) == 1
     assert snap.balances[0].currency == "USDT"
     assert snap.balances[0].total == 50.0

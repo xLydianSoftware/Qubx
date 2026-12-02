@@ -512,6 +512,7 @@ class SimulationRunner:
             data_providers=self._data_providers,
             account_manager=self.account_manager,
             scheduler=self.scheduler,
+            channel=self.channel,
             time_provider=self.time_provider,
             instruments=self.setup.instruments,
             logging=StrategyLogging(self.logs_writer, portfolio_log_freq=self.portfolio_log_freq),
@@ -611,9 +612,10 @@ class SimulationRunner:
             connectors=self._connectors,
             base_currencies=self.setup.base_currencies,
             time=time_provider,
-            cfg=AccountManagerConfig(),
+            cfg=AccountManagerConfig(maint_margin_rate=self.setup.maint_margin_rate),
             account_id=self.account_id,
             tcc=_exchange_to_tcc,
+            account_markets=self.setup.account_markets,
         )
 
         # - seed initial capital per exchange into the account state

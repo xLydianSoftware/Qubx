@@ -13,6 +13,7 @@ from ..subscription_config import SubscriptionConfiguration
 from ..utils import (
     ccxt_convert_ticker,
     ccxt_find_instrument,
+    ccxt_size_scale,
     create_market_type_batched_subscriber,
     instrument_to_ccxt_symbol,
 )
@@ -63,7 +64,7 @@ class QuoteDataHandler(BaseDataTypeHandler):
 
             for exch_symbol, ccxt_ticker in ccxt_tickers.items():
                 instrument = ccxt_find_instrument(exch_symbol, exchange, _symbol_to_instrument)
-                quote = ccxt_convert_ticker(ccxt_ticker)
+                quote = ccxt_convert_ticker(ccxt_ticker, ccxt_size_scale(instrument))
 
                 if not (
                     math.isfinite(quote.bid)

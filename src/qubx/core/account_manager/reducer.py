@@ -28,6 +28,7 @@ from qubx.core.basics import (
     OrderStatus,
     OrderType,
     Position,
+    deal_base_fee,
     external_client_id,
 )
 from qubx.core.events import (
@@ -72,17 +73,19 @@ def transition(
     now: np.datetime64,
     *,
     update_time: np.datetime64 | None = None,
+    venue_state: bool = True,
 ) -> Order:
     """
     Validate-then-apply for an active order's status — the single legality chokepoint
     (the reducer and the manager delegate here; see the import rule above).
+    ``venue_state=False`` marks a locally driven transition — see AccountState.transition_order.
     """
 
     if (order := state.get_active_order(cid)) is None:
         raise KeyError(f"order {cid} not found in {state.exchange}")
 
     validate_transition(cid, order.status, new_status)
-    return state.transition_order(cid, new_status, now, update_time=update_time)
+    return state.transition_order(cid, new_status, now, update_time=update_time, venue_state=venue_state)
 
 
 @dataclass
@@ -280,6 +283,7 @@ def _handle_rejected(state: AccountState, event: OrderRejectedEvent, now: np.dat
         return ApplyResult()
     order.rejected_reason = event.reason
     order.error_code = event.code
+    order.reject_cause = event.cause
     order = transition(state, order.client_order_id, OrderStatus.REJECTED, now, update_time=event.last_update_time)
     return ApplyResult(order=order, order_change=OrderChange.REJECTED)
 
@@ -300,7 +304,7 @@ def _reconciled_past(state: AccountState, instrument: Instrument, deal: Deal) ->
     return watermark is not None and deal.time <= watermark
 
 
-def _book_deal(state: AccountState, instrument: Instrument, deal: Deal) -> Position:
+def _book_deal(state: AccountState, instrument: Instrument, deal: Deal, now: np.datetime64) -> Position:
     """Apply a deal's effect to the position and balances. Caller dedups first.
 
     Futures/swap: credits realized PnL and debits the fee to the settle-currency
@@ -309,11 +313,20 @@ def _book_deal(state: AccountState, instrument: Instrument, deal: Deal) -> Posit
     portfolio funded currency via state.conversion_rate (currently 1.0 — the
     multi-currency seam). Each balance leg is skipped when a venue balance push
     already covers it (see _covered_by_balance_push); position/r_pnl always book.
+
+    A balance-backed spot position takes its size from the base asset's holding: a deal the
+    holding already counts (push-covered) books accounting only.
     """
     pos = state.ensure_position(instrument)
     _before = pos.quantity
-    realized_pnl, fee = pos.update_position_by_deal(deal, state.conversion_rate(instrument))
+    spot = state.is_balance_backed(instrument)
+    if spot and _covered_by_balance_push(state, instrument.base, deal.time):
+        realized_pnl, fee = pos.book_accounting(deal, state.conversion_rate(instrument))
+    else:
+        realized_pnl, fee = pos.update_position_by_deal(deal, state.conversion_rate(instrument))
     logger.debug("deal {} amt={} {}->{} tid={}", instrument.symbol, deal.amount, _before, pos.quantity, deal.trade_id)
+    # - a position snapshot requested before this moment cannot contain this deal
+    state.mark_position_deal_booked(instrument, now)
     if instrument.is_futures():
         state.mark_cash_currency(instrument.settle)
         # TODO(account-mgmt): fee is folded into settle here (correct when
@@ -322,11 +335,33 @@ def _book_deal(state: AccountState, instrument: Instrument, deal: Deal) -> Posit
         if not _covered_by_balance_push(state, instrument.settle, deal.time):
             state.adjust_balance(instrument.settle, realized_pnl - fee)
     else:
+        # - a fee charged in the base asset comes out of the bought amount, not the quote
+        base_fee = deal_base_fee(instrument, deal)
         if not _covered_by_balance_push(state, instrument.quote, deal.time):
-            state.adjust_balance(instrument.quote, -(deal.amount * deal.price + fee))
+            state.adjust_balance(instrument.quote, -(deal.amount * deal.price + (0.0 if base_fee else fee)))
         if not _covered_by_balance_push(state, instrument.base, deal.time):
-            state.adjust_balance(instrument.base, deal.amount)
+            if spot:
+                state.book_holding(instrument.base, _before, pos.quantity, deal.amount - base_fee)
+            else:
+                state.adjust_balance(instrument.base, deal.amount - base_fee)
+        if spot:
+            state.sync_spot(instrument.base)
+        state.sync_spot(instrument.quote)
     return pos
+
+
+def _book_unless_reconciled(state: AccountState, instrument: Instrument, deal: Deal, now: np.datetime64) -> Position:
+    """Book ``deal``, or only realize its pnl when a snapshot already counted it into the size and
+    balances (a WS fill delivered late, or a REST status rescue arriving after the snapshot)."""
+    if _reconciled_past(state, instrument, deal):
+        pos = state.ensure_position(instrument)
+        if state.is_balance_backed(instrument):
+            # - the snapshot holding already carries the deal's size
+            pos.book_accounting(deal, state.conversion_rate(instrument))
+        else:
+            pos.update_position_by_deal(deal, state.conversion_rate(instrument), realize_only=True)
+        return pos
+    return _book_deal(state, instrument, deal, now)
 
 
 def _apply_execution(
@@ -366,7 +401,8 @@ def _reconcile_fill_gap(state: AccountState, order: Order, event: OrderFilledEve
     synthetic = Deal(
         trade_id=f"{order.venue_order_id or order.client_order_id}:fill-reconcile",
         order_id=order.venue_order_id or "",
-        time=now,
+        # - the report's venue time, so a snapshot that already counted the gap can be told apart
+        time=event.last_update_time if event.last_update_time is not None else now,
         amount=remainder if order.side == OrderSide.BUY else -remainder,
         price=price,
         aggressive=False,
@@ -387,11 +423,15 @@ def _handle_fill(state: AccountState, event: OrderFilledEvent, now: np.datetime6
         if event.fill is not None
         else None
     )
-    position = _book_deal(state, order.instrument, deal) if deal is not None and order.instrument is not None else None
+    position = (
+        _book_unless_reconciled(state, order.instrument, deal, now)
+        if deal is not None and order.instrument is not None
+        else None
+    )
     # Terminal fill-gap: book executions the venue counted but never delivered as deals so
     # position AND realized PnL converge now, not size-only at the next snapshot.
     if (gap := _reconcile_fill_gap(state, order, event, now)) is not None and order.instrument is not None:
-        position = _book_deal(state, order.instrument, gap)
+        position = _book_unless_reconciled(state, order.instrument, gap, now)
         deal = deal or gap
     order = transition(state, order.client_order_id, OrderStatus.FILLED, now, update_time=event.last_update_time)
     return ApplyResult(order=order, order_change=OrderChange.FILLED, deal=deal, position=position)
@@ -410,7 +450,11 @@ def _handle_partial_fill(state: AccountState, event: OrderPartiallyFilledEvent, 
         if event.fill is not None
         else None
     )
-    position = _book_deal(state, order.instrument, deal) if deal is not None and order.instrument is not None else None
+    position = (
+        _book_unless_reconciled(state, order.instrument, deal, now)
+        if deal is not None and order.instrument is not None
+        else None
+    )
     # a pending cancel/update is resolved by the venue separately — don't disturb its status
     pending = order.status.is_pending
     if pending:
@@ -440,6 +484,10 @@ def _handle_deal(state: AccountState, event: DealEvent, now: np.datetime64) -> A
     # in _resolve_or_materialize). A historical (RequestHistDeals) recovery deal materializes
     # TERMINAL — the order already completed; an ACCEPTED phantom would be chased as missing.
     materialize_status = OrderStatus.FILLED if event.historical else OrderStatus.ACCEPTED
+    if event.instrument is not None and state.is_trade_booked(event.instrument, event.deal.trade_id):
+        # - already booked under an order since evicted: a re-fetch addressed by venue id alone
+        #   would not resolve and would book again under a materialized external order
+        return ApplyResult()
     order = _resolve_or_materialize(state, event, now, materialize_status=materialize_status)
     if order is None:
         return ApplyResult()
@@ -455,12 +503,7 @@ def _handle_deal(state: AccountState, event: DealEvent, now: np.datetime64) -> A
     deal = _apply_execution(state, order, event.deal, now, update_time=event.last_update_time)
     if deal is None or order.instrument is None:
         return ApplyResult(deal=deal)
-    if _reconciled_past(state, order.instrument, deal):
-        # - snapshot already owns size + balance; realize the deal's pnl only (no size/balance)
-        pos = state.ensure_position(order.instrument)
-        pos.update_position_by_deal(deal, state.conversion_rate(order.instrument), realize_only=True)
-        return ApplyResult(deal=deal, position=pos)
-    return ApplyResult(deal=deal, position=_book_deal(state, order.instrument, deal))
+    return ApplyResult(deal=deal, position=_book_unless_reconciled(state, order.instrument, deal, now))
 
 
 def _handle_updated(state: AccountState, event: OrderUpdatedEvent, now: np.datetime64) -> ApplyResult:
@@ -502,9 +545,11 @@ def _revert_from_pending(
     # Revert to the status captured on entry to PENDING_* — never inferred from
     # filled_quantity/venue_id (brittle when venues roll back partial fills). ACCEPTED
     # is the safe default for the rare order with no captured status. The transition
-    # itself clears the capture (the target is non-pending).
+    # itself clears the capture (the target is non-pending). The venue refused OUR request;
+    # that is not news about the order, so its venue clock stays put (venue_state=False) —
+    # a venue-stamped update_time on the event still lands.
     target = state.get_pre_pending(order.client_order_id) or OrderStatus.ACCEPTED
-    order = transition(state, order.client_order_id, target, now, update_time=update_time)
+    order = transition(state, order.client_order_id, target, now, update_time=update_time, venue_state=False)
     return ApplyResult(order=order, order_change=change)
 
 
@@ -546,8 +591,13 @@ def _handle_balance_update(state: AccountState, event: BalanceUpdateEvent, now: 
     # without a real split MUST carry free/locked = NaN, not 0. The balance field on the
     # result is internal visibility only — no strategy callback fires (design.md: deliberately no balance callback).
     bal = event.balance
-    if not state.apply_balance_push(bal.currency, bal.total, event.as_of, free=bal.free, locked=bal.locked):
+    if not state.apply_balance_push(
+        bal.currency, bal.total, event.as_of, free=bal.free, locked=bal.locked, holding=bal.holding
+    ):
         return ApplyResult()
+    # - a base asset's holding is its spot position's size
+    if state.sync_spot(bal.currency) != 0 and (instrument := state.spot_instrument_of(bal.currency)) is not None:
+        return ApplyResult(balance=state.get_balance(bal.currency), positions=[state.get_position(instrument)])
     return ApplyResult(balance=state.get_balance(bal.currency))
 
 

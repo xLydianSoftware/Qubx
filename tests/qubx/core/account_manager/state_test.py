@@ -305,6 +305,65 @@ def test_update_position_inserts_then_resets_existing():
     assert _present(state.get_position(inst)).quantity == 1.0
 
 
+def _settings_snapshot(inst, *, qty=1.0, avg=50_000.0, adl=2, leverage=10.0, margin_mode="cross", max_notional=1e6):
+    p = Position(inst, quantity=qty, pos_average_price=avg)
+    p.adl_level = adl
+    p.leverage = leverage
+    p.margin_mode = margin_mode
+    p.max_notional = max_notional
+    return p
+
+
+def test_apply_position_settings_copies_venue_fields_onto_held_position():
+    state = AccountState("binance", "USDT")
+    inst = _instrument("BTCUSDT")
+    held = Position(inst, quantity=1.0, pos_average_price=50_000.0)
+    state.set_position(inst, held)
+
+    state.apply_position_settings(_settings_snapshot(inst))
+
+    assert (held.adl_level, held.leverage, held.margin_mode, held.max_notional) == (2, 10.0, "cross", 1e6)
+    assert state.get_position(inst) is held  # identity preserved, never re-inserted
+
+
+def test_apply_position_settings_leaves_size_and_margin_untouched():
+    state = AccountState("binance", "USDT")
+    inst = _instrument("BTCUSDT")
+    held = Position(inst, quantity=1.0, pos_average_price=50_000.0)
+    held.set_external_maint_margin(123.0)
+    state.set_position(inst, held)
+
+    state.apply_position_settings(_settings_snapshot(inst, qty=7.0, avg=61_000.0))
+
+    assert held.quantity == 1.0
+    assert held.position_avg_price == 50_000.0
+    assert held.maint_margin == 123.0
+
+
+def test_apply_position_settings_keeps_last_known_when_snapshot_omits_a_field():
+    state = AccountState("binance", "USDT")
+    inst = _instrument("BTCUSDT")
+    held = Position(inst, quantity=1.0, pos_average_price=50_000.0)
+    state.set_position(inst, held)
+    state.apply_position_settings(_settings_snapshot(inst))
+
+    # a snapshot carrying none of them must not clobber the last-known values to None
+    state.apply_position_settings(
+        _settings_snapshot(inst, adl=None, leverage=None, margin_mode=None, max_notional=None)
+    )
+    assert (held.adl_level, held.leverage, held.margin_mode, held.max_notional) == (2, 10.0, "cross", 1e6)
+
+
+def test_apply_position_settings_is_noop_for_instrument_not_held():
+    state = AccountState("binance", "USDT")
+    inst = _instrument("BTCUSDT")
+
+    state.apply_position_settings(_settings_snapshot(inst))
+
+    assert state.get_position(inst) is None  # never materializes a position
+    assert state.get_positions() == {}
+
+
 # --------------------------------------------------------------------------- #
 # WS push side-tables: apply_balance_push / push as_of ratchets (F26)
 # --------------------------------------------------------------------------- #
@@ -366,6 +425,31 @@ def test_apply_balance_push_mutates_held_reference_in_place():
     state.apply_balance_push("USDT", 200.0, T1)
     assert state.get_balance("USDT") is held
     assert held.total == 200.0
+
+
+def test_balance_push_keeps_snapshot_wallets():
+    # pushes carry no wallet split: the last snapshot's breakdown survives a total-only push
+    state = AccountState("binance", "USDT")
+    state.apply_balance_snapshot(
+        Balance(
+            exchange="binance",
+            currency="USDT",
+            free=100.0,
+            locked=0.0,
+            total=100.0,
+            wallets={"margin": 150.0, "futures_um": -50.0},
+        )
+    )
+    state.apply_balance_push("USDT", 120.0, T1)
+    bal = _present(state.get_balance("USDT"))
+    assert bal.total == 120.0
+    assert bal.wallets == {"margin": 150.0, "futures_um": -50.0}
+
+
+def test_apply_balance_breakdown_is_noop_for_currency_not_held():
+    state = AccountState("binance", "USDT")
+    state.apply_balance_breakdown(Balance(exchange="binance", currency="BNB", wallets={"margin": 1.0}, debt=0.5))
+    assert state.get_balance("BNB") is None
 
 
 def test_balance_push_as_of_accessor_defaults_none_then_tracks_marks():
@@ -514,3 +598,68 @@ def test_snapshot_balance_no_push_uses_as_of_without_ratchet():
     # identical balance at a later poll -> NOT ratcheted forward
     state.apply_balance_snapshot(Balance(exchange="binance", currency="USDT", total=50.0, free=50.0), T2)
     assert state.get_balance("USDT").last_update_time == T1
+
+
+# --------------------------------------------------------------------------- #
+# last_update_time is the VENUE clock; a pending marker keeps its own
+# --------------------------------------------------------------------------- #
+# Prod 2026-09-19: a cancel loop (PENDING_CANCEL, refused, reverted, every 5s) stamped the
+# local clock into last_update_time twice a cycle, so the Differ's grace gate never saw the
+# order as stale and a filled order sat "live" for 20h. Local intent is not venue news.
+
+
+def test_entering_pending_leaves_last_update_time_alone():
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T1)
+    order = state.transition_order("qubx-1", OrderStatus.PENDING_CANCEL, T2, venue_state=False)
+    assert order.status is OrderStatus.PENDING_CANCEL
+    assert order.last_update_time == T1
+
+
+def test_leaving_pending_on_venue_state_advances_last_update_time():
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T0)
+    state.transition_order("qubx-1", OrderStatus.PENDING_CANCEL, T1, venue_state=False)
+    order = state.transition_order("qubx-1", OrderStatus.CANCELED, T2)  # the venue answered
+    assert order.last_update_time == T2
+
+
+def test_an_explicit_venue_timestamp_lands_regardless_of_the_flag():
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    order = state.transition_order("qubx-1", OrderStatus.ACCEPTED, T2, update_time=T1, venue_state=False)
+    assert order.last_update_time == T1
+
+
+def test_pending_since_is_stamped_on_entry_and_cleared_on_exit():
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T0)
+    assert state.get_pending_since("qubx-1") is None
+    state.transition_order("qubx-1", OrderStatus.PENDING_CANCEL, T1, venue_state=False)
+    assert state.get_pending_since("qubx-1") == T1
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T2, venue_state=False)  # refused -> revert
+    assert state.get_pending_since("qubx-1") is None
+
+
+def test_pending_since_restamps_on_a_pending_to_pending_hop():
+    # PENDING_UPDATE -> PENDING_CANCEL: the newest request is the one the confirm window
+    # waits on. The pre-pending STATUS keeps the original on that hop; the clock does not.
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T0)
+    state.transition_order("qubx-1", OrderStatus.PENDING_UPDATE, T1, venue_state=False)
+    state.transition_order("qubx-1", OrderStatus.PENDING_CANCEL, T2, venue_state=False)
+    assert state.get_pending_since("qubx-1") == T2
+    assert state.get_pre_pending("qubx-1") is OrderStatus.ACCEPTED
+
+
+def test_pending_since_is_dropped_with_the_order():
+    state = AccountState("binance", "USDT")
+    state.add_order(_order())
+    state.transition_order("qubx-1", OrderStatus.ACCEPTED, T0)
+    state.transition_order("qubx-1", OrderStatus.PENDING_CANCEL, T1, venue_state=False)
+    state.remove_order("qubx-1")
+    assert state.get_pending_since("qubx-1") is None

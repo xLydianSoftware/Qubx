@@ -19,7 +19,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from qubx import logger
-from qubx.core.basics import STABLE_CURRENCIES, Balance, Deal, Instrument, Order, OrderStatus, Position
+from qubx.core.basics import (
+    DEFAULT_MAINTENANCE_MARGIN,
+    STABLE_CURRENCIES,
+    Balance,
+    Deal,
+    Instrument,
+    Order,
+    OrderStatus,
+    Position,
+)
 
 # Bounded per-exchange funding-bucket dedup (insertion order ≈ funding-event time order):
 # old buckets evict once the cap is hit so the set can't grow unbounded over long-running
@@ -41,6 +50,10 @@ class VenueAccountFigures:
     available_margin: float | None = None
     margin_ratio: float | None = None
     withdrawable: float | None = None
+    total_maint_margin: float | None = None
+    total_initial_margin: float | None = None
+    # equity after the venue's collateral discount (haircut); None where the venue has none
+    collateral_equity: float | None = None
 
 
 def _notional(position: Position) -> float:
@@ -53,6 +66,7 @@ class AccountState:
     __slots__ = (
         "exchange",
         "base_currency",
+        "maint_margin_rate",
         "_active_orders",
         "_positions",
         "_balances",
@@ -61,19 +75,34 @@ class AccountState:
         "_inflight_index",
         "_pending_evict_index",
         "_seen_trade_ids",
+        "_booked_trade_ids",
         "_terminal_history",
+        "_booked_trade_cap",
         "_pre_pending_status",
+        "_pending_since",
         "_last_snapshot_as_of",
         "_transition_counts",
         "_venue_figures",
         "_applied_funding_buckets",
         "_balance_push_as_of",
         "_position_reconcile_as_of",
+        "_position_deal_booked_at",
+        "_ignore_assets",
+        "_spot_by_asset",
     )
 
-    def __init__(self, exchange: str, base_currency: str, *, terminal_history_size: int = 10_000):
+    def __init__(
+        self,
+        exchange: str,
+        base_currency: str,
+        *,
+        terminal_history_size: int = 10_000,
+        maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN,
+        ignore_assets: tuple[str, ...] = (),
+    ):
         self.exchange: str = exchange
         self.base_currency: str = base_currency.upper()
+        self.maint_margin_rate: float = maint_margin_rate
 
         # ---- primary data ------------------------------------------------
         self._active_orders: dict[str, Order] = {}  # client_order_id -> Order
@@ -94,10 +123,21 @@ class AccountState:
         # fill (resting/canceled orders never allocate a set), dropped on
         # eviction so the memory dies with the order.
         self._seen_trade_ids: dict[str, set[str]] = {}
+        # (instrument, trade_id) of every applied/recorded trade, FIFO-bounded like the terminal
+        # history. Outlives order eviction: a trade re-fetched after its order was evicted (a
+        # RequestHistDeals behind a later size diff) carries only the venue order id, resolves
+        # to nothing and would otherwise book again as an external order.
+        self._booked_trade_ids: OrderedDict[tuple[Instrument, str], None] = OrderedDict()
+        self._booked_trade_cap: int = terminal_history_size
         # bounded ring buffer of evicted terminals (FIFO); slow-path lookups
         self._terminal_history: deque[Order] = deque(maxlen=terminal_history_size)
         # cid -> status captured on entry to PENDING_*; revert target on reject/give-up
         self._pre_pending_status: dict[str, OrderStatus] = {}
+        # cid -> local clock at the latest entry into PENDING_*; the reconciler's confirm-window
+        # clock for a pending marker. Kept apart from Order.last_update_time, which is the VENUE
+        # clock: a request loop (arm cancel, venue refuses, revert, repeat) must not make a gone
+        # order look freshly updated to the Differ's grace gate.
+        self._pending_since: dict[str, np.datetime64] = {}
 
         # ratchet for out-of-order snapshot rejection (written by AM reconcile)
         self._last_snapshot_as_of: np.datetime64 | None = None
@@ -117,6 +157,15 @@ class AccountState:
         # - watermark: snapshot reconciled the size up to this venue time; a deal at/under it is
         #   already in that size → reducer records but doesn't re-book it
         self._position_reconcile_as_of: dict[Instrument, np.datetime64] = {}
+        # - local clock of the most recent deal booked into the size, per instrument. A position
+        #   snapshot requested before it cannot contain that deal, so it must not overwrite the
+        #   size. Same domain as AccountSnapshot.as_of, which both connectors stamp before the
+        #   fetch (ccxt connector.py:1708, lighter connector.py:487).
+        self._position_deal_booked_at: dict[Instrument, np.datetime64] = {}
+        # - coins kept as plain balances, never a spot position (the connector refuses to trade them)
+        self._ignore_assets: frozenset[str] = frozenset(a.upper() for a in ignore_assets)
+        # - base asset -> its one spot instrument: the position whose size is the asset's net holding
+        self._spot_by_asset: dict[str, Instrument] = {}
 
     def __repr__(self) -> str:
         return (
@@ -170,6 +219,9 @@ class AccountState:
     def get_pre_pending(self, cid: str) -> OrderStatus | None:
         return self._pre_pending_status.get(cid)
 
+    def get_pending_since(self, cid: str) -> np.datetime64 | None:
+        return self._pending_since.get(cid)
+
     def get_last_snapshot_as_of(self) -> np.datetime64 | None:
         return self._last_snapshot_as_of
 
@@ -178,6 +230,25 @@ class AccountState:
 
     def get_balance_push_as_of(self, currency: str) -> np.datetime64 | None:
         return self._balance_push_as_of.get(currency)
+
+    def get_position_deal_booked_at(self, instrument: Instrument) -> np.datetime64 | None:
+        return self._position_deal_booked_at.get(instrument)
+
+    def mark_position_deal_booked(self, instrument: Instrument, at: np.datetime64) -> None:
+        self._position_deal_booked_at[instrument] = at
+
+    def spot_instrument_of(self, asset: str) -> Instrument | None:
+        return self._spot_by_asset.get(asset.upper())
+
+    def get_spot_bindings(self) -> dict[str, Instrument]:
+        return dict(self._spot_by_asset)
+
+    def is_balance_backed(self, instrument: Instrument) -> bool:
+        return self._spot_by_asset.get(instrument.base.upper()) == instrument
+
+    def holding_of(self, asset: str) -> float:
+        bal = self._balances.get(asset)
+        return bal.net_holding if bal is not None else 0.0
 
     def get_transition_counts(self) -> dict[str, int]:
         """Audit counter snapshot: status.value -> number of transitions into it."""
@@ -228,10 +299,28 @@ class AccountState:
         )
         return cash + sum(p.market_value_funds for p in list(self._positions.values()))
 
+    def collateral_equity(self) -> float:
+        venue = self._venue_figures
+        if venue is not None and venue.collateral_equity is not None:
+            return venue.collateral_equity
+        return self.total_capital()
+
     def total_initial_margin(self) -> float:
+        """Venue total when reported — it may be scoped differently from a position sum
+        (cross-only on some venues, or including open-order margin), so it is the venue's
+        requirement rather than a re-sum of our positions — else the sum over positions."""
+        venue = self._venue_figures
+        if venue is not None and venue.total_initial_margin is not None:
+            return venue.total_initial_margin
         return sum(p.initial_margin for p in list(self._positions.values()))
 
     def total_maint_margin(self) -> float:
+        """Venue total when reported — it may be scoped differently from a position sum
+        (cross-only on some venues, or including open-order margin), so it is the venue's
+        requirement rather than a re-sum of our positions — else the sum over positions."""
+        venue = self._venue_figures
+        if venue is not None and venue.total_maint_margin is not None:
+            return venue.total_maint_margin
         return sum(p.maint_margin for p in list(self._positions.values()))
 
     def available_margin(self) -> float:
@@ -253,7 +342,7 @@ class AccountState:
         if venue is not None and venue.margin_ratio is not None:
             return venue.margin_ratio
         maint = self.total_maint_margin()
-        return 100.0 if maint == 0 else min(100.0, self.total_capital() / maint)
+        return 100.0 if maint == 0 else min(100.0, self.collateral_equity() / maint)
 
     def leverage(self, instrument: Instrument) -> float:
         pos = self._positions.get(instrument)
@@ -302,17 +391,31 @@ class AccountState:
             self._pending_evict_index[cid] = order.last_update_time
 
     def transition_order(
-        self, cid: str, new_status: OrderStatus, now: np.datetime64, *, update_time: np.datetime64 | None = None
+        self,
+        cid: str,
+        new_status: OrderStatus,
+        now: np.datetime64,
+        *,
+        update_time: np.datetime64 | None = None,
+        venue_state: bool = True,
     ) -> Order:
         """Low-level status setter and the sole maintainer of every status-derived
-        structure: the in-flight and pending-evict indices, the retry counter, and
-        the pre-pending status capture.
+        structure: the in-flight and pending-evict indices, the retry counter, the
+        pre-pending status capture and the pending-since clock.
+
+        ``last_update_time`` is the order's VENUE clock: ``update_time`` when the event carries
+        one, else ``now`` for a change the venue drove. A locally driven change — arming
+        PENDING_* on our own request, or reverting it because the venue refused — passes
+        ``venue_state=False`` and leaves that clock alone; its own age lives in ``pending_since``.
         """
         order = self._active_orders[cid]
         old_status = order.status
         self._transition_counts[new_status.value] += 1
         order.status = new_status
-        order.last_update_time = update_time if update_time is not None else now
+        if update_time is not None:
+            order.last_update_time = update_time
+        elif venue_state:
+            order.last_update_time = now
 
         if new_status.is_inflight:
             self._inflight_index.add(cid)
@@ -325,11 +428,14 @@ class AccountState:
             self._pending_evict_index.pop(cid, None)
 
         if new_status.is_pending:
-            # capture only on first entry, so PENDING_UPDATE -> PENDING_CANCEL keeps the original
+            # status: capture only on first entry, so PENDING_UPDATE -> PENDING_CANCEL keeps the original
             if not old_status.is_pending:
                 self._pre_pending_status[cid] = old_status
+            # clock: restamp on every entry — the newest request is the one the confirm window waits on
+            self._pending_since[cid] = now
         else:
             self._pre_pending_status.pop(cid, None)
+            self._pending_since.pop(cid, None)
 
         return order
 
@@ -349,6 +455,7 @@ class AccountState:
             logger.debug(f"duplicate fill {fill.trade_id} on {cid}; skipping")
             return False
         seen.add(fill.trade_id)
+        self._mark_trade_booked(order.instrument, fill.trade_id)
         order.record_fill(fill.amount, fill.price)  # filled_quantity + avg-price math lives on Order
         order.last_update_time = update_time if update_time is not None else now
         return True
@@ -363,6 +470,19 @@ class AccountState:
         calls this when a snapshot already counted the execution, so any later
         re-delivery on any path dedups via apply_fill."""
         self._seen_trade_ids.setdefault(cid, set()).add(trade_id)
+        if (order := self._active_orders.get(cid)) is not None:
+            self._mark_trade_booked(order.instrument, trade_id)
+
+    def is_trade_booked(self, instrument: Instrument, trade_id: str) -> bool:
+        """True if this trade was applied or recorded under any order, evicted ones included."""
+        return (instrument, trade_id) in self._booked_trade_ids
+
+    def _mark_trade_booked(self, instrument: Instrument | None, trade_id: str) -> None:
+        if instrument is None:
+            return
+        self._booked_trade_ids[(instrument, trade_id)] = None
+        if len(self._booked_trade_ids) > self._booked_trade_cap:
+            self._booked_trade_ids.popitem(last=False)
 
     def remove_order(self, cid: str) -> None:
         # Drop an order from state entirely (e.g. a submit that raised before reaching the
@@ -376,6 +496,7 @@ class AccountState:
         self._pending_evict_index.pop(cid, None)
         self._seen_trade_ids.pop(cid, None)
         self._pre_pending_status.pop(cid, None)
+        self._pending_since.pop(cid, None)
 
     def evict_to_history(self, cid: str) -> None:
         """Evict a terminal order from active state into the history ring buffer,
@@ -391,6 +512,7 @@ class AccountState:
         self._pending_evict_index.pop(cid, None)
         self._seen_trade_ids.pop(cid, None)
         self._pre_pending_status.pop(cid, None)
+        self._pending_since.pop(cid, None)
         self._terminal_history.append(order)
 
     def prune_terminal_orders(self, now: np.datetime64, retention: np.timedelta64) -> None:
@@ -409,9 +531,76 @@ class AccountState:
         # the framework hold references to it), never swapped for a new object.
         existing = self._positions.get(instrument)
         if existing is None:
-            self._positions[instrument] = position
+            self._adopt_position(instrument, position)
         else:
             existing.reset_by_position(position)
+        # - a seeded (restored) spot size with no balance behind it seeds the holding, so the next
+        #   deal books on top of it; a venue snapshot overrides both
+        if position.quantity != 0 and self.is_balance_backed(instrument) and instrument.base not in self._balances:
+            q = position.quantity
+            self._balances[instrument.base] = Balance(exchange=self.exchange, currency=instrument.base, free=q, total=q)
+
+    def _adopt_position(self, instrument: Instrument, position: Position) -> Position:
+        self._bind_spot(instrument)
+        # - every held position margins at the account's rate, however it got here; a venue-reported
+        #   margin is kept, a framework one is recomputed now rather than on the next mark
+        position.maint_margin_rate = self.maint_margin_rate
+        if not position._maint_margin_external and position.is_open() and not np.isnan(position.last_update_price):
+            position._update_maint_margin()
+        self._positions[instrument] = position
+        return position
+
+    def _bind_spot(self, instrument: Instrument) -> None:
+        # - a spot holding is a balance: one instrument per asset carries it as a position
+        if not instrument.is_spot():
+            return
+        asset = instrument.base.upper()
+        if asset in STABLE_CURRENCIES or asset in self._ignore_assets:
+            return
+        bound = self._spot_by_asset.setdefault(asset, instrument)
+        if bound != instrument:
+            raise ValueError(
+                f"[{self.exchange}] {instrument} and {bound} would both hold {asset}: "
+                "one spot instrument per asset per account"
+            )
+
+    def sync_spot(self, asset: str, at: np.datetime64 | None = None) -> float:
+        """Snap the size of the asset's spot position to the asset's net holding; accounting (avg,
+        r_pnl, commissions, funding) is kept and the moved quantity realizes nothing. A position
+        taking a holding from flat is averaged at its mark. ``at`` is the venue time of the holding.
+        Returns the size change."""
+        if (instrument := self._spot_by_asset.get(asset.upper())) is None:
+            return 0.0
+        pos = self._positions[instrument]
+        holding = self.holding_of(asset)
+        if (delta := holding - pos.quantity) == 0:
+            return 0.0
+        avg = pos.position_avg_price
+        if holding != 0 and (pos.quantity == 0 or np.sign(pos.quantity) != np.sign(holding)):
+            avg = pos.last_update_price if np.isfinite(pos.last_update_price) else 0.0
+        pos.reconcile_size(holding, avg, timestamp=at)
+        if not np.isnan(pos.last_update_price):
+            pos.update_market_price(
+                at, pos.last_update_price, pos.last_update_conversion_rate, stamp_update_time=at is not None
+            )
+        return delta
+
+    def book_holding(self, asset: str, before: float, after: float, delta: float) -> None:
+        """Book a spot deal's base leg. A holding in step with the position takes the position's exact
+        size (its lot arithmetic is exact, a float balance sum is not); otherwise it moves by ``delta``
+        and ``sync_spot`` brings the position to it."""
+        bal = self._balances.get(asset)
+        if (bal.net_holding if bal is not None else 0.0) != before:
+            self.adjust_balance(asset, delta)
+            return
+        if bal is None:
+            bal = self._balances[asset] = Balance(exchange=self.exchange, currency=asset)
+        bal.free += after - before
+        if bal.holding is None:
+            bal.total = after
+        else:
+            bal.total += after - before
+            bal.holding = after
 
     def settle_position(self, instrument: Instrument) -> None:
         # Reconcile a delisted/gone position to flat WITHOUT trading: the exchange has
@@ -444,38 +633,36 @@ class AccountState:
         """
         existing = self._positions.get(snapshot.instrument)
         if existing is None:
-            self._positions[snapshot.instrument] = snapshot
+            self._adopt_position(snapshot.instrument, snapshot)
             logger.info(
                 f"[{self.exchange}] reconcile: materialized position <y>{snapshot.instrument}</y> from snapshot "
                 f"-> size=<g>{snapshot.quantity}</g> avg={snapshot.position_avg_price}"
             )
             return True
 
-        changed = existing.quantity != snapshot.quantity or existing.position_avg_price != snapshot.position_avg_price
+        # half-lot / half-tick like the Differ: n * lot_size is not always the double the
+        # venue's decimal parses to
+        inst = snapshot.instrument
+        avg = snapshot.position_avg_price
+        if inst.is_spot() and existing.is_open() and np.sign(existing.quantity) == np.sign(snapshot.quantity):
+            # - a spot holding is a balance with no venue entry price: keep the ledger's average
+            avg = existing.position_avg_price
+        changed = (
+            abs(existing.quantity - snapshot.quantity) > inst.lot_size * 0.5
+            or abs(existing.position_avg_price - avg) > inst.tick_size * 0.5
+        )
         if changed:
             logger.info(
                 f"[{self.exchange}] reconcile: position <y>{snapshot.instrument}</y> from snapshot -> "
-                f"size {existing.quantity}->{snapshot.quantity} avg {existing.position_avg_price}->{snapshot.position_avg_price}"
+                f"size {existing.quantity}->{snapshot.quantity} avg {existing.position_avg_price}->{avg}"
             )
-            existing.reconcile_size(
-                snapshot.quantity, snapshot.position_avg_price, timestamp=snapshot.last_update_time
-            )
+            existing.reconcile_size(snapshot.quantity, avg, timestamp=snapshot.last_update_time)
 
         # external margins first, so the mark refresh below skips recalculating them
         if snapshot._maint_margin_external:
             existing.set_external_maint_margin(snapshot.maint_margin)
         if snapshot._initial_margin_external:
             existing.set_external_initial_margin(snapshot.initial_margin)
-        # Venue-reported per-instrument settings: refresh only when the snapshot carries them,
-        # so a snapshot that omits a field keeps the last-known value (never clobbered to None).
-        if snapshot.leverage is not None:
-            existing.leverage = snapshot.leverage
-        if snapshot.margin_mode is not None:
-            existing.margin_mode = snapshot.margin_mode
-        if snapshot.max_notional is not None:
-            existing.max_notional = snapshot.max_notional
-        if snapshot.adl_level is not None:
-            existing.adl_level = snapshot.adl_level
         if not np.isnan(snapshot.last_update_price):
             existing.update_market_price(
                 snapshot.last_update_time, snapshot.last_update_price, snapshot.last_update_conversion_rate
@@ -487,13 +674,57 @@ class AccountState:
             )
         return changed
 
+    def apply_position_settings(self, snapshot: Position) -> None:
+        """Copy the venue-reported per-instrument settings off a snapshot position.
+
+        Only fields the snapshot carries are refreshed, so one that omits a field keeps the
+        last-known value. No-op for an instrument not held.
+        """
+        existing = self._positions.get(snapshot.instrument)
+        if existing is None:
+            return
+        if snapshot.leverage is not None:
+            existing.leverage = snapshot.leverage
+        if snapshot.margin_mode is not None:
+            existing.margin_mode = snapshot.margin_mode
+        if snapshot.max_notional is not None:
+            existing.max_notional = snapshot.max_notional
+        if snapshot.adl_level is not None:
+            existing.adl_level = snapshot.adl_level
+
+    def apply_balance_breakdown(self, snapshot: Balance) -> None:
+        """Copy the snapshot-only wallet split and debt breakdown onto the held balance. No-op
+        for a currency not held."""
+        existing = self._balances.get(snapshot.currency)
+        if existing is None:
+            return
+        existing.wallets = snapshot.wallets
+        existing.liabilities = snapshot.liabilities
+        existing.debt = snapshot.debt
+
+    def clear_balance_breakdown(self, currency: str) -> None:
+        """Drop the wallet split and debt breakdown of a held balance; total/free/locked untouched."""
+        existing = self._balances.get(currency)
+        if existing is None:
+            return
+        existing.wallets = None
+        existing.liabilities = None
+        existing.debt = 0.0
+
     def mark_position_reconcile(self, instrument: Instrument, as_of: np.datetime64) -> None:
         """Set the position reconcile watermark (venue time). Dumb setter — the skip-re-book
         guard lives in the reducer."""
         self._position_reconcile_as_of[instrument] = as_of
 
     def apply_balance_push(
-        self, currency: str, total: float, as_of: np.datetime64, *, free: float = np.nan, locked: float = np.nan
+        self,
+        currency: str,
+        total: float,
+        as_of: np.datetime64,
+        *,
+        free: float = np.nan,
+        locked: float = np.nan,
+        holding: float | None = None,
     ) -> bool:
         """Apply an absolute venue balance push (WS user-data stream).
 
@@ -503,7 +734,8 @@ class AccountState:
         carry total only (free/locked NaN): total is overwritten and free moves by
         the same delta, preserving locked. When the venue reports a real split
         (free AND locked non-NaN), all three fields are overwritten. ``as_of`` is
-        venue event time (Deal.time clock domain).
+        venue event time (Deal.time clock domain). A push carrying no ``holding`` moves a held one by
+        the total's delta.
         """
         last = self._balance_push_as_of.get(currency)
         if last is not None and as_of < last:
@@ -513,14 +745,18 @@ class AccountState:
         if bal is None:
             bal = Balance(exchange=self.exchange, currency=currency)
             self._balances[currency] = bal
+        delta = total - bal.total
         if not np.isnan(free) and not np.isnan(locked):
             bal.free = free
             bal.locked = locked
             bal.total = total
         else:
-            delta = total - bal.total
             bal.total = total
             bal.free += delta
+        if holding is not None:
+            bal.holding = holding
+        elif bal.holding is not None:
+            bal.holding += delta
         bal.last_update_time = as_of  # venue event time E (Deal.time clock domain)
         return True
 
@@ -551,8 +787,7 @@ class AccountState:
     def ensure_position(self, instrument: Instrument) -> Position:
         pos = self._positions.get(instrument)
         if pos is None:
-            pos = Position(instrument=instrument)
-            self._positions[instrument] = pos
+            pos = self._adopt_position(instrument, Position(instrument=instrument))
         return pos
 
     def adjust_balance(self, currency: str, delta: float) -> None:
@@ -564,6 +799,8 @@ class AccountState:
             self._balances[currency] = bal
         bal.total += delta
         bal.free += delta
+        if bal.holding is not None:
+            bal.holding += delta
 
     def is_funding_applied(self, bucket: tuple) -> bool:
         return bucket in self._applied_funding_buckets

@@ -19,7 +19,9 @@ import numpy as np
 from qubx import area_logger
 from qubx.core.account_manager.diffs import (
     BalanceMismatch,
+    Diff,
     Differ,
+    LocalBalanceMissing,
     LocalOrderMissing,
     LocalPositionMissing,
     OrderFieldMismatch,
@@ -32,18 +34,22 @@ from qubx.core.account_manager.diffs import (
 from qubx.core.account_manager.state import AccountState, VenueAccountFigures
 from qubx.core.account_manager.state_machine import can_transition
 from qubx.core.basics import (
+    Balance,
     Instrument,
     Order,
     OrderOrigin,
     OrderStatus,
     Position,
+    RejectCause,
     external_client_id,
 )
 from qubx.core.events import (
     AccountSnapshot,
     DealEvent,
+    OrderCancelRejectedEvent,
     OrderLostEvent,
     OrderPartiallyFilledEvent,
+    OrderUpdateRejectedEvent,
 )
 from qubx.utils.time import to_timedelta
 
@@ -56,6 +62,13 @@ _log = area_logger("reconciler")
 # it. Kept small (seconds) so it only catches this episode's boundary trade, not old history —
 # re-fetched deals are deduped by trade_id and realize-only-guarded anyway.
 HIST_DEALS_LOOKBACK = np.timedelta64(2, "s")
+
+# A venue refusing our cancel/update says nothing about whether the order is still live — it
+# often means the opposite (HL answers a cancel for a filled order with "Order was never
+# placed, already canceled, or filled"). So these two carry NO venue state: they neither
+# resolve a task waiting on the order nor stand in for the accept AwaitOrderConfirm wants,
+# and one of them arriving is itself a reason to go ask what the order's real status is.
+REQUEST_REJECTIONS = (OrderCancelRejectedEvent, OrderUpdateRejectedEvent)
 
 
 @dataclass(frozen=True)
@@ -161,7 +174,7 @@ class ResolveMissingOrder(Task):
         if isinstance(inp, (Tick, SnapshotIn)):
             return True
         if isinstance(inp, OrderIn):
-            return self._matches(inp.event)
+            return not isinstance(inp.event, REQUEST_REJECTIONS) and self._matches(inp.event)
         return False
 
     def step(self, inp: Any, state: AccountState, now: np.datetime64) -> list[Action]:
@@ -242,7 +255,7 @@ class AwaitOrderConfirm(Task):
             return True
 
         if isinstance(inp, OrderIn):
-            return self._matches(inp.event)
+            return not isinstance(inp.event, REQUEST_REJECTIONS) and self._matches(inp.event)
 
         return False
 
@@ -316,7 +329,7 @@ class ConfirmPositionBySnapshot(Task):
         wait: np.timedelta64,
         expected_delta: float,
     ):
-        self.key = instrument.symbol
+        self.key = str(instrument)
         self._instrument = instrument
         self._since = since
         self._deadline = now + wait
@@ -433,8 +446,36 @@ class Reconciler:
         state.mark_snapshot_applied(snap.as_of)
         changed = changed_positions if changed_positions is not None else []
         actions: list[Action] = []
-        for difference in self._differ.diff(state, snap):
+        differences = self._differ.diff(state, snap)
+        # - a snapshot requested before a deal was booked cannot contain that deal, so letting it
+        #   write the position rewinds a real fill. The decision is per instrument, not per diff:
+        #   a size change always brings a margin change, and PositionFieldMismatch routes through
+        #   reconcile_position_from_snapshot, which is authoritative for size and avg-price too.
+        #   Measured LIGHTER 2026-08-28 (ENAUSDC 272.6 -> 181.8, 84ms after the deal booked) and
+        #   BINANCE.UM (TRXUSDT 146 -> 127 against a snapshot 1.58s stale); on ALGOUSDT the
+        #   executor sized its next clip off the rewound number and overshot by 16.9%.
+        #   A balance-backed spot position is its base asset's balance, so the guard covers that leg.
+        spot = state.get_spot_bindings() if snap.balances is not None else {}
+        stale_for = {
+            instr
+            for instr in {self._position_instrument(d) for d in differences} | set(spot.values())
+            if instr is not None
+            and (booked := state.get_position_deal_booked_at(instr)) is not None
+            and booked > snap.as_of
+        }
+        # - venue time of each base asset's holding, read before the apply restamps it
+        holding_since = {b.currency: b.last_update_time for b in snap.balances or () if b.currency in spot}
+        for instr in stale_for:
+            _log.info(
+                f"[{state.exchange}] reconcile: <y>{instr}</y> snapshot as_of={snap.as_of} predates a deal "
+                f"booked at {state.get_position_deal_booked_at(instr)} — keeping the local position"
+            )
+        for difference in differences:
             _log.debug(difference.describe())
+            if self._position_instrument(difference) in stale_for:
+                continue
+            if (balance := self._balance_currency(difference)) in spot and spot[balance] in stale_for:
+                continue
             # - each atom is applied in isolation: a handler that raises (e.g. a venue/state
             #   surprise) must not sink the rest of the snapshot reconcile (balances/figures/
             #   other positions). Log and move on; the next snapshot re-derives the diff.
@@ -452,7 +493,7 @@ class Reconciler:
                         self._recover_order(state, snap_order, snap.as_of)
 
                     case OrderFieldMismatch(origin=snap_order):
-                        if (ev := self._reconcile_order(state, snap_order)) is not None:
+                        if (ev := self._reconcile_order(state, snap_order, now)) is not None:
                             actions.append(RouteEvent(ev))
 
                     # - size diff = missed deals
@@ -476,12 +517,56 @@ class Reconciler:
                         push_as_of = state.get_balance_push_as_of(snap_bal.currency)
                         if push_as_of is None or push_as_of < snap.as_of:
                             state.apply_balance_snapshot(snap_bal, snap.as_of)
+
+                    # - the venue holds none of a base asset: its spot position goes to zero
+                    case LocalBalanceMissing(balance=local_bal) if local_bal.currency in spot:
+                        push_as_of = state.get_balance_push_as_of(local_bal.currency)
+                        if push_as_of is None or push_as_of < snap.as_of:
+                            state.apply_balance_snapshot(Balance(state.exchange, local_bal.currency), snap.as_of)
             except Exception:
                 _log.exception(f"[{state.exchange}] reconcile: diff atom failed, skipping -> {difference.describe()}")
 
+        for asset, instr in spot.items():
+            if instr in stale_for:
+                continue
+            try:
+                if (
+                    pos := self._sync_spot(state, snap, now, asset, holding_since.get(asset), spawn_confirm)
+                ) is not None:
+                    changed.append(pos)
+            except Exception:
+                _log.exception(f"[{state.exchange}] reconcile: spot sync of {asset} failed, skipping")
+
+        # - venue settings are size-independent and the differ emits no atom for them, so they
+        #   refresh off every snapshot; never a `changed`
+        for snap_pos in snap.positions or ():
+            state.apply_position_settings(snap_pos)
+
+        # - wallet split/debt move without total/free/locked (collect, interest) so the differ
+        #   can't see them; same unconditional refresh as the settings. A held currency absent
+        #   from an observed list (zero-total rows are dropped) has no breakdown left.
+        if snap.balances is not None:
+            for snap_bal in snap.balances:
+                state.apply_balance_breakdown(snap_bal)
+            observed = {b.currency for b in snap.balances}
+            for held in state.get_balances():
+                if held.currency not in observed:
+                    state.clear_balance_breakdown(held.currency)
+
         # - venue-reported figures (equity/margins): prefer-venue-else-derive per metric in
         #   AccountState. Absence = "not observed" -> keep the previous capture, never clear.
-        if any(v is not None for v in (snap.equity, snap.available_margin, snap.margin_ratio, snap.withdrawable)):
+        if any(
+            v is not None
+            for v in (
+                snap.equity,
+                snap.available_margin,
+                snap.margin_ratio,
+                snap.withdrawable,
+                snap.total_maint_margin,
+                snap.total_initial_margin,
+                snap.collateral_equity,
+            )
+        ):
             state.set_venue_figures(
                 VenueAccountFigures(
                     as_of=snap.as_of,
@@ -489,10 +574,88 @@ class Reconciler:
                     available_margin=snap.available_margin,
                     margin_ratio=snap.margin_ratio,
                     withdrawable=snap.withdrawable,
+                    total_maint_margin=snap.total_maint_margin,
+                    total_initial_margin=snap.total_initial_margin,
+                    collateral_equity=snap.collateral_equity,
                 )
             )
+        # - diagnostic only, changes no value: a venue claiming zero maintenance margin on a
+        #   live book is the false-safe signature (Binance UM single-asset mode reports
+        #   USDT-only totals, so a non-USDT-margined position reads as zero). The reported
+        #   0.0 is still used as-is — it is a value, not "unreported".
+        if snap.total_maint_margin == 0.0 and snap.positions:
+            open_count = sum(1 for p in snap.positions if p.is_open())
+            if open_count:
+                _log.warning(
+                    f"[{state.exchange}] reconcile: venue reports total_maint_margin=0.0 with {open_count} open "
+                    "position(s) — check the margin asset/mode of those positions"
+                )
 
         return actions + self._dispatch(SnapshotIn(snap), state, now)
+
+    @staticmethod
+    def _position_instrument(difference: Diff) -> Instrument | None:
+        """
+        The instrument a position diff is about, or None for the order and balance diffs.
+        """
+        match difference:
+            case PositionFieldMismatch(origin=pos):
+                return pos.instrument
+            case OriginalPositionMissing(position=pos) | LocalPositionMissing(position=pos):
+                return pos.instrument
+        return None
+
+    @staticmethod
+    def _balance_currency(difference: Diff) -> str | None:
+        match difference:
+            case BalanceMismatch(origin=bal) | OriginalBalanceMissing(balance=bal) | LocalBalanceMissing(balance=bal):
+                return bal.currency
+        return None
+
+    def _sync_spot(
+        self,
+        state: AccountState,
+        snap: AccountSnapshot,
+        now: np.datetime64,
+        asset: str,
+        holding_since: np.datetime64 | None,
+        spawn_confirm: bool,
+    ) -> Position | None:
+        """Snap a balance-backed spot position to the holding the snapshot just applied. In session, a
+        move of at least one tradeable lot is missed deals (confirm-task them, as a position size diff
+        would); a dust move (interest, a dust conversion, a base-asset fee) snaps silently, and a short
+        growing by one is borrow interest, booked to commissions at the mark."""
+        instrument = state.spot_instrument_of(asset)
+        pos = state.get_position(instrument) if instrument is not None else None
+        if pos is None:
+            return None
+        prior = pos.quantity
+        since = holding_since if holding_since is not None else snap.as_of
+        if (delta := state.sync_spot(asset, since)) == 0:
+            return None
+        state.mark_position_reconcile(instrument, since)
+        mark = pos.last_update_price
+        if not instrument.is_dust(delta, mark):
+            if spawn_confirm:
+                _log.info(
+                    f"[{state.exchange}] reconcile: <y>{instrument}</y> holding {prior} -> {pos.quantity} "
+                    f"from snapshot; confirming the missed deals"
+                )
+                self._spawn(
+                    ConfirmPositionBySnapshot(
+                        instrument, since, now, wait=self._position_confirm_wait, expected_delta=delta
+                    )
+                )
+            else:
+                _log.info(
+                    f"[{state.exchange}] first reconcile: adopted venue holding <y>{instrument}</y> "
+                    f"size={pos.quantity} (was {prior}) without hist-deals"
+                )
+            return pos
+        if prior < 0 and delta < 0 and np.isfinite(mark):
+            pos.commissions += -delta * instrument.quantity_multiplier * mark / state.conversion_rate(instrument)
+        _log.debug(f"[{state.exchange}] reconcile: {instrument} dust holding move {prior} -> {pos.quantity}")
+        return pos
 
     @staticmethod
     def _recover_order(state: AccountState, snap_order: Order, as_of: np.datetime64) -> Order:
@@ -524,6 +687,8 @@ class Reconciler:
                 side=snap_order.side,
                 status=snap_order.status,
                 time_in_force=snap_order.time_in_force,
+                reduce_only=snap_order.reduce_only,
+                post_only=snap_order.post_only,
                 filled_quantity=snap_order.filled_quantity,
                 avg_fill_price=snap_order.avg_fill_price,
                 last_update_time=snap_order.last_update_time if snap_order.last_update_time is not None else as_of,
@@ -592,19 +757,42 @@ class Reconciler:
             )
         return state.get_position(instrument)
 
-    def _reconcile_order(self, state: AccountState, snap_order: Order) -> Action | None:
+    def _reconcile_order(self, state: AccountState, snap_order: Order, now: np.datetime64) -> Action | None:
         """Apply a snapshot order's status/filled to local state; return the fill event to route.
 
-        Snapshot is authoritative for the order's own state. Guards: skip if locally terminal or
-        not venue-newer; never wipe an in-flight pending marker (the venue resolves that race).
+        Snapshot is authoritative for the order's own state. Skipped when the order is locally
+        terminal, and while a pending marker is still inside the confirm window — see
+        _pending_expired. For anything else the snapshot has to be venue-newer.
         """
         local = state.get_active_order(snap_order.client_order_id)
-        if local is None or local.status.is_terminal or not self._venue_newer(snap_order, local):
+        if local is None or local.status.is_terminal:
             return None
-        if local.status.is_pending and not snap_order.status.is_terminal:
+        if local.status.is_pending:
+            # - a pending marker carries the local clock while the snapshot carries the venue's, so
+            #   _venue_newer cannot judge it: the confirm window decides instead
+            if not snap_order.status.is_terminal and not self._pending_expired(state, local, now):
+                return None
+        elif not self._venue_newer(snap_order, local):
             return None
         self._apply_order_snapshot(state, local, snap_order)
         return self._fill_event(local)
+
+    def _pending_expired(self, state: AccountState, local: Order, now: np.datetime64) -> bool:
+        """
+        True once a pending marker has outlived the confirm window with the venue still holding the
+        order live — the cancel or update never reached it, so the snapshot has to win.
+
+        Inside the window the marker is defended: a snapshot fetched before the cancel landed shows
+        the order alive, and reverting then would undo a correct PENDING_CANCEL. Measured cancel
+        confirm on LIGHTER is 568 ms median, so the window is ~9x headroom. The marker's age is its
+        own local-clock stamp (``pending_since``) against local ``now`` — never the order's venue
+        clock, which a locally driven transition leaves alone. An order added already pending
+        (restored state) carries no stamp and reads its age off ``last_update_time`` as before.
+        """
+        since = state.get_pending_since(local.client_order_id)
+        if since is None:
+            since = local.last_update_time
+        return since is not None and (now - since) >= self._order_confirm_wait  # type: ignore
 
     @staticmethod
     def _venue_newer(snap: Order, local: Order) -> bool:
@@ -652,7 +840,35 @@ class Reconciler:
 
     def on_event(self, state: AccountState, event: object, now: np.datetime64) -> list[Action]:
         inp = DealIn(event) if isinstance(event, DealEvent) else OrderIn(event)
-        return self._dispatch(inp, state, now, only=self._keys_of(event))
+        actions = self._dispatch(inp, state, now, only=self._keys_of(event))
+        if isinstance(event, REQUEST_REJECTIONS):
+            self._spawn_rejection_probe(state, event, now)
+        return actions
+
+    def _spawn_rejection_probe(
+        self, state: AccountState, event: OrderCancelRejectedEvent | OrderUpdateRejectedEvent, now: np.datetime64
+    ) -> None:
+        """A refused cancel/update is a reason to ask the venue what the order really is.
+
+        Left unasked it wedges: the strategy re-issues the cancel every tick, the venue keeps
+        refusing, and the order sits ACCEPTED forever (prod 2026-09-19, HYPERLIQUID.F 0GUSDC —
+        a filled order whose terminal event was lost, cancelled once every 5s for 20 hours).
+        ResolveMissingOrder is exactly the right shape: it waits, fetches the status on a
+        budget, and routes LOST if the venue never answers. Spawning dedups by cid, so the
+        repeat rejections that follow cost nothing.
+
+        RATE_LIMITED is the one refusal that is not a question: our own gate declined to
+        send, the venue never saw the request, and the order is by definition unchanged. A
+        probe there would only add a read at the moment we are shedding load.
+        """
+        if event.cause is RejectCause.RATE_LIMITED:
+            return
+        order = state.get_active_order(event.client_order_id)
+        if order is None and event.venue_order_id is not None:
+            order = state.get_order_by_venue_id(event.venue_order_id)
+        if order is None or order.status.is_terminal:
+            return
+        self._spawn(ResolveMissingOrder(order, now, wait=self._missing_wait, max_retries=self._missing_max_retries))
 
     def _spawn(self, task: Task) -> None:
         if task.key in self._tasks:  # one task per key — duplicate ignored
@@ -706,5 +922,5 @@ class Reconciler:
             if (v := getattr(event, attr, None)) is not None:
                 keys.add(v)
         if (instrument := getattr(event, "instrument", None)) is not None:
-            keys.add(getattr(instrument, "symbol", instrument))
+            keys.add(str(instrument))
         return keys

@@ -12,6 +12,11 @@ from qubx import logger
 from qubx.core.basics import (
     EXTERNAL_CID_PREFIX,
     FRAMEWORK_CID_PREFIX,
+    OPTION_AVOID_STOP_ORDER_PRICE_VALIDATION,
+    OPTION_FILL_AT_SIGNAL_PRICE,
+    OPTION_REPRICE_IF_CROSSING,
+    OPTION_SIGNAL_PRICE,
+    OPTION_SKIP_PRICE_CROSS_CONTROL,
     Balance,
     Deal,
     FundingRate,
@@ -22,6 +27,7 @@ from qubx.core.basics import (
     OrderSide,
     OrderStatus,
     Position,
+    RejectCause,
     classify_origin,
     dt_64,
 )
@@ -41,6 +47,24 @@ from .exceptions import (
 
 EXCH_SYMBOL_PATTERN = re.compile(r"(?P<base>[^/]+)/(?P<quote>[^:]+)(?::(?P<margin>.+))?")
 
+# - venue timeInForce spellings that mean post-only on the read path
+_POST_ONLY_TIF = frozenset({"GTX", "ALO", "PO", "POST_ONLY", "POSTONLY"})
+
+# - options the connector resolves itself; never forwarded as ccxt params
+FRAMEWORK_ONLY_OPTIONS = frozenset(
+    {
+        OPTION_FILL_AT_SIGNAL_PRICE,
+        OPTION_SIGNAL_PRICE,
+        OPTION_SKIP_PRICE_CROSS_CONTROL,
+        OPTION_AVOID_STOP_ORDER_PRICE_VALIDATION,
+        "stop_type",
+        OPTION_REPRICE_IF_CROSSING,
+        "reduceOnly",
+        "reduce_only",
+        "post_only",
+    }
+)
+
 # ccxt canonical order status -> framework OrderStatus. ccxt lowercases the
 # canonical `status` field; venue-specific `info.status` values are uppercase, so
 # we match case-insensitively.
@@ -56,6 +80,21 @@ _CCXT_STATUS_MAP: dict[str, OrderStatus] = {
     "cancelled": OrderStatus.CANCELED,
     "expired": OrderStatus.EXPIRED,
     "rejected": OrderStatus.REJECTED,
+}
+
+# - ccxt normalises every venue's error into its own exception classes, so the class name is
+#   already a portable vocabulary; this is the reading of it the framework acts on. Names, not
+#   classes, so a ccxt version that drops one does not break the import.
+_REJECT_CAUSE_BY_CCXT_ERROR: dict[str, RejectCause] = {
+    "InsufficientFunds": RejectCause.INSUFFICIENT_MARGIN,
+    "OrderNotFillable": RejectCause.NOT_FILLABLE,
+    "OrderImmediatelyFillable": RejectCause.NOT_FILLABLE,
+    "RateLimitExceeded": RejectCause.RATE_LIMITED,
+    "DDoSProtection": RejectCause.RATE_LIMITED,
+    # qubx's own gate, not a ccxt class: the request never left the box, same portable reading
+    "RateLimitGateTimeout": RejectCause.RATE_LIMITED,
+    "OrderNotFound": RejectCause.NOT_FOUND,
+    "InvalidOrder": RejectCause.TOO_SMALL,
 }
 
 
@@ -130,16 +169,15 @@ def ccxt_convert_order_info(
         amnt_raw = ri.get("sz") or ri.get("origSz") or 0.0
     amnt = float(amnt_raw)
 
+    # Binance sends stopPrice="0" on plain orders, so a present level still has to be > 0.
+    _trigger = raw.get("triggerPrice") or raw.get("stopPrice") or ri.get("stopPrice")
+    is_trigger = bool(_trigger) and float(_trigger) > 0
+
     # None for market orders (no limit price) — matches Order.price: float | None.
     price = raw.get("price")
-    if price is None:
-        # - trigger/conditional orders (STOP_MARKET) carry no limit price; the trigger level
-        #   lives in triggerPrice/stopPrice. The locally-tracked stop stores the trigger as its
-        #   price, so mirror it — else every snapshot diffs price (57966.5 -> None) on the same
-        #   live order. Binance reports stopPrice="0" for plain market orders, so guard on > 0.
-        _trigger = raw.get("triggerPrice") or raw.get("stopPrice") or ri.get("stopPrice")
-        if _trigger is not None and float(_trigger) > 0:
-            price = _trigger
+    if price is None and is_trigger:
+        # locally-tracked stops store the trigger as their price, so mirror it
+        price = _trigger
     # ccxt's unified fill fields; None-safe (venues omit them on fresh acks).
 
     _filled = raw.get("filled")
@@ -168,12 +206,14 @@ def ccxt_convert_order_info(
         _type = "UNKNOWN"
     else:
         _type = _type.upper()
-
-    options = {}
-    if raw.get("reduceOnly"):
-        options["reduceOnly"] = True
+    if is_trigger and _type in ("MARKET", "LIMIT"):
+        # venues type a conditional order by how it executes once triggered, so a resting
+        # stop reads back as plain MARKET/LIMIT
+        _type = f"STOP_{_type}"
 
     tif = raw.get("timeInForce")
+    # time_in_force stays exactly as the venue reported it; post-only is normalised onto post_only
+    post_only = bool(raw.get("postOnly")) or (tif is not None and str(tif).upper() in _POST_ONLY_TIF)
 
     # Some venues omit clientOrderId (e.g. externally-placed orders); fall back to the
     # framework's external-order id convention (ext:<venue_id>) so it reads as EXTERNAL and
@@ -204,7 +244,8 @@ def ccxt_convert_order_info(
         filled_quantity=filled_quantity,
         avg_fill_price=avg_fill_price,
         time_in_force=tif,
-        options=options,
+        post_only=post_only,
+        reduce_only=bool(raw.get("reduceOnly")),
     )
 
 
@@ -224,7 +265,7 @@ def ccxt_convert_deal_info(raw: dict[str, Any]) -> Deal:
     return Deal(
         trade_id=trade_id,
         order_id=order_id,
-        time=to_timestamp(timestamp, unit="ms"),
+        time=to_timestamp(timestamp, unit="ms").as_unit("ns").asm8,
         amount=amount * (-1 if raw.get("side") == "sell" else +1),
         price=price,
         aggressive=raw.get("takerOrMaker") == "taker",  # absent -> maker (some venues omit it)
@@ -244,19 +285,24 @@ def ccxt_extract_deals_from_exec(report: dict[str, Any]) -> list[Deal]:
     return deals
 
 
-def ccxt_convert_trade(trade: dict[str, Any]) -> Trade:
+def ccxt_size_scale(instr: Instrument) -> float:
+    """Factor from a ccxt market-data amount (contracts) to base units; inverse contracts are left in contracts."""
+    return 1.0 if instr.inverse else instr.contract_size
+
+
+def ccxt_convert_trade(trade: dict[str, Any], size_scale: float = 1.0) -> Trade:
     price, amnt = trade["price"], trade["amount"]
     side = int(trade["side"] == "buy") * 2 - 1
-    return Trade(recognize_time(trade["timestamp"]), price, amnt, side)
+    return Trade(recognize_time(trade["timestamp"]), price, amnt * size_scale, side)
 
 
 def ccxt_convert_position(info: dict, ccxt_exchange_name: str, markets: dict[str, dict[str, Any]]) -> Position | None:
-    """Convert one ccxt unified position dict into a Position; None when the symbol is
-    unknown to the loaded markets. Shared by the REST snapshot path (ccxt_convert_positions)
-    and WS position pushes so both produce the identical mapping."""
+    """Convert one ccxt unified position dict into a Position; None when the symbol is unknown
+    to the loaded markets. Loud, because reconcile reads the positions list as venue truth and
+    so reports a skipped row as flat."""
     symbol = info["symbol"]
     if symbol not in markets:
-        logger.warning(f"Could not find symbol {symbol}, skipping position...")
+        logger.error(f"snapshot: no market for {symbol}; position skipped")
         return None
     instr = ccxt_symbol_to_instrument(
         ccxt_exchange_name,
@@ -277,8 +323,7 @@ def ccxt_convert_position(info: dict, ccxt_exchange_name: str, markets: dict[str
             pos.update_market_price(_pts, info["markPrice"], 1)
 
     # Use exchange-provided margins when reported — only the venue knows the configured leverage
-    # tier. The internal fallback cannot: with no instrument.initial_margin metadata (0.0 on
-    # BINANCE.UM) it yields 0.0, and with metadata it applies a static ratio that ignores the tier.
+    # tier. The internal fallback yields 0.0 initial margin and a flat maintenance rate.
     if info.get("maintenanceMargin") is not None:
         pos.set_external_maint_margin(float(info["maintenanceMargin"]))
 
@@ -314,12 +359,9 @@ def ccxt_convert_position(info: dict, ccxt_exchange_name: str, markets: dict[str
 def ccxt_convert_positions(
     pos_infos: list[dict], ccxt_exchange_name: str, markets: dict[str, dict[str, Any]]
 ) -> list[Position]:
-    positions = []
-    for info in pos_infos:
-        pos = ccxt_convert_position(info, ccxt_exchange_name, markets)
-        if pos is not None:
-            positions.append(pos)
-    return positions
+    """Rows whose symbol is unknown to the loaded markets are skipped (and logged there)."""
+    converted = [ccxt_convert_position(info, ccxt_exchange_name, markets) for info in pos_infos]
+    return [p for p in converted if p is not None]
 
 
 def ccxt_extract_leverage_settings(rows: list[dict] | None) -> dict[str, tuple[float | None, float | None]]:
@@ -356,6 +398,20 @@ def ccxt_extract_leverage_settings(rows: list[dict] | None) -> dict[str, tuple[f
     return out
 
 
+def ccxt_extract_margin_modes(rows: list[dict] | None) -> dict[str, str]:
+    """Map ccxt symbol -> margin mode from ``fetch_leverages`` rows.
+
+    symbolConfig reports it for every symbol; positionRisk omits flat ones.
+    """
+    out: dict[str, str] = {}
+    for row in rows or []:
+        symbol = row.get("symbol")
+        mode = normalize_margin_mode(row.get("marginMode"))
+        if symbol and mode is not None:
+            out[symbol] = mode
+    return out
+
+
 def ccxt_convert_orderbook(
     ob: dict,
     instr: Instrument,
@@ -365,7 +421,7 @@ def ccxt_convert_orderbook(
     current_timestamp: dt_64 | None = None,
 ) -> OrderBook | None:
     """
-    Convert a ccxt order book to an OrderBook object with a fixed tick size.
+    Convert a ccxt order book to an OrderBook object with a fixed tick size, level sizes in base units.
 
     Parameters:
         ob (dict): The order book dictionary from ccxt.
@@ -381,29 +437,27 @@ def ccxt_convert_orderbook(
         # Convert timestamp to nanoseconds as a long long integer
         dt = recognize_time(ob["datetime"]) if ob["datetime"] is not None else current_timestamp
 
-        if levels == 1 and tick_size_pct == 0 and ob["bids"] and ob["asks"]:
+        # an aggregated book needs both sides; a half book would publish top=0
+        if not ob["bids"] or not ob["asks"]:
+            return None
+
+        scale = ccxt_size_scale(instr)
+
+        if levels == 1 and tick_size_pct == 0:
             return OrderBook(
                 time=dt,
                 top_bid=ob["bids"][0][0],
                 top_ask=ob["asks"][0][0],
                 tick_size=instr.tick_size,
-                bids=np.array([ob["bids"][0][1]], dtype=np.float64),
-                asks=np.array([ob["asks"][0][1]], dtype=np.float64),
+                bids=np.array([ob["bids"][0][1] * scale], dtype=np.float64),
+                asks=np.array([ob["asks"][0][1] * scale], dtype=np.float64),
             )
 
         # Determine tick size
         if tick_size_pct == 0:
             tick_size = instr.tick_size
         else:
-            # Calculate mid price from the top of the book
-            top_bid = ob["bids"][0][0] if ob["bids"] else 0
-            top_ask = ob["asks"][0][0] if ob["asks"] else 0
-
-            if top_bid == 0 or top_ask == 0:
-                # If either is missing, use the other one
-                mid_price = top_bid or top_ask
-            else:
-                mid_price = (top_bid + top_ask) / 2
+            mid_price = (ob["bids"][0][0] + ob["asks"][0][0]) / 2
 
             # Calculate tick size as percentage of mid price
             raw_tick_size = max(mid_price * tick_size_pct / 100, instr.tick_size)
@@ -422,6 +476,9 @@ def ccxt_convert_orderbook(
         # Some exchanges return more than 2 columns for bids and asks
         raw_bids = raw_bids[:, :2].astype(np.float64)
         raw_asks = raw_asks[:, :2].astype(np.float64)
+        if scale != 1.0:
+            raw_bids[:, 1] *= scale
+            raw_asks[:, 1] *= scale
 
         # Accumulate bids and asks into the buffers
         top_bid, bids = accumulate_orderbook_levels(raw_bids, bids_buffer, tick_size, True, levels, sizes_in_quoted)
@@ -445,23 +502,25 @@ def ccxt_convert_orderbook(
         return None
 
 
-def ccxt_convert_liquidation(liq: dict[str, Any]) -> Liquidation:
+def ccxt_convert_liquidation(liq: dict[str, Any], size_scale: float = 1.0) -> Liquidation:
     try:
         return Liquidation(
             time=recognize_time(liq["datetime"]),
             price=liq["price"],
-            quantity=liq["contracts"],
-            side=(1 if liq["info"]["S"] == "BUY" else -1),
+            quantity=liq["contracts"] * size_scale,
+            # ccxt's unified side; it is the closing order's side, so a "buy" closed a short
+            side=(1 if str(liq.get("side", "")).lower() == "buy" else -1),
         )
     except Exception as e:
         raise CcxtLiquidationParsingError(f"Failed to parse liquidation: {e}")
 
 
-def ccxt_convert_ticker(ticker: dict[str, Any]) -> Quote:
+def ccxt_convert_ticker(ticker: dict[str, Any], size_scale: float = 1.0) -> Quote:
     """
     Convert a ccxt ticker to a Quote object.
     Parameters:
         ticker (dict): The ticker dictionary from ccxt.
+        size_scale (float): Multiplies bid/ask sizes, see ``ccxt_size_scale``.
     Returns:
         Quote: The converted Quote object.
     """
@@ -469,8 +528,8 @@ def ccxt_convert_ticker(ticker: dict[str, Any]) -> Quote:
         time=recognize_time(ticker["datetime"]) if ticker["datetime"] is not None else recognize_time(now_utc().asm8),
         bid=ticker["bid"] if ticker["bid"] is not None else 0.0,
         ask=ticker["ask"] if ticker["ask"] is not None else 0.0,
-        bid_size=ticker["bidVolume"] if ticker["bidVolume"] is not None else 0.0,
-        ask_size=ticker["askVolume"] if ticker["askVolume"] is not None else 0.0,
+        bid_size=ticker["bidVolume"] * size_scale if ticker["bidVolume"] is not None else 0.0,
+        ask_size=ticker["askVolume"] * size_scale if ticker["askVolume"] is not None else 0.0,
     )
 
 
@@ -496,9 +555,57 @@ def ccxt_convert_balance(d: dict[str, Any], exchange: str) -> list[Balance]:
     return balances
 
 
-def ccxt_convert_open_interest(symbol: str, info: dict[str, Any]) -> OpenInterest:
-    # Extract open interest amount (base asset amount)
-    open_interest_amount = info.get("openInterestAmount", 0.0)
+def set_liabilities(
+    balance: Balance,
+    *,
+    borrowed: float | None = None,
+    interest: float | None = None,
+    negative: float | None = None,
+) -> None:
+    """Set ``liabilities`` from the positive kinds (zero, negative and NaN dropped) and ``debt`` as their sum."""
+    kinds = {"borrowed": borrowed, "interest": interest, "negative": negative}
+    owed = {kind: v for kind, v in kinds.items() if v is not None and v > 0}
+    balance.liabilities = owed or None
+    balance.debt = sum(owed.values())
+
+
+def merge_funding_wallets(
+    balances: list[Balance],
+    funding_rows: Any,
+    exchange: str,
+    *,
+    main_wallet: str,
+    ccy_field: str,
+    amount_field: str,
+) -> list[Balance]:
+    """Split each balance into ``{main_wallet: total, "funding": x}`` from the venue's funding-account rows.
+
+    Both legs are always listed, zeros included; ``funding_rows`` not a list (read skipped or
+    failed) leaves ``wallets`` untouched, as a zero funding leg was not observed. The funding leg
+    is outside ``total``: a currency held only there gets a zero-total row carrying just
+    ``wallets``. Malformed rows are skipped — this runs outside the snapshot's per-leg isolation.
+    """
+    if not isinstance(funding_rows, list):
+        return balances
+    for bal in balances:
+        bal.wallets = {main_wallet: bal.total, "funding": 0.0}
+    by_ccy = {b.currency: b for b in balances}
+    for row in funding_rows:
+        if not isinstance(row, dict) or not isinstance(ccy := row.get(ccy_field), str):
+            continue
+        if not (amount := info_float(row, amount_field)):
+            continue
+        bal = by_ccy.get(ccy)
+        if bal is None:
+            bal = by_ccy[ccy] = Balance(exchange=exchange, currency=ccy)
+            balances.append(bal)
+        bal.wallets = {main_wallet: bal.total, "funding": amount}
+    return balances
+
+
+def ccxt_convert_open_interest(symbol: str, info: dict[str, Any], size_scale: float = 1.0) -> OpenInterest:
+    # ccxt's openInterestAmount is in contracts
+    open_interest_amount = (info.get("openInterestAmount") or 0.0) * size_scale
 
     # Try to get USD value from multiple possible fields
     open_interest_usd = info.get("openInterestValue") or info.get("openInterestUsd") or info.get("notional") or 0.0
@@ -547,6 +654,8 @@ def prepare_ccxt_order_payload(
     time_in_force: str,
     quote: Quote | None,
     reduce_only: bool,
+    post_only: bool = False,
+    reprice_if_crossing: bool = False,
 ) -> dict[str, Any]:
     """Build the ccxt ``create_order`` payload and perform framework-side validation.
 
@@ -570,6 +679,13 @@ def prepare_ccxt_order_payload(
         logger.warning(f"[<y>{instrument.symbol}</y>] :: Quote is not available for order creation.")
         raise BadRequest(f"Quote is not available for order creation for {instrument.symbol}")
 
+    # ccxt quantizes with TRUNCATE, so 0.009999999999999998 on a 0.01 step would become '0'
+    amount = instrument.round_size_down(amount)
+    if amount == 0.0:
+        raise InvalidOrderParameters(
+            f"[{instrument.symbol}] Order amount rounds to zero at lot size {instrument.lot_size}"
+        )
+
     if reduce_only:
         params["reduceOnly"] = True
     else:
@@ -581,6 +697,8 @@ def prepare_ccxt_order_payload(
 
     # - handle trigger (stop) orders
     if _is_trigger_order:
+        if price is None:
+            raise InvalidOrderParameters(f"Price must be specified for '{order_type}' order")
         params["triggerPrice"] = price
         order_type = order_type.split("_")[1]
 
@@ -592,22 +710,30 @@ def prepare_ccxt_order_payload(
 
     ccxt_symbol = instrument_to_ccxt_symbol(instrument)
 
-    if order_type.lower() == "limit" or _is_trigger_order:
+    # stop_limit is already "limit" here and stop_market already "market"
+    if order_type == "limit":
         time_in_force = time_in_force.upper()
-        params["timeInForce"] = time_in_force
+        # must ride ccxt's unified postOnly flag: bybit/okx/kraken silently drop an
+        # unrecognised timeInForce string, degrading post-only to a taking GTC
+        is_post_only = post_only or time_in_force == "GTX"
+        if is_post_only:
+            params["postOnly"] = True
+        else:
+            params["timeInForce"] = time_in_force
         if price is None:
             raise InvalidOrderParameters(f"Price must be specified for '{order_type}' order")
-        # GTX (post-only) crossing-the-spread adjustment: nudge the price 1 tick to the
-        # passive side so the venue does not reject the post-only order outright.
-        if order_side == "BUY" and time_in_force == "GTX" and price >= quote.ask:
+        # only a post-only order is rejected for crossing; nudging a plain limit would turn a
+        # deliberately marketable order into a resting one
+        reprice_if_crossing = reprice_if_crossing and is_post_only
+        if reprice_if_crossing and order_side == "BUY" and price >= quote.ask:
             logger.info(
-                f"[{instrument.symbol}] :: GTX BUY order price {price} is greater than ask price {quote.ask}. "
+                f"[{instrument.symbol}] :: post-only BUY price {price} is at or above ask {quote.ask}. "
                 "Setting 1 tick below ask."
             )
             price = quote.ask - instrument.tick_size
-        elif order_side == "SELL" and time_in_force == "GTX" and price <= quote.bid:
+        elif reprice_if_crossing and order_side == "SELL" and price <= quote.bid:
             logger.info(
-                f"[{instrument.symbol}] :: GTX SELL order price {price} is less than bid price {quote.bid}. "
+                f"[{instrument.symbol}] :: post-only SELL price {price} is at or below bid {quote.bid}. "
                 "Setting 1 tick above bid."
             )
             price = quote.bid + instrument.tick_size
@@ -693,3 +819,10 @@ def ccxt_convert_timeframe_to_exchange_format(timeframe: str) -> str | None:
         _t = re.match(r"(\d+)(\w+)", timeframe)
         timeframe = f"{_t[1]}{_t[2][0].lower()}" if _t and len(_t.groups()) > 1 else timeframe
     return timeframe
+
+
+def reject_cause_of(error: Exception) -> RejectCause:
+    """
+    Classify a ccxt error for callers that cannot read venue codes. UNKNOWN when unmapped.
+    """
+    return _REJECT_CAUSE_BY_CCXT_ERROR.get(type(error).__name__, RejectCause.UNKNOWN)

@@ -1,7 +1,9 @@
+import dataclasses
 from unittest.mock import MagicMock
 
 import numpy as np
 
+from qubx import logger
 from qubx.connectors.ccxt.utils import ccxt_convert_order_info
 from qubx.core.account_manager import AccountManager, AccountManagerConfig
 from qubx.core.basics import (
@@ -82,6 +84,9 @@ def _snap_event(
     available_margin=None,
     margin_ratio=None,
     withdrawable=None,
+    total_maint_margin=None,
+    total_initial_margin=None,
+    collateral_equity=None,
 ):
     return AccountSnapshotEvent(
         instrument=None,
@@ -95,6 +100,9 @@ def _snap_event(
             available_margin=available_margin,
             margin_ratio=margin_ratio,
             withdrawable=withdrawable,
+            total_maint_margin=total_maint_margin,
+            total_initial_margin=total_initial_margin,
+            collateral_equity=collateral_equity,
         ),
     )
 
@@ -367,11 +375,8 @@ def test_snapshot_terminalization_runs_full_transition_machinery():
     assert state.get_order("cid-1") is not None  # findable in the terminal-history ring
 
 
-def test_snapshot_does_not_wipe_pending_marker_with_live_status():
-    # The snapshot is a poll of venue state; an outstanding cancel may still be in flight.
-    # A live venue status (ACCEPTED) must NOT clear PENDING_CANCEL — the venue resolves
-    # the race itself (canceled, or cancel-rejected which reverts via pre_pending).
-    am = _am()
+def _pending_marker_case(am):
+    """Arm a cancel on cid-1, then poll a snapshot an hour later that still shows it live."""
     state = am._states["binance"]
     inst = _instrument()
     state.add_order(_order("cid-1", OrderStatus.ACCEPTED, "2026-05-28T00:00:00", vid="V1", instrument=inst))
@@ -380,11 +385,35 @@ def test_snapshot_does_not_wipe_pending_marker_with_live_status():
     snap_order.filled_quantity = 0.3
     am._time.t = np.datetime64("2026-05-28T01:00:00")
     am.apply(_snap_event(as_of="2026-05-28T01:00:00", open_orders=[snap_order]))
+    return state
+
+
+def test_snapshot_does_not_wipe_pending_marker_with_live_status():
+    # The snapshot is a poll of venue state; an outstanding cancel may still be in flight.
+    # A live venue status (ACCEPTED) must NOT clear PENDING_CANCEL — the venue resolves
+    # the race itself (canceled, or cancel-rejected which reverts via pre_pending).
+    # The confirm wait is widened past the hour the clock moves, so this stays inside it.
+    state = _pending_marker_case(
+        _am(cfg=AccountManagerConfig(snapshot_grace_ms=5_000, order_confirm_wait_ms=7_200_000))
+    )
 
     order = state.get_order("cid-1")
     assert order.status is OrderStatus.PENDING_CANCEL
     assert state.get_pre_pending("cid-1") is OrderStatus.ACCEPTED  # revert target intact
     assert len(state.get_inflight_orders()) == 1  # sweep keeps polling the cancel
+
+
+def test_snapshot_past_the_confirm_window_wipes_a_pending_marker_the_venue_never_took():
+    # Measured on LIGHTER: the cancel never reached the venue, the order sat PENDING_CANCEL
+    # locally and ACCEPTED at the venue for 5m20s, and the executor parked on it. Past the
+    # confirm wait the marker stops being defended and the venue's view wins.
+    state = _pending_marker_case(_am())  # default order_confirm_wait_ms = 5s
+
+    order = state.get_order("cid-1")
+    assert order.status is OrderStatus.ACCEPTED
+    assert order.filled_quantity == 0.3
+    assert state.get_pre_pending("cid-1") is None  # no longer pending, nothing to revert to
+    assert state.get_inflight_orders() == []
 
 
 def test_snapshot_terminal_status_resolves_pending_marker():
@@ -588,6 +617,43 @@ def test_snapshot_margin_and_mark_refresh_even_when_size_unchanged():
     assert result.positions == []
 
 
+def test_float_noise_in_a_booked_size_is_not_a_reconcile_diff():
+    """23 * 0.1 is one ulp above the 2.3 the venue's decimal parses to, and the margin refresh
+    reaches the size compare on every mark move."""
+    am = _am()
+    state = am._states["binance"]
+    inst = dataclasses.replace(_instrument("AVAXUSDT"), lot_size=0.1, min_size=0.1)
+    noisy = 23 * 0.1
+    assert noisy != 2.3  # the premise
+    pos = Position(instrument=inst, quantity=noisy, pos_average_price=50_000.0)
+    state.set_position(inst, pos)
+
+    snap_pos = Position(instrument=inst, quantity=2.3, pos_average_price=50_000.0)
+    snap_pos.update_market_price(np.datetime64("2026-05-28T01:00:00"), 51_000.0, 1)
+    snap_pos.set_external_maint_margin(12.5)
+    am._time.t = np.datetime64("2026-05-28T01:00:00")
+    result = am.apply(_snap_event(as_of="2026-05-28T01:00:00", positions=[snap_pos]))
+
+    assert result.positions == []
+    assert pos.maint_margin == 12.5  # the unconditional refresh still ran
+
+
+def test_a_real_size_difference_is_still_a_reconcile_diff():
+    """The tolerance is half a lot; a genuine mismatch is at least one."""
+    am = _am()
+    state = am._states["binance"]
+    inst = dataclasses.replace(_instrument("AVAXUSDT"), lot_size=0.1, min_size=0.1)
+    pos = Position(instrument=inst, quantity=2.3, pos_average_price=50_000.0)
+    state.set_position(inst, pos)
+
+    snap_pos = Position(instrument=inst, quantity=2.4, pos_average_price=50_000.0)
+    snap_pos.update_market_price(np.datetime64("2026-05-28T01:00:00"), 51_000.0, 1)
+    am._time.t = np.datetime64("2026-05-28T01:00:00")
+    am.apply(_snap_event(as_of="2026-05-28T01:00:00", positions=[snap_pos]))
+
+    assert pos.quantity == 2.4
+
+
 def test_restored_positions_first_snapshot_corrects_present_flattens_absent():
     # F63: restoration seeds positions (with persisted accounting) via set_position before
     # the first venue snapshot arrives. An OBSERVED snapshot (positions list, not None) is
@@ -677,6 +743,99 @@ def test_snapshot_sets_venue_figures_and_metrics_prefer_them():
     assert am.get_withdrawable_balance("binance") == 3500.0
 
 
+def test_snapshot_collateral_equity_reaches_the_manager():
+    am = _am()
+    am.apply(_snap_event(equity=5000.0, collateral_equity=4200.0))
+    assert am.get_total_capital("binance") == 5000.0
+    assert am.get_collateral_equity("binance") == 4200.0
+
+
+def test_snapshot_with_only_collateral_equity_still_sets_figures():
+    am = _am()
+    am.apply(_snap_event(collateral_equity=4200.0))
+    assert am.get_collateral_equity("binance") == 4200.0
+
+
+def test_snapshot_margin_totals_round_trip_and_prefer_venue():
+    # The venue's account-level margin totals ride the snapshot into VenueAccountFigures
+    # (a snapshot carrying only them still sets the capture) and win over the position sums.
+    am = _am()
+    state = am._states["binance"]
+    pos = Position(_instrument())
+    pos.initial_margin = 10.0
+    pos.maint_margin = 4.0
+    state.set_position(pos.instrument, pos)
+    am.apply(_snap_event(total_maint_margin=11.5, total_initial_margin=143.4))
+    figures = state.get_venue_figures()
+    assert figures is not None
+    assert figures.total_maint_margin == 11.5
+    assert figures.total_initial_margin == 143.4
+    assert am.get_total_maint_margin("binance") == 11.5
+    assert am.get_total_initial_margin("binance") == 143.4
+
+
+def test_snapshot_zero_margin_totals_are_trusted_end_to_end():
+    # The production incident: the venue reports account-level margin totals of 0.0 while
+    # the local position still carries stale non-zero per-position margins. 0.0 is a
+    # reported value, not "unreported": it must survive the reconciler's is-not-None guard
+    # (a truthiness regression would silently drop exactly this case) and win.
+    am = _am()
+    state = am._states["binance"]
+    pos = Position(_instrument())
+    pos.initial_margin = 143.4
+    pos.maint_margin = 11.539
+    state.set_position(pos.instrument, pos)
+    am.apply(_snap_event(total_maint_margin=0.0, total_initial_margin=0.0))
+    assert am.get_total_maint_margin("binance") == 0.0
+    assert am.get_total_initial_margin("binance") == 0.0
+    assert am.get_margin_ratio("binance") == 100.0
+
+
+def test_snapshot_zero_maint_margin_on_live_book_warns_but_changes_nothing():
+    # Diagnostic only: a venue claiming zero maintenance margin while its own snapshot
+    # carries an open position is the false-safe signature (Binance UM single-asset mode
+    # reports USDT-only totals). It logs a WARNING naming the exchange; the value still wins.
+    am = _am()
+    state = am._states["binance"]
+    inst = _instrument()
+    state.set_position(inst, Position(instrument=inst, quantity=1.0, pos_average_price=50_000.0))
+    snap_pos = Position(instrument=inst, quantity=1.0, pos_average_price=50_000.0)
+    am._time.t = np.datetime64("2026-05-28T01:00:00")
+
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m), level="WARNING")
+    try:
+        am.apply(_snap_event(as_of="2026-05-28T01:00:00", positions=[snap_pos], total_maint_margin=0.0))
+    finally:
+        logger.remove(sink_id)
+
+    assert any(
+        m.record["level"].name == "WARNING" and "[binance]" in m and "total_maint_margin=0.0" in m for m in messages
+    )
+    assert am.get_total_maint_margin("binance") == 0.0
+
+
+def test_snapshot_zero_maint_margin_warning_stays_silent_otherwise():
+    # No open position in the snapshot (flat book) or a non-zero venue total: no warning.
+    am = _am()
+    state = am._states["binance"]
+    inst = _instrument()
+    state.set_position(inst, Position(instrument=inst, quantity=1.0, pos_average_price=50_000.0))
+    open_pos = Position(instrument=inst, quantity=1.0, pos_average_price=50_000.0)
+    am._time.t = np.datetime64("2026-05-28T01:00:00")
+
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m), level="WARNING")
+    try:
+        am.apply(_snap_event(as_of="2026-05-28T01:00:00", positions=[open_pos], total_maint_margin=25.0))
+        am.apply(_snap_event(as_of="2026-05-28T01:01:00", total_maint_margin=0.0))  # positions not observed
+        am.apply(_snap_event(as_of="2026-05-28T01:02:00", positions=[], total_maint_margin=0.0))  # flat book
+    finally:
+        logger.remove(sink_id)
+
+    assert not [m for m in messages if "total_maint_margin=0.0" in m]
+
+
 def test_snapshot_without_figures_keeps_previous_capture():
     # Absence means "not observed" (failed balance leg / venue lacking them),
     # not "gone" — a later figure-less snapshot must not clear the capture.
@@ -738,3 +897,16 @@ def test_external_order_with_no_client_id_gets_synthesized_cid():
     am._time.t = np.datetime64("2026-05-28T01:00:00")
     am.apply(_snap_event(as_of="2026-05-28T01:00:00", open_orders=[snap_order]))
     assert state.get_order_by_venue_id("VY").client_order_id == "ext:VY"
+
+
+def test_cross_exchange_margin_ratio_uses_collateral_equity():
+    am = AccountManager(
+        connectors={"binance": MagicMock(), "okx": MagicMock()},
+        base_currencies={"binance": "USDT", "okx": "USDT"},
+        time=_T(),
+        cfg=AccountManagerConfig(snapshot_grace_ms=5_000),
+        account_id="test",
+    )
+    am.apply(_snap_event(equity=1180.0, collateral_equity=1000.0, total_maint_margin=100.0))
+    am.apply(_snap_event(exchange="okx", equity=500.0, total_maint_margin=100.0))
+    assert am.get_margin_ratio() == (1000.0 + 500.0) / 200.0

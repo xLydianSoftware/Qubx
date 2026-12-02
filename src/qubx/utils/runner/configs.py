@@ -62,6 +62,16 @@ class StrictBaseModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class PaperConfig(StrictBaseModel):
+    """
+    A --paper run's account on one exchange, named as in ``simulation:``. A field set here wins over
+    the accounts file's ``initial_capital`` / ``commissions``; a field left out falls back to it.
+    """
+
+    capital: float | None = None
+    commissions: str | None = None
+
+
 class ExchangeConfig(StrictBaseModel):
     connector: str
     # Optional market-data source, resolved independently of the connector (e.g. an xdata data
@@ -70,6 +80,15 @@ class ExchangeConfig(StrictBaseModel):
     universe: list[str]
     params: dict = Field(default_factory=dict)
     base_currency: str | None = None
+    # markets this account trades, its own first; default only its own. A venue may allow more
+    # (ExchangePlugin.extra_markets): BINANCE.PM -> [BINANCE.UM, BINANCE] adds BINANCE spot, bought
+    # into the cross-margin wallet
+    markets: list[str] | None = None
+    # coins of the account's spot markets never treated as positions nor traded: they stay plain balances
+    # (e.g. BNB kept for the fee discount, coins posted as collateral)
+    ignore_assets: list[str] | None = None
+    # - read only by a --paper run: live capital comes from the venue, the live fee tier from the accounts file
+    paper: PaperConfig | None = None
 
 
 class StorageConfig(StrictBaseModel):
@@ -210,6 +229,8 @@ class AccountManagerConfig(StrictBaseModel):
     terminal_order_retention_ms: int = 30_000
     terminal_order_history_size: int = 10_000
 
+    maint_margin_rate: float = 0.05
+
 
 class MarketCacheConfig(StrictBaseModel):
     """Retention caps for per-instrument market-data buffers (spec 2026-08-11)."""
@@ -281,10 +302,14 @@ class SimulationConfig(StrictBaseModel):
     run_separate_instruments: bool = False
     enable_funding: bool = False
     enable_inmemory_emitter: bool = False
+    maint_margin_rate: float | None = None
     prefetch: PrefetchConfig | None = None
     aux: list[StorageConfig] | StorageConfig | None = None
     portfolio_log_freq: str | None = None
     trading_session: str | dict | None = None
+    # account -> the markets it trades, its own first, e.g. {BINANCE.UM: [BINANCE.UM, BINANCE]} for a
+    # portfolio-margin account trading perps + spot (one capital pool); default one account per exchange
+    accounts: dict[str, list[str]] | None = None
 
 
 class PluginsConfig(StrictBaseModel):
@@ -346,6 +371,10 @@ class ReleasePlatformConfig(StrictBaseModel):
 
     tags: list[str] = Field(default_factory=list)
     """Descriptive tags for the release."""
+
+    strategy_kind: str | None = None
+    """Platform strategy kind (e.g. 'aggregator', 'funding_arbitrage'); selects the
+    portal's strategy-specific view. Metadata only — never read by the build or runtime."""
 
 
 class ReleaseConfig(StrictBaseModel):
