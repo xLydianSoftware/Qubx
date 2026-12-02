@@ -1014,8 +1014,10 @@ def _generate_release_pyproject(
 
     if plugin_deps:
         for pdep in plugin_deps:
-            pdep_pkg = pdep.split(">=")[0].split("==")[0].split("<")[0].strip().lower()
-            already = any(d.split(">=")[0].split("==")[0].split("<")[0].strip().lower() == pdep_pkg for d in deps)
+            # - a plugin dep that brings extras is kept even beside a pin of the same package: uv merges the two
+            already = not _requirement_has_extras(pdep) and any(
+                _requirement_name(d) == _requirement_name(pdep) for d in deps
+            )
             if not already:
                 deps.append(pdep)
 
@@ -1747,6 +1749,20 @@ def _bundle_source_overrides(
     return bundled
 
 
+_REQUIREMENT_NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?")
+
+
+def _requirement_name(spec: str) -> str:
+    """PEP 503 normalized package name of a requirement spec such as `qubx-xdata[lake]>=0.19`."""
+    m = _REQUIREMENT_NAME.match(spec)
+    return re.sub(r"[-_.]+", "-", m.group(1) if m else spec.strip()).lower()
+
+
+def _requirement_has_extras(spec: str) -> bool:
+    m = _REQUIREMENT_NAME.match(spec)
+    return bool(m and m.group(2))
+
+
 def _get_plugin_deps(
     stg_config: "StrategyConfig",
     pyproject_data: dict,
@@ -1774,8 +1790,7 @@ def _get_plugin_deps(
         found = False
         for group_name, group_deps in optional_deps.items():
             for dep in group_deps:
-                dep_pkg = dep.split(">=")[0].split("==")[0].split("<")[0].strip()
-                if dep_pkg.lower() == pkg_name.lower():
+                if _requirement_name(dep) == _requirement_name(pkg_name):
                     plugin_deps.append(dep)
                     logger.info(f"  Plugin '{module_name}' -> adding '{dep}' (from optional-deps [{group_name}])")
                     found = True

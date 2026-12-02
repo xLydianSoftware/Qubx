@@ -18,6 +18,7 @@ from qubx.cli.release import (
     _find_uv_workspace_root,
     _find_workspace_member_for_package,
     _generate_release_pyproject,
+    _get_plugin_deps,
     _lock_constraint_dependencies,
     _resolve_source_lockfile,
     create_released_pack,
@@ -775,24 +776,24 @@ class TestLockConstraintDependencies:
         lock_path.write_text(
             "\n".join(
                 [
-                    '[[package]]',
+                    "[[package]]",
                     'name = "foo"',
                     'version = "1.2.3"',
                     'source = { registry = "https://pypi.org/simple" }',
                     "",
-                    '[[package]]',
+                    "[[package]]",
                     'name = "bar"',
                     'version = "0.5.0"',
                     'source = { registry = "https://pypi.org/simple" }',
                     "",
                     # "baz" appears with two versions (e.g. a platform-forked
                     # resolution) — must be skipped entirely.
-                    '[[package]]',
+                    "[[package]]",
                     'name = "baz"',
                     'version = "1.0.0"',
                     'source = { registry = "https://pypi.org/simple" }',
                     "",
-                    '[[package]]',
+                    "[[package]]",
                     'name = "baz"',
                     'version = "2.0.0"',
                     'source = { registry = "https://pypi.org/simple" }',
@@ -810,12 +811,12 @@ class TestLockConstraintDependencies:
         lock_path.write_text(
             "\n".join(
                 [
-                    '[[package]]',
+                    "[[package]]",
                     'name = "foo"',
                     'version = "1.2.3"',
                     'source = { registry = "https://pypi.org/simple" }',
                     "",
-                    '[[package]]',
+                    "[[package]]",
                     'name = "quantkit"',
                     'version = "4.1.1"',
                     'source = { git = "https://github.com/example/quantkit?tag=v4.1.1#deadbeef" }',
@@ -833,12 +834,12 @@ class TestLockConstraintDependencies:
         lock_path.write_text(
             "\n".join(
                 [
-                    '[[package]]',
+                    "[[package]]",
                     'name = "foo"',
                     'version = "1.2.3"',
                     'source = { registry = "https://pypi.org/simple" }',
                     "",
-                    '[[package]]',
+                    "[[package]]",
                     'name = "factors"',
                     'version = "0.1.0"',
                     'source = { editable = "." }',
@@ -914,6 +915,52 @@ class TestGenerateReleasePyprojectConstraints:
             data = toml.load(f)
 
         assert "constraint-dependencies" not in data["tool"]["uv"]
+
+
+class TestPluginDepsWithExtras:
+    """A plugin listed with extras (`qubx-xdata[lake]`) keeps them in the release (PL-88)."""
+
+    @staticmethod
+    def _config(*modules: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(plugins=SimpleNamespace(modules=list(modules)))
+
+    def test_optional_dep_with_extras_is_found(self):
+        pyproject = {"project": {"optional-dependencies": {"integration": ["qubx-xdata[lake]>=0.19.0"]}}}
+        deps = _get_plugin_deps(self._config("qubx_xdata"), pyproject, {"qubx_xdata": "0.19.0"})
+        assert deps == ["qubx-xdata[lake]>=0.19.0"]
+
+    @pytest.mark.parametrize("spec", ["qubx-xdata ~= 0.19", "qubx_xdata!=0.18.0", "Qubx-XData"])
+    def test_optional_dep_any_operator_or_spelling_is_found(self, spec: str):
+        pyproject = {"project": {"optional-dependencies": {"x": [spec]}}}
+        assert _get_plugin_deps(self._config("qubx_xdata"), pyproject, {}) == [spec]
+
+    def test_extras_survive_a_pinned_dep_of_the_same_package(self, tmp_path: Path):
+        import toml
+
+        _generate_release_pyproject(
+            release_dir=str(tmp_path),
+            strategy_wheel_name=None,
+            has_strategy_code=False,
+            external_deps=["qubx-xdata==0.19.0"],
+            plugin_deps=["qubx-xdata[lake]>=0.19.0"],
+        )
+        deps = toml.load(tmp_path / "pyproject.toml")["project"]["dependencies"]
+        assert "qubx-xdata[lake]>=0.19.0" in deps
+
+    def test_plugin_dep_already_listed_is_not_repeated(self, tmp_path: Path):
+        import toml
+
+        _generate_release_pyproject(
+            release_dir=str(tmp_path),
+            strategy_wheel_name=None,
+            has_strategy_code=False,
+            external_deps=["qubx-xdata==0.19.0"],
+            plugin_deps=["qubx_xdata>=0.14.0"],
+        )
+        deps = toml.load(tmp_path / "pyproject.toml")["project"]["dependencies"]
+        assert deps == ["qubx-xdata==0.19.0"]
 
 
 class TestGenerateReleasePyprojectDeployTarget:
