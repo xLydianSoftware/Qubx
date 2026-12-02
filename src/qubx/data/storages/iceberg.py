@@ -31,7 +31,7 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
-from pyiceberg.io.pyarrow import ArrowScan, _read_all_delete_files
+from pyiceberg.io.pyarrow import ArrowScan, _read_all_delete_files, schema_to_pyarrow
 from pyiceberg.table import DataScan, FileScanTask, Table
 
 from qubx import logger
@@ -60,15 +60,17 @@ _S3_TIMEOUTS = {"s3.connect-timeout": "10", "s3.request-timeout": "60"}
 # - default size of a storage's cache of lake file bytes; 0 turns it off
 FILE_CACHE_MB = 512.0
 
-_INTERVAL_SQL = {"1h": "INTERVAL 1 HOUR", "1d": "INTERVAL 1 DAY"}
 _OP_SQL = {
-    "sum": 'sum("{c}")',
-    "avg": 'avg("{c}")',
-    "min": 'min("{c}")',
-    "max": 'max("{c}")',
-    "first": 'arg_min("{c}", timestamp)',
-    "last": 'arg_max("{c}", timestamp)',
+    "sum": "sum({x})",
+    "avg": "avg({x})",
+    "min": "min({x})",
+    "max": "max({x})",
+    "first": "arg_min({x}, timestamp)",
+    "last": "arg_max({x}, timestamp)",
 }
+# - QuestDB stores a NaN double as null, so the lake's rollups skip a NaN minute in these; first/last keep it
+_SKIPS_NAN = frozenset({"sum", "avg", "min", "max"})
+MINUTES_PER_DAY = 1440
 
 
 def is_lake_namespace(namespace: str, *, prefix: str = "") -> bool:
@@ -91,12 +93,34 @@ def build_catalog(cfg: IcebergConfig, name: str = "r2") -> Catalog:
     return RestCatalog(name, uri=cfg.uri, warehouse=cfg.warehouse, token=cfg.token, **_S3_TIMEOUTS)
 
 
+def resample_minutes(timeframe: str) -> int | None:
+    """The minutes of `timeframe` if a minute table can be resampled to it: a whole number of minutes that divides a
+    day, so every bar starts at a midnight or a whole number of its own length after one. None otherwise."""
+    try:
+        seconds = _seconds(timeframe)
+    except (ValueError, TypeError):
+        return None
+    if seconds <= 0 or seconds % 60 or MINUTES_PER_DAY % (seconds // 60):
+        return None
+    return int(seconds // 60)
+
+
+def _column_sql(data: pa.Table, c: str, op: str) -> str:
+    x = f'"{c}"'
+    if op in _SKIPS_NAN and pa.types.is_floating(data.schema.field(c).type):
+        x = f"CASE WHEN isnan({x}) THEN NULL ELSE {x} END"
+    return _OP_SQL[op].format(x=x)
+
+
 def aggregate(data: pa.Table, aggs: dict[str, str], interval: str) -> pa.Table:
-    """Resample (timestamp, symbol, ...) rows to `interval` with one aggregation per column —
-    the same SQL the lake's `_1h`/`_1d` rollup tables are built with."""
-    selects = ", ".join(f'{_OP_SQL[op].format(c=c)} AS "{c}"' for c, op in aggs.items())
+    """Resample (timestamp, symbol, ...) rows to `interval` (see `resample_minutes`) with one aggregation per column,
+    each column keeping its type: the rows the lake's `_1h`/`_1d` rollup tables are built with."""
+    minutes = resample_minutes(interval)
+    if minutes is None:
+        raise ValueError(f"cannot resample to {interval!r}: not a whole number of minutes that divides a day")
+    selects = "".join(f', {_column_sql(data, c, op)} AS "{c}"' for c, op in aggs.items())
     sql = (
-        f"SELECT time_bucket({_INTERVAL_SQL[interval]}, timestamp) AS timestamp, symbol, {selects} "
+        f"SELECT time_bucket(INTERVAL {minutes} MINUTE, timestamp) AS timestamp, symbol{selects} "
         f"FROM data GROUP BY 1, 2 ORDER BY symbol, timestamp"
     )
     con = duckdb.connect()
@@ -104,13 +128,14 @@ def aggregate(data: pa.Table, aggs: dict[str, str], interval: str) -> pa.Table:
         con.register("data", data)
         rel = con.sql(sql)
         # - duckdb >= 1.5 renames fetch_arrow_table() to to_arrow_table()
-        return rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
+        out = rel.to_arrow_table() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table()
     finally:
         con.close()
+    return out.cast(pa.schema([data.schema.field(n) for n in out.column_names]))
 
 
-# - a coarser request without a sibling rollup table is resampled to one of these in DuckDB and nothing else
-RESAMPLE_INTERVALS = ("1h", "1d")
+# - the rollup tables the lake builds next to a minute table; a coarser request without one is resampled in DuckDB
+ROLLUP_INTERVALS = ("1h", "1d")
 OHLC_AGGS = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
 DISCOVERY_ROLLUP = "1d"
 DISCOVERY_PARTITIONS = 7
@@ -137,7 +162,6 @@ VENUE_MAP: dict[tuple[str, str], tuple[str, str]] = {
 
 _FEATURE_DTYPES = {"candles": DataType.OHLC, "quotes": DataType.QUOTE}
 _RAW_DTYPES = {"trades": DataType.TRADE, "quotes": DataType.QUOTE}
-_CANONICAL_TF = {60: "1m", 3600: "1h", 86400: "1d"}
 # - a Qubx data-type request answers to these lake stems besides its own name
 _STEM_ALIASES: dict[str, tuple[str, ...]] = {"ohlc": ("candles",), "quote": ("quotes",), "trade": ("trades",)}
 
@@ -146,9 +170,19 @@ def _seconds(timeframe: str) -> float:
     return pd.Timedelta(timeframe).total_seconds()
 
 
+def _tf_name(seconds: int) -> str | None:
+    """`1m`, `4h`, `1d`: the largest whole unit; None for a span that is no whole number of minutes."""
+    if seconds <= 0 or seconds % 60:
+        return None
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return None
+
+
 def _canonical_timeframe(value: str) -> str:
     try:
-        return _CANONICAL_TF.get(int(_seconds(value)), value.lower())
+        return _tf_name(int(_seconds(value))) or value.lower()
     except (ValueError, TypeError):
         return value.lower()
 
@@ -162,7 +196,7 @@ def _suffixed(name: str) -> tuple[str, str] | None:
         seconds = int(_seconds(parsed["interval"]))
     except (ValueError, TypeError):
         return None
-    return parsed["stem"], _CANONICAL_TF.get(seconds, parsed["interval"].lower())
+    return parsed["stem"], _tf_name(seconds) or parsed["interval"].lower()
 
 
 def _known_dtype(name: str) -> DataType | None:
@@ -512,10 +546,15 @@ class IcebergLakeReader(IReader):
             chosen = claimed[timeframe]
         else:
             finer = sorted((tf for tf in claimed if tf and _seconds(tf) < _seconds(timeframe)), key=_seconds)
-            if timeframe not in RESAMPLE_INTERVALS and finer:
-                raise ValueError(f"{request!r}: no {timeframe} rollup, and only {RESAMPLE_INTERVALS} can be resampled")
+            if finer and resample_minutes(timeframe) is None:
+                raise ValueError(
+                    f"{request!r}: no {timeframe} rollup, and only a whole number of minutes that divides a day "
+                    "can be resampled"
+                )
             # - a resample aggregates the finest-grained truth it can: a base table, never another rollup
             for tf in reversed(finer):
+                if _seconds(timeframe) % _seconds(tf):
+                    continue
                 table = candidates[claimed[tf]][0] or self._load(claimed[tf])
                 if table is not None and table.kind != "rollup":
                     chosen, resample = claimed[tf], timeframe
@@ -536,7 +575,7 @@ class IcebergLakeReader(IReader):
         suffixed = _suffixed(identifier[-1])
         stem = suffixed[0] if suffixed else identifier[-1]
         names = set(self._names())
-        rollups = {i: (*identifier[:-1], f"{stem}_{i}") for i in RESAMPLE_INTERVALS}
+        rollups = {i: (*identifier[:-1], f"{stem}_{i}") for i in ROLLUP_INTERVALS}
         return {i: r for i, r in rollups.items() if r in names and r != identifier}
 
     def _aggs_for(self, table: LakeTable, columns: list[str]) -> dict[str, str]:
@@ -546,6 +585,27 @@ class IcebergLakeReader(IReader):
         if missing:
             raise ValueError(f"{'.'.join(table.identifier)}: no aggregation known for {missing}")
         return aggs
+
+    def answers(self, dtype: DataType | str) -> bool:
+        """Whether a table of this slice answers `dtype`, at its own timeframe or by a resample."""
+        try:
+            self._resolve(dtype)
+        except ValueError:
+            return False
+        return True
+
+    def schema(self, dtype: DataType | str) -> pa.Schema:
+        """The columns a read of `dtype` answers with, `timestamp` first and no `symbol`; a resample keeps the
+        types of the table it aggregates."""
+        table, _ = self._resolve(dtype)
+        source = schema_to_pyarrow(self._table(table.identifier).schema(), include_field_ids=False)
+        return _shape(source.empty_table(), table.time_column).drop_columns([SYMBOL_COLUMN]).schema
+
+    def aggregations(self, dtype: DataType | str) -> dict[str, str]:
+        """The aggregation of each data column (`first`, `last`, `sum`, `avg`, `min`, `max`) that `dtype`'s table
+        family is resampled and rolled up with."""
+        table, _ = self._resolve(dtype)
+        return self._aggs_for(table, [n for n in self.schema(dtype).names if n != TIME_COLUMN])
 
     def _plan(
         self, table: LakeTable, symbols: list[str] | None, start, stop, columns: list[str] | None = None

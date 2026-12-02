@@ -5,6 +5,7 @@ import threading
 from functools import partial
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -463,9 +464,110 @@ def test_rollup_table_answers_the_coarse_request(catalog, lake):
     assert {s: len(r) for s, r in multi.raws.items()} == {"BTCUSDT": 4, "ETHUSDT": 4}
 
 
-def test_unsupported_timeframe_is_rejected(lake):
-    with pytest.raises(ValueError, match="15m"):
-        lake["BINANCE.UM", "SWAP"].read("BTCUSDT", "bar_stats(15m)", "2026-08-10", "2026-08-11")
+@pytest.mark.parametrize("timeframe", ["7m", "100m", "2d"])
+def test_a_timeframe_that_does_not_divide_a_day_is_rejected(lake, timeframe):
+    with pytest.raises(ValueError, match=timeframe):
+        lake["BINANCE.UM", "SWAP"].read("BTCUSDT", f"bar_stats({timeframe})", "2026-08-10", "2026-08-11")
+
+
+@pytest.mark.parametrize(
+    "timeframe, minutes, bars_per_day",
+    [("5m", 5, 24), ("15Min", 15, 8), ("30m", 30, 4), ("4h", 240, 1), ("1440Min", 1440, 1)],
+)
+def test_any_timeframe_that_divides_a_day_is_resampled_from_the_minutes(lake, timeframe, minutes, bars_per_day):
+    df = lake["BINANCE.UM", "SWAP"].read("BTCUSDT", f"bar_stats({timeframe})", "2026-08-10", "2026-08-12").to_pd()
+    assert len(df) == 2 * bars_per_day
+    step = pd.Timedelta(minutes=minutes)
+    assert all(t == t.floor("D") + ((t - t.floor("D")) // step) * step for t in df.index)
+    n = min(minutes, 120)
+    assert df["buy_volume"].iloc[0] == sum(range(n))
+    assert df["mean_score"].iloc[0] == pytest.approx(sum(range(n)) / n)
+
+
+def test_a_whole_day_in_minutes_answers_from_the_daily_rollup(daily_lake, monkeypatch):
+    reader = daily_lake["BINANCE.UM", "SWAP"]
+    monkeypatch.setattr("qubx.data.storages.iceberg.aggregate", lambda *a: pytest.fail("resampled"))
+    df = reader.read("BTCUSDT", "bar_stats(1440Min)", "2026-08-10", "2026-08-12").to_pd()
+    assert df["buy_volume"].tolist() == [sum(range(120))] * 2
+
+
+def test_aggregate_skips_a_nan_minute_in_sum_avg_min_max_and_keeps_it_in_first_last():
+    t0 = dt.datetime(2026, 8, 10)
+    nan = float("nan")
+    data = pa.table(
+        {
+            "timestamp": pa.array([t0 + dt.timedelta(minutes=m) for m in range(3)], pa.timestamp("us")),
+            "symbol": ["BTCUSDT"] * 3,
+            **{c: pa.array([nan, 2.0, nan]) for c in ("s", "a", "lo", "hi", "f", "l")},
+        }
+    )
+    aggs = {"s": "sum", "a": "avg", "lo": "min", "hi": "max", "f": "first", "l": "last"}
+    row = aggregate(data, aggs, "5m").to_pylist()[0]
+    assert (row["s"], row["a"], row["lo"], row["hi"]) == (2.0, 2.0, 2.0, 2.0)
+    assert np.isnan(row["f"]) and np.isnan(row["l"])
+
+
+def test_aggregate_keeps_each_columns_type():
+    t0 = dt.datetime(2026, 8, 10)
+    data = pa.table(
+        {
+            "timestamp": pa.array([t0 + dt.timedelta(minutes=m) for m in range(4)], pa.timestamp("us")),
+            "symbol": ["BTCUSDT"] * 4,
+            "volume": pa.array([1.5] * 4, pa.float32()),
+            "count": pa.array([3] * 4, pa.int32()),
+            "twap": pa.array([1.0, 2.0, 3.0, 4.0], pa.float64()),
+        }
+    )
+    out = aggregate(data, {"volume": "sum", "count": "sum", "twap": "avg"}, "1h")
+    assert out.schema.equals(data.schema)
+    assert out.to_pylist() == [{"timestamp": t0, "symbol": "BTCUSDT", "volume": 6.0, "count": 12, "twap": 2.5}]
+
+
+def test_aggregate_with_no_column_gives_the_bar_stamps():
+    t0 = dt.datetime(2026, 8, 10)
+    stamps = pa.array([t0 + dt.timedelta(minutes=m) for m in (0, 3, 7)], pa.timestamp("us"))
+    out = aggregate(pa.table({"timestamp": stamps, "symbol": ["BTCUSDT"] * 3}), {}, "5m")
+    assert out.column("timestamp").to_pylist() == [t0, t0 + dt.timedelta(minutes=5)]
+
+
+@pytest.mark.parametrize("timeframe", ["0m", "30s", "7m", "25h", "nope"])
+def test_aggregate_refuses_a_timeframe_that_does_not_divide_a_day(timeframe):
+    data = pa.table({"timestamp": pa.array([], pa.timestamp("us")), "symbol": pa.array([], pa.string())})
+    with pytest.raises(ValueError, match="divides a day"):
+        aggregate(data, {}, timeframe)
+
+
+def test_schema_is_the_read_columns_without_symbol(lake):
+    reader = lake["BINANCE.UM", "SWAP"]
+    for dtype in ("bar_stats", "bar_stats(1m)", "bar_stats(4h)"):
+        schema = reader.schema(dtype)
+        assert schema.names == ["timestamp", *STATS_AGGS]
+        assert schema.types == [pa.timestamp("us"), *[pa.float64()] * len(STATS_AGGS)]
+        got = reader.read("BTCUSDT", dtype, "2026-08-10", "2026-08-11")
+        assert pa.Table.from_batches([got.data]).schema.equals(schema), dtype
+
+
+def test_schema_of_a_raw_table_presents_ts_event_as_timestamp(lake):
+    assert lake["BINANCE.UM", "SWAP"].schema("quote").names == [
+        "timestamp",
+        "ts_recv",
+        "bid_price",
+        "bid_amount",
+        "ask_price",
+        "ask_amount",
+    ]
+
+
+def test_answers_names_what_a_read_resolves(lake):
+    reader = lake["BINANCE.UM", "SWAP"]
+    assert reader.answers("bar_stats(1m)") and reader.answers("bar_stats(4h)") and reader.answers("quote")
+    assert not reader.answers("bar_stats(7m)") and not reader.answers("trade_flow(1m)")
+
+
+def test_aggregations_are_the_tables_policy_for_every_timeframe(daily_lake):
+    reader = daily_lake["BINANCE.UM", "SWAP"]
+    for dtype in ("bar_stats(1m)", "bar_stats(5m)", "bar_stats(1d)"):
+        assert reader.aggregations(dtype) == STATS_AGGS
 
 
 def test_read_venues_concatenates_in_the_given_order(two_venue_lake):
