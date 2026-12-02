@@ -472,11 +472,7 @@ class TestIsInstrumentListed:
 
 
 class TestLastQuoteLifecycle:
-    """A last quote lives exactly as long as some subscription streams the instrument (Qubx#466).
-
-    Live kept the final tick of an unsubscribed instrument forever; when the universe re-added it
-    days later the executor anchored on that price. The simulated provider has always forgotten it.
-    """
+    """A last quote lives exactly as long as some subscription streams the instrument."""
 
     @staticmethod
     def _quote(price: float) -> Quote:

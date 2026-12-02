@@ -362,10 +362,8 @@ class SubscriptionManager(ISubscriptionManager):
                 self._subscribe(sub, instruments)
             return
 
-        # - an instrument joining from outside the streamed set may still carry the last quote of
-        #   its previous life in the provider's cache (Qubx#466). Forget it here, on the caller's
-        #   thread: the signal that follows add_instruments is processed before a deferred (warmup)
-        #   commit applies the swap, and a stale quote would let it through the no-quote parking.
+        # - drop a joining instrument's old provider quote now: a deferred (warmup) commit applies the
+        #   swap later, and a signal processed before it would price off the stale quote
         _streaming = set(self.get_subscribed_instruments())
         for instr in instruments:
             if instr not in _streaming:

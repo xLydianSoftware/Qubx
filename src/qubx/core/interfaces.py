@@ -734,12 +734,8 @@ class IDataProvider:
 
     def forget_quote(self, instrument: Instrument) -> None:
         """
-        Drop the cached last quote of an instrument that is about to (re)join the streamed set.
-
-        A quote is only meaningful while the instrument streams: the one left behind when it
-        stopped is days old by the time a universe re-adds it, and a stale quote defeats the
-        no-quote parking of signals (the executor would price off it). Providers that cache
-        quotes implement this; the default is a no-op.
+        Drop the cached last quote of an instrument about to (re)join the streamed set, so it is not
+        priced off a quote left from before it stopped streaming. No-op for providers without a cache.
         """
         ...
 
