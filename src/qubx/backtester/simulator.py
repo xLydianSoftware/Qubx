@@ -36,6 +36,7 @@ def simulate(
     start: str | pd.Timestamp,
     stop: str | pd.Timestamp | None = None,
     custom_data: dict[str, IStorage] | None = None,
+    emit_at_bar_close: list[str] | None = None,
     instruments: list[str] | list[Instrument] | dict[ExchangeName_t, list[SymbolOrInstrument_t]] | None = None,
     commissions: str | dict[str, str | None] | None = None,
     exchange: ExchangeName_t | list[ExchangeName_t] | None = None,
@@ -66,6 +67,9 @@ def simulate(
         - strategies (StrategiesDecls_t): Trading strategy or signals configuration.
         - data (IStorage): Historical data storage for simulation.
         - custom_data (dict[str, IStorage]): custom data subscriptions
+        - emit_at_bar_close (list[str] | None): names of data whose bars are stamped at their open, e.g.
+          ["trade_flow"]: a bar of such a subscription with an interval ('trade_flow(1min)') is emitted whole when it
+          closes, as a live feed sends it, and keeps its time at the open. Default: none
         - capital (float): Initial capital for the simulation.
         - instruments (list[SymbolOrInstrument_t] | dict[ExchangeName_t, list[SymbolOrInstrument_t]]): List of trading instruments or a dictionary mapping exchanges to instrument lists.
         - commissions (str): Commission structure for trades.
@@ -117,7 +121,12 @@ def simulate(
 
     # - recognize provided data
     data_setup = recognize_simulation_data_config(
-        data, custom_data, aux_data, prefetch_config, trading_sessions_time=trading_sessions_time
+        data,
+        custom_data,
+        aux_data,
+        prefetch_config,
+        trading_sessions_time=trading_sessions_time,
+        emit_at_bar_close=emit_at_bar_close,
     )
 
     # - recognize setup: it can be either a strategy or set of signals

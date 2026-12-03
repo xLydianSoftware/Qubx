@@ -53,7 +53,11 @@ class SimulatedDataProvider(IDataProvider):
         time_provider: SimulatedTimeProvider,
         connector: SimulatedConnector,
         data_source: SimulatedDataIterator,
+        emit_at_bar_close: list[str] | None = None,
     ):
+        """
+        `emit_at_bar_close`: data names whose bars are stamped at their open and emitted when they close.
+        """
         self.channel = channel
         self.time_provider = time_provider
         self._exchange_id = exchange_id
@@ -61,6 +65,7 @@ class SimulatedDataProvider(IDataProvider):
 
         # - simulation data source
         self._data_source = data_source
+        self._emit_at_bar_close = list(emit_at_bar_close or [])
 
         # - create last quote holder
         self._last_quotes = defaultdict(lambda: None)
@@ -85,7 +90,9 @@ class SimulatedDataProvider(IDataProvider):
     def subscribe(self, subscription_type: str, instruments: set[Instrument], reset: bool) -> None:
         _new_instr = [i for i in instruments if not self.has_subscription(i, subscription_type)]
 
-        self._data_source.add_instruments_for_subscription(subscription_type, list(instruments))
+        self._data_source.add_instruments_for_subscription(
+            subscription_type, list(instruments), emit_at_bar_close=self._emit_at_bar_close
+        )
 
         # - provide historical data and last quote for subscribed instruments
         for i in _new_instr:
@@ -158,3 +165,9 @@ class SimulatedDataProvider(IDataProvider):
 
     def exchange(self) -> str:
         return self._exchange_id.upper()
+
+
+class SimulatedCryptoDataProvider(SimulatedDataProvider):
+    """
+    Simulated data of a crypto venue: trades around the clock, every day.
+    """

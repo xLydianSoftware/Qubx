@@ -93,7 +93,7 @@ def test_no_initial_subscriptions_scenario():
 
     # First call should return NoDataContinue since no subscriptions exist
     result = next(iterator)
-    instrument, data_type, event, is_hist = result
+    instrument, data_type, event, is_hist, _ = result
 
     # Should get NoDataContinue sentinel when no subscriptions exist
     assert instrument is None

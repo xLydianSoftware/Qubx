@@ -17,21 +17,27 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
 
     _iterators: dict[str, Iterator[list[Timestamped]]]
     _buffers: dict[str, list[Timestamped]]
+    _delays: dict[str, int]  # - ns an item of a stream is handed over after its own time
     _keys: deque[str]
     _iterating: bool
 
     def __init__(self, time_func: Callable[[Timestamped], Any] = lambda x: x.time):
         self._buffers = defaultdict(list)
         self._iterators = {}
+        self._delays = {}
         self._keys = deque()
         self._iterating = False
         self._time_func = time_func
 
-    def put(self, data: Mapping[str, Iterator[list[Timestamped]]]):
+    def put(self, data: Mapping[str, Iterator[list[Timestamped]]], delay: int = 0):
+        """
+        Add streams; an item of a stream with `delay` (ns) is handed over at its time + delay.
+        """
         _rebuild = False
         for k, vi in data.items():
             if k not in self._keys:
                 self._iterators[k] = vi
+                self._delays[k] = delay
                 self._buffers[k] = self._load_next_chunk_to_buffer(k)  # do initial chunk fetching
                 self._keys.append(k)
                 _rebuild = True
@@ -61,6 +67,7 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
 
             if i in self._iterators:
                 self._iterators.pop(i)
+                self._delays.pop(i, None)
                 removed_any = True
 
             if i in self._keys:
@@ -80,7 +87,7 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
         return self
 
     def _build_initial_iteration_seq(self):
-        _init_seq = {k: self._time_func(self._buffers[k][-1]) for k in self._keys if self._buffers[k]}
+        _init_seq = {k: self._time_func(self._buffers[k][-1]) + self._delays[k] for k in self._keys if self._buffers[k]}
         # (time, key): equal-timestamp streams must not tie-break by dict insertion
         # order, which is arrival/hash-order dependent across processes.
         _init_seq = dict(sorted(_init_seq.items(), key=lambda item: (item[1], item[0])))
@@ -95,6 +102,7 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
     def _remove_iterator(self, key: str):
         self._buffers.pop(key)
         self._iterators.pop(key)
+        self._delays.pop(key, None)
         self._keys.remove(key)
 
     def _pop_top(self, k: str) -> Timestamped:
@@ -148,7 +156,8 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
 
         # pull most past elements
         v = data[-1]
-        while self._time_func(v) < time_ns:
+        delay = self._delays.get(key, 0)
+        while self._time_func(v) + delay < time_ns:
             values.append(data.pop())
             if not data:
                 try:
@@ -187,10 +196,10 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
             if not self._buffers[i]:
                 continue
 
-            _x = self._buffers[i][-1]
-            if self._time_func(_x) < _min_t:
-                _min_t = self._time_func(_x)
+            _t = self._time_func(self._buffers[i][-1]) + self._delays[i]
+            if _t < _min_t:
+                _min_t = _t
                 _min_k = i
 
         _v = self._pop_top(_min_k)
-        return (_min_k, self._time_func(_v), _v)
+        return (_min_k, _min_t, _v)
