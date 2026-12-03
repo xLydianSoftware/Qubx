@@ -1304,6 +1304,8 @@ def _build_sim_params(
         sim_params["trading_sessions_time"] = sim.trading_session
     if sim.accounts:
         sim_params["accounts"] = sim.accounts
+    if sim.emit_at_bar_close is not None:
+        sim_params["emit_at_bar_close"] = sim.emit_at_bar_close
 
     # - resolve aux_data
     aux_configs = resolve_aux_config(cfg.aux, getattr(sim, "aux", None))

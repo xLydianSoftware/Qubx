@@ -201,6 +201,7 @@ class SimulationDataConfig:
     prefetch_config: PrefetchConfig | None = None                    # prefetch configuration
     trading_sessions_time: dict[str, tuple[int, int]] | None = None  # per-exchange session overrides
     default_trading_sessions_time: tuple[int, int] = DEFAULT_DAILY_SESSION  # fallback for exchanges not in the dict
+    emit_at_bar_close: list[str] | None = None                       # data emitted at its bar's close
 # fmt: on
 
 
@@ -644,6 +645,7 @@ def recognize_simulation_data_config(
     aux_data_storage: IStorage | None = None,
     prefetch_config: PrefetchConfig | None = None,
     trading_sessions_time: str | dict[str, str | tuple[int, int] | tuple[str, str]] | None = None,
+    emit_at_bar_close: list[str] | None = None,
 ) -> SimulationDataConfig:
     """
     Recognizes and configures simulation data based on the provided config.
@@ -658,6 +660,7 @@ def recognize_simulation_data_config(
     - trading_sessions_time: trading time for simulation.
         It may be just a string ("STOCKS", "DEFAULT", "CME") - so applied for all exchanges
         or dictionary like {"NYSE": "STOCKS", "BINANCE": ("00:00:00", "23:59:59")}
+    - emit_at_bar_close: data whose bars are stamped at their open and emitted whole when they close
 
     Returns:
     - instance of SimulationDataConfig class
@@ -717,6 +720,7 @@ def recognize_simulation_data_config(
         prefetch_config=prefetch_config,
         trading_sessions_time=_trading_session,
         default_trading_sessions_time=_default_session,
+        emit_at_bar_close=emit_at_bar_close,
     )
 
 

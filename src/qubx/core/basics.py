@@ -2202,6 +2202,18 @@ class DataType(StrEnum):
             raise ValueError(f"Invalid subscription type: {value}")
 
     @staticmethod
+    def parse_str(value: str) -> tuple[str, pd.Timedelta | None]:
+        """
+        Name and interval of a subscription: 'trade_flow(1min)' -> ('trade_flow', 1 min).
+        The interval is None when the subscription has no parameter or its parameter is not an interval.
+        """
+        name, _, param = value.partition("(")
+        try:
+            return name.lower(), to_timedelta(param.rstrip(")").strip())
+        except ValueError:
+            return name.lower(), None
+
+    @staticmethod
     def _str_has_params(value: str) -> bool:
         return "(" in value
 

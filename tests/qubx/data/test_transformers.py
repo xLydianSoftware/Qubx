@@ -4,6 +4,7 @@ Tests for data transformers handling None values in optional columns.
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 from qubx.backtester.simulated_data import EmulatedBarSequence, EmulatedTickSequence
@@ -366,6 +367,44 @@ class TestTypedRecordsNoneHandling:
         assert bar.volume_quote == 0.0  # type: ignore
         assert bar.bought_volume_quote == 0.0  # type: ignore
         assert bar.trade_count == 0  # type: ignore
+
+
+class TestUnknownTypeRecords:
+    """
+    Rows of a type the transformers do not know (a record subscription such as 'trade_flow(1min)') become
+    TimestampedDicts holding every column: numbers as floats, text as it is.
+    """
+
+    @staticmethod
+    def _flow_rows(text_type: pa.DataType = pa.string()) -> RawData:
+        return RawData.from_record_batch(
+            "BTCUSDT",
+            "trade_flow(1min)",  # type: ignore[arg-type]
+            pa.RecordBatch.from_arrays(
+                [
+                    pa.array(pd.date_range("2026-11-20", periods=3, freq="1min"), type=pa.timestamp("us")),
+                    pa.array(["BTCUSDT"] * 3, type=text_type),
+                    pa.array([59.109, 139.925, 73.053]),
+                    pa.array([1060, 818, 1507]),
+                ],
+                names=["timestamp", "symbol", "taker_buy_volume", "taker_sell_count"],
+            ),
+        )
+
+    @pytest.mark.parametrize("text_type", ["string", "large_string", "string_view"])
+    def test_typed_records_keep_text_columns(self, text_type):
+        records = self._flow_rows(getattr(pa, text_type)()).transform(TypedRecords())
+
+        assert [type(r) for r in records] == [TimestampedDict] * 3
+        assert records[1].time == pd.Timestamp("2026-11-20 00:01").value
+        assert records[1].data == {"symbol": "BTCUSDT", "taker_buy_volume": 139.925, "taker_sell_count": 818.0}
+
+    def test_typed_generic_series_keep_text_columns(self):
+        series = self._flow_rows().transform(TypedGenericSeries())
+
+        assert len(series) == 3
+        assert series[0].data["symbol"] == "BTCUSDT"
+        assert series[0].data["taker_buy_volume"] == 73.053
 
 
 class TestOrderbookTransformation:

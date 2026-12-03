@@ -294,6 +294,7 @@ class SimulationConfig(StrictBaseModel):
     stop: str
     data: StorageConfig
     custom_data: list[TypedStorageConfig] = Field(default_factory=list)
+    emit_at_bar_close: list[str] | None = None
     commissions: dict | str | None = None
     base_currency: str | dict[str, str] | None = None
     n_jobs: int | None = None

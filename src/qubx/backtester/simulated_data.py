@@ -523,6 +523,7 @@ class DataPump:
         trading_session: tuple[int, int] = DEFAULT_DAILY_SESSION,
         read_attempts: int = 4,
         retry_wait: float = 1.0,
+        emit_at_bar_close: list[str] | None = None,
     ) -> None:
         self._reader = reader
         self._exchange = exchange
@@ -536,6 +537,8 @@ class DataPump:
         self._mem_readers = {}
         self._instruments = {}
         self._warmed = set()
+        # - ns a bar of this subscription is emitted after its time: stamped at its open, emitted at its close
+        self.delay = 0
         self._b_iter = None
         self._end = None
         self._read_start: pd.Timestamp | None = None
@@ -597,6 +600,16 @@ class DataPump:
                 self._requested_data_type = subscription_type.lower()
                 self._producing_data_type = subscription_type.lower()
                 self._transformer = TypedRecords()
+                # - a listed name without an interval ('liquidation', raw events) is emitted at its own time
+                name, interval = DataType.parse_str(subscription_type)
+                if interval is not None and name in (emit_at_bar_close or []):
+                    self.delay = interval.value
+                elif interval is not None and DataType.from_str(subscription_type)[0] == DataType.NONE:
+                    logger.warning(
+                        f"[DataPump] :: '{subscription_type}' bars are emitted at their own timestamp. If they are "
+                        f"stamped at the bar open, the strategy sees each bar one interval early: "
+                        f"add '{name}' to emit_at_bar_close"
+                    )
 
     def update_emulation_time_indent_seconds(self, time_indent_seconds: float):
         if isinstance(self._transformer, EmulatedUpdatesFromOHLC):
@@ -678,7 +691,7 @@ class DataPump:
             return {}
 
         # - all symbols need warmup on first read
-        read_start = to_timestamp(start)
+        read_start = to_timestamp(start) - pd.Timedelta(self.delay)
         if self._warmup_period:
             read_start = read_start - self._warmup_period
             self._warmed.update(symbols)
@@ -721,7 +734,7 @@ class DataPump:
 
         # - determine start time: extend into past if new symbols need warmup
         new_symbols = [s for s in symbols if s not in self._warmed]
-        read_start = to_timestamp(current_time)
+        read_start = to_timestamp(current_time) - pd.Timedelta(self.delay)
 
         if new_symbols and self._warmup_period:
             read_start = read_start - self._warmup_period
@@ -760,7 +773,7 @@ class DataPump:
                 self._active_symbols(),
                 self._requested_data_type,
                 str(read_start),
-                str(self._end),
+                str(self._end - pd.Timedelta(self.delay)),  # type: ignore[operator]
                 chunksize=self._chunksize,
             )
             if not isinstance(chunks, Iterator):
@@ -1035,7 +1048,13 @@ class SimulatedDataIterator(Iterator):
     # -----------------------------------------------------------------------
 
     def _get_or_create_pump(
-        self, access_key: str, subscription: str, data_type: str, exchange: str, market_type: str
+        self,
+        access_key: str,
+        subscription: str,
+        data_type: str,
+        exchange: str,
+        market_type: str,
+        emit_at_bar_close: list[str] | None = None,
     ) -> DataPump:
         """
         Get existing pump or create new one for given (subscription, exchange, market_type).
@@ -1066,11 +1085,20 @@ class SimulatedDataIterator(Iterator):
             chunksize=self._chunksize,
             open_close_time_indent_secs=self._open_close_time_indent_secs,
             trading_session=self._trading_session.get(exchange, self._default_trading_session),
+            emit_at_bar_close=emit_at_bar_close,
         )
         self._pumps[pump_key] = pump
         return pump
 
-    def add_instruments_for_subscription(self, subscription: str, instruments: list[Instrument] | Instrument):
+    def add_instruments_for_subscription(
+        self,
+        subscription: str,
+        instruments: list[Instrument] | Instrument,
+        emit_at_bar_close: list[str] | None = None,
+    ):
+        """
+        `emit_at_bar_close`: data names whose bars are emitted at their close, used when this creates the pump.
+        """
         instruments = instruments if isinstance(instruments, list) else [instruments]
         access_key, data_type, _params = self._parse_subscription_spec(subscription)
 
@@ -1085,7 +1113,9 @@ class SimulatedDataIterator(Iterator):
             groups.setdefault((i.exchange, str(i.market_type)), []).append(i)
 
         for (exchange, market_type), group_instruments in groups.items():
-            pump = self._get_or_create_pump(access_key, subscription, data_type, exchange, market_type)
+            pump = self._get_or_create_pump(
+                access_key, subscription, data_type, exchange, market_type, emit_at_bar_close
+            )
 
             new_instruments = []
             for i in group_instruments:
@@ -1099,7 +1129,7 @@ class SimulatedDataIterator(Iterator):
             if self.is_running and new_instruments:
                 new_mem_readers = pump.restart_read(to_timestamp(self._current_time, unit="ns"), self._stop)  # type: ignore
                 if new_mem_readers and self._slicer is not None:
-                    self._slicer.put(new_mem_readers)
+                    self._slicer.put(new_mem_readers, delay=pump.delay)
 
     def remove_instruments_from_subscription(self, subscription: str, instruments: list[Instrument] | Instrument):
         instruments = instruments if isinstance(instruments, list) else [instruments]
@@ -1215,12 +1245,15 @@ class SimulatedDataIterator(Iterator):
         for pump in self._pumps.values():
             mem_readers = pump.start_read(self._start, self._stop)
             if mem_readers:
-                self._slicer.put(mem_readers)
+                self._slicer.put(mem_readers, delay=pump.delay)
 
         self._slicing_iterator = iter(self._slicer)
         return self
 
-    def __next__(self) -> tuple[Instrument | None, str, Timestamped | NoDataContinue, bool]:
+    def __next__(self) -> tuple[Instrument | None, str, Timestamped | NoDataContinue, bool, int]:
+        """
+        Next event as (instrument, data type, data, is historical, time it is handed over at, ns).
+        """
         assert self._slicing_iterator is not None
         try:
             while data := next(self._slicing_iterator):
@@ -1228,7 +1261,7 @@ class SimulatedDataIterator(Iterator):
 
                 # - handle NoDataContinue sentinel
                 if isinstance(v, NoDataContinue):
-                    return None, "", v, False
+                    return None, "", v, False, 0
 
                 instr, pump, subt = self._instruments[k]
                 data_type = pump.producing_data_type
@@ -1240,7 +1273,7 @@ class SimulatedDataIterator(Iterator):
                         self._first_data_time = t
                     self._current_time = t
 
-                return instr, data_type, v, is_historical
+                return instr, data_type, v, is_historical, t
 
             # - while loop exited without return (empty data from slicer)
             raise StopIteration

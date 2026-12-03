@@ -37,7 +37,7 @@ from qubx.pandaz.utils import _frame_to_str
 from qubx.utils.runner.configs import PrefetchConfig
 from qubx.utils.time import now_ns, to_timedelta
 
-from .data import SimulatedDataProvider
+from .data import SimulatedCryptoDataProvider, SimulatedDataProvider
 from .simulated_exchange import emulate_quote_from_data
 from .utils import (
     SetupTypes,
@@ -202,9 +202,11 @@ class SimulationRunner:
                 logger.error(f"Can't find instrument for pregenerated signals with id '{s}'")
                 raise SimulationError(f"Can't find instrument for pregenerated signals with id '{s}'")
 
-    def _process_generated_signals(self, instrument: Instrument, data_type: str, data: Any, is_hist: bool) -> bool:
+    def _process_generated_signals(
+        self, instrument: Instrument, data_type: str, data: Any, is_hist: bool, time: int
+    ) -> bool:
         cc = self.channel
-        t = np.datetime64(int(data.time), "ns")
+        t = np.datetime64(int(time), "ns")
         _data_provider = self._get_data_provider(instrument.exchange)
         assert isinstance(_data_provider, SimulatedDataProvider)
 
@@ -228,9 +230,9 @@ class SimulationRunner:
 
         return cc.control.is_set()
 
-    def _process_strategy(self, instrument: Instrument, data_type: str, data: Any, is_hist: bool) -> bool:
+    def _process_strategy(self, instrument: Instrument, data_type: str, data: Any, is_hist: bool, time: int) -> bool:
         cc = self.channel
-        t = np.datetime64(int(data.time), "ns")
+        t = np.datetime64(int(time), "ns")
         _data_provider = self._get_data_provider(instrument.exchange)
         assert isinstance(_data_provider, SimulatedDataProvider)
 
@@ -278,29 +280,29 @@ class SimulationRunner:
         qiter = self._simulated_data_source.create_iterable(start, stop)
 
         if silent:
-            for instrument, data_type, event, is_hist in qiter:
+            for instrument, data_type, event, is_hist, event_time in qiter:
                 # - handle NoDataContinue sentinel
                 if isinstance(event, NoDataContinue):
                     if not self._handle_no_data_scenario(stop):
                         break
                     continue
 
-                if not self._process_event(instrument, data_type, event, is_hist, _run, stop):
+                if not self._process_event(instrument, data_type, event, is_hist, event_time, _run):
                     break
         else:
             _p = 0
             with tqdm(total=100, desc="Simulating", unit="%", leave=False) as pbar:
-                for instrument, data_type, event, is_hist in qiter:
+                for instrument, data_type, event, is_hist, event_time in qiter:
                     # - handle NoDataContinue sentinel
                     if isinstance(event, NoDataContinue):
                         if not self._handle_no_data_scenario(stop):
                             break
                         continue
 
-                    if not self._process_event(instrument, data_type, event, is_hist, _run, stop):
+                    if not self._process_event(instrument, data_type, event, is_hist, event_time, _run):
                         break
 
-                    dt = np.datetime64(int(event.time), "ns")
+                    dt = np.datetime64(int(event_time), "ns")
                     # - update progress bar and status writer every 1% of simulation time
                     if dt - prev_dt > update_delta:
                         _p += 1
@@ -318,17 +320,20 @@ class SimulationRunner:
         data_type: str,
         event: Any,
         is_hist: bool,
-        fn_processor: Callable[[Instrument, str, Any, bool], bool],
-        stop_time,
+        time: int,
+        fn_processor: Callable[[Instrument, str, Any, bool, int], bool],
     ):
-        """Process a single simulation event with proper time advancement and scheduler checks."""
+        """
+        Process a single simulation event at `time`: its own time, or its bar's close for data emitted at the close.
+        """
         # During warmup, clamp future timestamps to current time
-        if self.warmup_mode and hasattr(event, "time"):
+        if self.warmup_mode:
             current_real_time = now_ns()
             if event.time > current_real_time:
                 event.time = current_real_time
+            time = min(time, current_real_time)
 
-        return fn_processor(instrument, data_type, event, is_hist)
+        return fn_processor(instrument, data_type, event, is_hist, time)
 
     def _handle_no_data_scenario(self, stop_time):
         """Handle scenario when no data is available but scheduler might have events."""
@@ -442,12 +447,13 @@ class SimulationRunner:
         # - create data providers objects: exchange -> provider (driving the OME via its connector)
         self._data_providers = []
         for exchange in self.setup.exchanges:
-            _dprovider = SimulatedDataProvider(
+            _dprovider = SimulatedCryptoDataProvider(
                 exchange_id=exchange,
                 channel=self.channel,
                 time_provider=self.time_provider,
                 connector=self._connectors[exchange],
                 data_source=self._simulated_data_source,
+                emit_at_bar_close=self.data_config.emit_at_bar_close,
             )
             self._data_providers.append(_dprovider)
 

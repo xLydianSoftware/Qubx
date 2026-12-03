@@ -1,6 +1,7 @@
 from collections import defaultdict
 from unittest.mock import Mock, call
 
+import pandas as pd
 import pytest
 
 from qubx.core.basics import CtrlChannel, DataType, Instrument
@@ -51,6 +52,21 @@ class TestSubscriptionStuff:
         assert DataType.from_str("liquidation") == (DataType.LIQUIDATION, {})
         assert DataType.from_str("orderbook") == (DataType.ORDERBOOK, {})
         assert DataType.from_str(DataType.TRADE) == (DataType.TRADE, {})
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("trade_flow(1min)", ("trade_flow", pd.Timedelta("1min"))),
+            ("trade_flow(1m)", ("trade_flow", pd.Timedelta("1min"))),
+            ("Trade_Flow(15Min)", ("trade_flow", pd.Timedelta("15min"))),
+            ("ohlc(1h)", ("ohlc", pd.Timedelta("1h"))),
+            ("trade_flow", ("trade_flow", None)),
+            ("orderbook(0.01, 100)", ("orderbook", None)),
+            ("fundamental(market_cap)", ("fundamental", None)),
+        ],
+    )
+    def test_parse_str(self, value, expected):
+        assert DataType.parse_str(value) == expected
 
     def test_basic_subscription(self):
         instrument = self._get_instrument("BTCUSDT")
