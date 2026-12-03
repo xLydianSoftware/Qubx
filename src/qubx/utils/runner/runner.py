@@ -1058,7 +1058,6 @@ def _run_warmup(
     enable_funding: bool = False,
     maint_margin_rate: float = DEFAULT_MAINTENANCE_MARGIN,
     aux_configs: list[StorageConfig] | None = None,
-    trading_sessions_time: str | None = None,
 ) -> None:
     """
     Run the warmup period for the strategy.
@@ -1145,7 +1144,6 @@ def _run_warmup(
                 custom_data=_warmup_custom_data,
                 aux_data_storage=_warmup_aux_storage,
                 prefetch_config=prefetch_config,
-                trading_sessions_time=trading_sessions_time,
             ),
             start=to_timestamp(warmup_start_time),
             stop=to_timestamp(current_time),
@@ -1300,8 +1298,8 @@ def _build_sim_params(
         sim_params["run_separate_instruments"] = True
     if sim.prefetch is not None:
         sim_params["prefetch_config"] = sim.prefetch
-    if sim.trading_session is not None:
-        sim_params["trading_sessions_time"] = sim.trading_session
+    if sim.data_providers:
+        sim_params["data_providers"] = sim.data_providers
     if sim.accounts:
         sim_params["accounts"] = sim.accounts
     if sim.emit_at_bar_close is not None:
