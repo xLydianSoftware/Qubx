@@ -29,7 +29,10 @@ def find_column_index_in_list(xs: list[str], *args):
 
 
 def calculate_time_windows_for_chunking(
-    start: str | pd.Timestamp | None, end: str | pd.Timestamp | None, timeframe: str, chunksize: int
+    start: str | pd.Timestamp | None,
+    end: str | pd.Timestamp | None,
+    timeframe: str | pd.Timedelta | None,
+    chunksize: int,
 ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
     """
     Calculate time windows for efficient chunking based on timeframe and chunksize.
@@ -37,7 +40,7 @@ def calculate_time_windows_for_chunking(
     Args:
         start: Start time string
         end: End time string
-        timeframe: Timeframe string (e.g., "1m", "5m", "1h")
+        timeframe: Timeframe string (e.g., "1m", "5m", "1h") or Timedelta; empty or None gives one window
         chunksize: Number of candles per chunk
 
     Returns:

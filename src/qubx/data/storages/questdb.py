@@ -650,9 +650,11 @@ class QuestDBReader(IReader):
 
         # - in case when we want to read by chunks
         if chunksize > 0:
+            # - interval of any name(interval) type, also of the ones from_str does not know
+            _, interval = DataType.parse_str(str(dtype))
 
             def _iter_efficient_chunks() -> Iterator[Transformable]:
-                time_windows = calculate_time_windows_for_chunking(_start, _stop, resample, chunksize)
+                time_windows = calculate_time_windows_for_chunking(_start, _stop, interval, chunksize)
 
                 for window_start, window_end in time_windows:
                     yield self._read_data_block(xtable, data_id, req_symbols, dtype, window_start, window_end, resample)

@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 from numba import njit
 
@@ -10,6 +11,7 @@ from qubx.core.basics import DataType
 from qubx.data.containers import RawData, RawMultiData
 from qubx.data.registry import storage
 from qubx.data.storage import IReader, IStorage
+from qubx.data.storages.utils import calculate_time_windows_for_chunking
 from qubx.rate_limiting import RateLimitGateTimeout
 from qubx.utils.time import to_timedelta
 
@@ -106,9 +108,90 @@ class MultiReader(IReader):
         **kwargs,
     ) -> Iterator | Any:
         readers = self._get_readers(**kwargs)
+        if windows := self._chunk_windows(dtype, start, stop, chunksize):
+            return self._read_windows(data_id, dtype, windows, readers, **kwargs)
         if isinstance(data_id, list):
             return self._read_multi(data_id, dtype, start, stop, chunksize, readers=readers, **kwargs)
         return self._read_single(data_id, dtype, start, stop, chunksize, readers=readers, **kwargs)
+
+    @staticmethod
+    def _chunk_windows(
+        dtype: DataType | str, start: str | None, stop: str | None, chunksize: int
+    ) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+        """
+        Windows of `chunksize` intervals for a chunked read of a name(interval) type. No windows for chunksize 0, a type
+        without an interval or an open range: those are merged in one go.
+        """
+        if chunksize <= 0:
+            return []
+        _, interval = DataType.parse_str(str(dtype))
+        if interval is None:
+            return []
+        return calculate_time_windows_for_chunking(start, stop, interval, chunksize)
+
+    def _read_windows(
+        self,
+        data_id: str | list[str],
+        dtype: DataType | str,
+        windows: list[tuple[pd.Timestamp, pd.Timestamp]],
+        readers: list[IReader],
+        **kwargs,
+    ) -> Iterator[RawData | RawMultiData]:
+        """
+        Read every reader one window at a time and merge each window on its own, so memory holds one window of
+        all readers. A column seen in an earlier window stays in later ones (null where no source has it). With a
+        tolerance, the rows of a group still open at a window's end are merged with the next window, so the
+        de-duplication matches a merge of the whole range.
+        """
+        schema: pa.Schema | None = None
+        held: dict[str, pa.RecordBatch] = {}
+        dtype_ref: DataType | str = dtype
+        found = False
+
+        for i, (w0, w1) in enumerate(windows):
+            if isinstance(data_id, list):
+                batches_per_id, _, w_dtype = self._collect_multi(data_id, dtype, str(w0), str(w1), readers, **kwargs)
+            else:
+                batches, _, _, w_dtype = self._collect_single(
+                    data_id, dtype, str(w0), str(w1), readers=readers, **kwargs
+                )
+                batches_per_id = {data_id: batches} if batches else {}
+            if batches_per_id:
+                dtype_ref = w_dtype
+
+            # - held rows are older than this window's rows, so they go first
+            for did, rows in held.items():
+                batches_per_id.setdefault(did, []).insert(0, rows)
+            if not batches_per_id:
+                continue
+
+            # - normalize this window's batches together with the columns of the windows before it
+            seen = [pa.RecordBatch.from_pylist([], schema=schema)] if schema is not None else []
+            normalized, time_idx = self._normalize_batches(seen + [b for bl in batches_per_id.values() for b in bl])
+            schema = normalized[0].schema
+            it = iter(normalized[len(seen) :])
+            batches_per_id = {did: [next(it) for _ in blist] for did, blist in batches_per_id.items()}
+
+            last = i == len(windows) - 1
+            held, raws = {}, []
+            for did, blist in batches_per_id.items():
+                merged, open_rows = self._merge(blist, time_idx, hold_open_group=not last)
+                if open_rows is not None:
+                    held[did] = open_rows
+                if merged.num_rows > 0:
+                    raws.append(RawData.from_record_batch(did, dtype_ref, merged))
+            if not raws:
+                continue
+
+            found = True
+            yield raws[0] if isinstance(data_id, str) else RawMultiData(raws)
+
+        if not found:
+            if isinstance(data_id, str):
+                raise ValueError(f"No data for '{data_id}' ({dtype}) in any of the {len(self._readers)} readers")
+            logger.warning(
+                f"No data for ({dtype}) in any of {len(self._readers)} reader(s): {[r.__class__.__name__ for r in self._readers]}"
+            )
 
     def _read_single(
         self,
@@ -182,6 +265,43 @@ class MultiReader(IReader):
         readers: list[IReader] | None = None,
         **kwargs,
     ) -> Any:
+        batches_per_id, time_idx, dtype_ref = self._collect_multi(data_ids, dtype, start, stop, readers, **kwargs)
+
+        if not batches_per_id:
+            # - all readers exhausted with no data — only now it's worth a warning
+            logger.warning(
+                f"No data for ({dtype}) in any of {len(self._readers)} reader(s): {[r.__class__.__name__ for r in self._readers]}"
+            )
+            return RawMultiData([])
+
+        # - one schema for every symbol, so a symbol served by a single source still carries the union columns
+        all_batches = [b for blist in batches_per_id.values() for b in blist]
+        if any(not b.schema.equals(all_batches[0].schema) for b in all_batches[1:]):
+            normalized, _ = self._normalize_batches(all_batches)
+            it = iter(normalized)
+            batches_per_id = {did: [next(it) for _ in blist] for did, blist in batches_per_id.items()}
+
+        merged_raws = [
+            RawData.from_record_batch(did, dtype_ref, self._merge_batches(blist, time_idx))
+            for did, blist in batches_per_id.items()
+        ]
+        multi = RawMultiData(merged_raws)
+
+        if chunksize == 0:
+            return multi
+
+        # - a type without an interval or an open range is merged in one go: a single chunk
+        return iter([multi])
+
+    def _collect_multi(
+        self,
+        data_ids: list[str],
+        dtype: DataType | str,
+        start: str | None,
+        stop: str | None,
+        readers: list[IReader] | None = None,
+        **kwargs,
+    ) -> tuple[dict[str, list[pa.RecordBatch]], int, DataType | str]:
         batches_per_id: dict[str, list[pa.RecordBatch]] = {}
         time_idx = 0
         schema: pa.Schema | None = None
@@ -208,31 +328,7 @@ class MultiReader(IReader):
             except Exception as e:
                 self._warn_read_failure(reader, dtype, "multi data_ids", e)
 
-        if not batches_per_id:
-            # - all readers exhausted with no data — only now it's worth a warning
-            logger.warning(
-                f"No data for ({dtype}) in any of {len(self._readers)} reader(s): {[r.__class__.__name__ for r in self._readers]}"
-            )
-            return RawMultiData([])
-
-        # - one schema for every symbol, so a symbol served by a single source still carries the union columns
-        all_batches = [b for blist in batches_per_id.values() for b in blist]
-        if any(not b.schema.equals(all_batches[0].schema) for b in all_batches[1:]):
-            normalized, _ = self._normalize_batches(all_batches)
-            it = iter(normalized)
-            batches_per_id = {did: [next(it) for _ in blist] for did, blist in batches_per_id.items()}
-
-        merged_raws = [
-            RawData.from_record_batch(did, dtype_ref, self._merge_batches(blist, time_idx))
-            for did, blist in batches_per_id.items()
-        ]
-        multi = RawMultiData(merged_raws)
-
-        if chunksize == 0:
-            return multi
-
-        # - TODO: proper streaming chunked multi-data iterator; for now single chunk
-        return iter([multi])
+        return batches_per_id, time_idx, dtype_ref
 
     # ------------------------------------------------------------------
     # Arrow merge / chunk helpers
@@ -331,14 +427,23 @@ class MultiReader(IReader):
         """
         if len(batches) == 1:
             return batches[0]
+        return self._merge(batches, time_idx)[0]
 
+    def _merge(
+        self, batches: list[pa.RecordBatch], time_idx: int, hold_open_group: bool = False
+    ) -> tuple[pa.RecordBatch, pa.RecordBatch | None]:
+        """
+        Sort and de-duplicate like ``_merge_batches``, a single batch included. With ``hold_open_group`` and a
+        tolerance, the rows of the last group are returned apart and left out of the merged rows: the next
+        window may still extend that group.
+        """
         # - unify schemas (column union + timestamp precision) before concatenation
         batches, time_idx = self._normalize_batches(batches)
 
         # - pa.Table.from_batches() concatenates multiple RecordBatches into one table
         table = pa.Table.from_batches(batches)
         if table.num_rows == 0:
-            return batches[0]
+            return batches[0], None
 
         time_col_name = table.schema.names[time_idx]
 
@@ -353,13 +458,24 @@ class MultiReader(IReader):
         else:
             keep = self._tolerance_mask(times_np, n)
 
+        held = None
+        if hold_open_group and self._tolerance is not None:
+            kept = np.flatnonzero(keep)
+            # - a group keeps its first row (keep='first') or its last one, right before the next group starts
+            if self._keep == "last":
+                group_start = int(kept[-2]) + 1 if len(kept) > 1 else 0
+            else:
+                group_start = int(kept[-1])
+            held = table.slice(group_start).combine_chunks().to_batches()[0]
+            keep[group_start:] = False
+
         deduped = table.take(pa.array(np.where(keep)[0]))
 
         # - combine_chunks() ensures a single RecordBatch after Arrow slicing
         out = deduped.combine_chunks().to_batches()
         if out:
-            return out[0]
-        return pa.RecordBatch.from_pydict({col: [] for col in table.schema.names}, schema=table.schema)
+            return out[0], held
+        return pa.RecordBatch.from_pydict({col: [] for col in table.schema.names}, schema=table.schema), held
 
     def _exact_mask(self, times_np: np.ndarray, n: int) -> np.ndarray:
         """

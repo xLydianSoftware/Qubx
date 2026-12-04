@@ -666,3 +666,74 @@ class TestMultiReaderSchemaUnion:
         mr.read("BTCUSDT", DataType.OHLC["1d"])
         assert len(warnings) == 2
         assert "Can't find table" in warnings[0]
+
+
+class TestMultiReaderWindowedRead:
+    """
+    A chunked read of a name(interval) type is merged window by window; the rows must be those of the one-shot merge.
+    """
+
+    _HOURS = [f"2024-01-01 {h:02d}:00" for h in range(12)]
+
+    @staticmethod
+    def _source(raws: list[RawData]) -> IReader:
+        """
+        Mock reader serving `raws` cut to [start, stop), as a storage reader does.
+        """
+
+        def read(data_id, dtype, start=None, stop=None, chunksize=0, **kwargs):
+            ids = data_id if isinstance(data_id, list) else [data_id]
+            out = []
+            for raw in raws:
+                t = raw.data.column("timestamp").to_numpy()
+                sel = raw.data.filter(pa.array((t >= np.datetime64(start)) & (t < np.datetime64(stop))))
+                if raw.data_id in ids and sel.num_rows:
+                    out.append(RawData.from_record_batch(raw.data_id, raw.dtype, sel))
+            if isinstance(data_id, str):
+                return out[0] if out else None
+            return RawMultiData(out)
+
+        reader = MagicMock(spec=IReader)
+        reader.read.side_effect = read
+        return reader
+
+    def _readers(self) -> list[IReader]:
+        # - first source: BTC and ETH, with a BTC row 10 s before the 03:00 window boundary
+        first = [
+            _bars("BTCUSDT", sorted(self._HOURS + ["2024-01-01 02:59:50"]), [float(i) for i in range(13)]),
+            _bars("ETHUSDT", self._HOURS, [100.0 + i for i in range(12)]),
+        ]
+        # - second source: BTC from 01:00 with a row 10 s after the boundary, and SOL that only it has
+        second = [
+            _bars(
+                "BTCUSDT",
+                sorted(self._HOURS[1:] + ["2024-01-01 03:00:10"]),
+                [1000.0 + i for i in range(12)],
+                quote_volume=pa.array([float(i) for i in range(12)]),
+            ),
+            _bars("SOLUSDT", self._HOURS, [500.0 + i for i in range(12)], quote_volume=pa.array([1.0] * 12)),
+        ]
+        return [self._source(first), self._source(second)]
+
+    @staticmethod
+    def _rows(raws, data_id: str) -> list[dict]:
+        return [row for raw in raws if raw.data_id == data_id for row in raw.data.to_pylist()]
+
+    @pytest.mark.parametrize("tolerance, keep", [(None, "last"), ("30s", "last"), ("30s", "first")])
+    @pytest.mark.parametrize("data_id", [["BTCUSDT", "ETHUSDT", "SOLUSDT"], "BTCUSDT"])
+    def test_chunked_read_matches_one_shot_merge(self, data_id, tolerance, keep):
+        sources = self._readers()
+        reader = MultiReader(sources, tolerance=tolerance, keep=keep)
+        start, stop = "2024-01-01 00:00", "2024-01-01 12:00"
+
+        chunks = list(reader.read(data_id, "ohlc(1h)", start, stop, chunksize=3))
+        # - every source is read one window of 3 hours at a time
+        for source in sources:
+            spans = [pd.Timestamp(c.args[3]) - pd.Timestamp(c.args[2]) for c in source.read.call_args_list]
+            assert spans == [pd.Timedelta("3h")] * 4
+
+        whole = reader.read(data_id, "ohlc(1h)", start, stop)
+        if isinstance(data_id, str):
+            whole, chunks = [whole], [[c] for c in chunks]
+        for did in [data_id] if isinstance(data_id, str) else data_id:
+            assert self._rows((r for c in chunks for r in c), did) == self._rows(whole, did)

@@ -67,7 +67,7 @@ class TimeGuardedReader(IReader):
 
         Priority:
           1. Explicit ``timeframe`` keyword argument
-          2. Timeframe parsed from dtype via ``DataType.from_str`` (e.g. "ohlc(1d)" → "1d")
+          2. Interval parsed from dtype via ``DataType.parse_str`` (e.g. "ohlc(1d)" → 1d), for any name(interval) type
 
         Returns None when no timeframe can be determined.
         """
@@ -79,13 +79,7 @@ class TimeGuardedReader(IReader):
                 return None
 
         if isinstance(dtype, str):
-            try:
-                _, params = DataType.from_str(dtype)
-                tf_str = params.get("timeframe")
-                if tf_str:
-                    return to_timedelta(tf_str)
-            except Exception:
-                pass
+            return DataType.parse_str(dtype)[1]
 
         return None
 

@@ -22,7 +22,8 @@ class FakePGC:
         self.manifest_rows = list(manifest_rows)
         self.queries: list[str] = []
 
-    def _symbol_filter(self, ql: str) -> set[str] | None:
+    @staticmethod
+    def _symbol_filter(ql: str) -> set[str] | None:
         m = re.search(r"symbol\s*(?:=\s*'([^']+)'|in \(([^)]*)\))", ql)
         if m is None:
             return None
@@ -281,3 +282,64 @@ class TestBarTableSelection:
         data_q = [q for q in pgc.queries if "limit 0" not in q.lower()]
         assert len(data_q) == 1 and 'from "binance.umswap.candles_1h"' in data_q[0]
         assert "SAMPLE by 1h" in data_q[0]
+
+
+class _IntervalTablePGC:
+    """
+    Answers SELECT * on one table of 1-minute rows, honoring the timestamp bounds and the symbol filter.
+    """
+
+    def __init__(self, table: str, rows: list[tuple]):
+        self.table = table
+        self.rows = rows
+        self.queries: list[str] = []
+
+    def execute(self, query: str):
+        self.queries.append(query)
+        assert f'from "{self.table}"' in query.lower(), query
+        lo = re.search(r"timestamp >= '([^']+)'", query)
+        hi = re.search(r"timestamp < '([^']+)'", query)
+        wanted = FakePGC._symbol_filter(query.lower())
+        rows = [
+            list(r)
+            for r in self.rows
+            if (lo is None or r[0] >= pd.Timestamp(lo.group(1)))
+            and (hi is None or r[0] < pd.Timestamp(hi.group(1)))
+            and (wanted is None or r[1] in wanted)
+        ]
+        return ["timestamp", "symbol", "value"], rows
+
+
+class TestChunkedReadOfIntervalType:
+    _TABLE = "binance.umswap.basis_1m"
+
+    def _reader(self) -> QuestDBReader:
+        times = pd.date_range("2024-01-01", "2024-01-04", freq="1min", inclusive="left")
+        rows = [(t, s, float(i)) for i, t in enumerate(times) for s in ("BTCUSDT", "ETHUSDT")]
+        return QuestDBReader(
+            "BINANCE.UM",
+            "SWAP",
+            [xLTableMetaInfo.decode_table_metadata(self._TABLE)],  # type: ignore[list-item]
+            _IntervalTablePGC(self._TABLE, rows),
+            synthetic_ohlc_timeframes_types=False,
+            min_symbols_for_all_data_request=50,
+            symbols_by_table={self._TABLE: {"BTCUSDT", "ETHUSDT"}},
+            manifest_manager=None,
+            lookup_refresh_interval=timedelta(days=365),
+        )
+
+    @staticmethod
+    def _rows(raws) -> list[tuple]:
+        return sorted((raw.data_id, *row.values()) for raw in raws for row in raw.data.to_pylist())
+
+    def test_chunked_read_is_cut_by_the_interval_and_returns_the_same_rows(self):
+        reader = self._reader()
+        ids, start, stop = ["BTCUSDT", "ETHUSDT"], "2024-01-01", "2024-01-04"
+
+        whole = self._rows(reader.read(ids, "basis(1min)", start, stop))
+        chunks = list(reader.read(ids, "basis(1min)", start, stop, chunksize=1000))
+
+        # - 4320 minutes in windows of 1000 minutes, the short tail merged into the last one
+        assert len(chunks) == 4
+        assert len(whole) == 2 * 4320
+        assert self._rows(raw for chunk in chunks for raw in chunk) == whole
