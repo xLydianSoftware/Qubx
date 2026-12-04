@@ -9,12 +9,15 @@ preventing look-ahead bias in simulation. Tests cover:
 - Out-of-range reads return empty data
 """
 
+from unittest.mock import create_autospec
+
 import numpy as np
 import pandas as pd
 
 from qubx.core.basics import ITimeProvider
 from qubx.data.guards import TimeGuardedReader, TimeGuardedStorage
 from qubx.data.registry import StorageRegistry
+from qubx.data.storage import IReader
 from qubx.data.storages.handy import HandyStorage, Transformable
 
 
@@ -177,6 +180,18 @@ class TestTimeGuardedReader:
 
         # - exclusive stop: last bar at 2024-01-04 (timestamp < 2024-01-05)
         assert df.index[-1] == pd.Timestamp("2024-01-04")
+
+    def test_unknown_interval_type_floored_to_its_interval(self):
+        """
+        A name(interval) type from_str does not know is floored to its interval like ohlc: at 12:30 the inner
+        read stops at 12:00.
+        """
+        inner = create_autospec(IReader, instance=True)
+        reader = TimeGuardedReader(inner, FixedTimeProvider("2024-01-01T12:30:00"))
+
+        reader.read("BTCUSDT", "basis(1h)", start="2024-01-01", stop="2024-01-05")
+
+        assert pd.Timestamp(inner.read.call_args.kwargs["stop"]) == pd.Timestamp("2024-01-01 12:00")
 
     def test_trade_clamped_to_sim_time(self):
         """
