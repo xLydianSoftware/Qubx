@@ -79,7 +79,7 @@ curl -X POST http://localhost:8080/actions/get_top_instruments \
 ```
 
 !!! note
-    `get_top_instruments` requires auxiliary storage configured (e.g., `aux: storage: "qdb::quantlab"`). Turnover and funding use the exchange aux reader; market cap uses `COINGECKO:FUNDAMENTAL`.
+    `get_top_instruments` requires auxiliary storage configured (e.g., `aux: storage: "qdb::localhost"`). Turnover and funding use the exchange aux reader; market cap uses `COINGECKO:FUNDAMENTAL`.
 
 ### Universe
 

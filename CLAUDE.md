@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code when working with the Qubx quantitative trading framework.
 
+## Working here (read first)
+
+- If you work in the maintainers' workspace, its rules apply. Otherwise, open a PR and never merge.
+
 ## Project Overview
 
 Qubx is a quantitative trading framework for backtesting and live trading strategies. Built with Python, it uses uv for dependency management and supports multiple exchanges via CCXT.
