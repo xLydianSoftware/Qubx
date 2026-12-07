@@ -146,18 +146,6 @@ jobs:
           - os: ubuntu-latest
             python: cp313
             platform: manylinux_x86_64
-          - os: macos-latest
-            python: cp312
-            platform: macosx_arm64
-          - os: macos-latest
-            python: cp313
-            platform: macosx_arm64
-          - os: windows-latest
-            python: cp312
-            platform: win_amd64
-          - os: windows-latest
-            python: cp313
-            platform: win_amd64
 
     steps:
       - uses: actions/checkout@v4
