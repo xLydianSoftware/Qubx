@@ -186,7 +186,7 @@ intended book at boot. Its contract:
   letting the resolver drive positions toward a flat-start sim artifact, `HOLD` leaves the
   book alone and lets the first live fit reconcile through the tracker.
 
-Custom resolvers (frab's pair-book resolver, factors' resolver) receive the same
+Custom resolvers registered by a strategy receive the same
 arguments and are unaffected by any of this — they now run at every live boot with no
 empty-guard applied. Before this release, a registered custom resolver was silently
 skipped at boot whenever warmup was disabled (#363); that gap is what this release

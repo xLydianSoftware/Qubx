@@ -48,13 +48,13 @@ For a single run, `qubx simulate <config> --lookup file:<folder>` (also on `qubx
 
 | Setting | Env | Meaning |
 |---|---|---|
-| `url` | `QUBX_INSTRUMENT_LOOKUP__URL` | Service base including its route prefix: `http://control-api.platform.svc/internal/instrument-service` in-cluster, `https://api-dev.xlydian.com/instrument-service` off-cluster |
-| `token` | `QUBX_INSTRUMENT_LOOKUP__TOKEN` | `xl` API token, sent as `Authorization: Bearer …`; not needed in-cluster |
+| `url` | `QUBX_INSTRUMENT_LOOKUP__URL` | Service base including its route prefix, e.g. `https://instruments.example.com/instrument-service` |
+| `token` | `QUBX_INSTRUMENT_LOOKUP__TOKEN` | API token, sent as `Authorization: Bearer …`; not needed in-cluster |
 | `reload_interval` | `QUBX_INSTRUMENT_LOOKUP__RELOAD_INTERVAL` | How often to re-read the snapshot, e.g. `1h`; unset means never |
 | `exchanges` | `QUBX_INSTRUMENT_LOOKUP__EXCHANGES` | Load only these exchanges, e.g. `BINANCE.UM,OKX.F` (or a JSON list); unset loads all |
 
 ```json
-{"instrument_lookup": {"type": "service", "url": "https://api-dev.xlydian.com/instrument-service", "token": "…", "reload_interval": "1h"}}
+{"instrument_lookup": {"type": "service", "url": "https://instruments.example.com/instrument-service", "token": "…", "reload_interval": "1h"}}
 ```
 
 - The lookup reads `GET {url}/snapshot` on startup and builds every instrument from its listing's current version. It tries three times; if all fail, startup fails. There is no fallback to another lookup.
