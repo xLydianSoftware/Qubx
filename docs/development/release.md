@@ -93,8 +93,9 @@ Push to main/dev
 | Platform | Python | Wheel tag |
 |---|---|---|
 | Linux | 3.12, 3.13 | `manylinux_x86_64` |
-| macOS Apple Silicon | 3.12, 3.13 | `macosx_arm64` |
 | Windows | 3.12, 3.13 | `win_amd64` |
+
+Other platforms, macOS included, install from the source distribution, which needs a C compiler.
 
 Docker image is built from source (multi-stage, no PyPI dependency).
 
