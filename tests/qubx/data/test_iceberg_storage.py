@@ -17,6 +17,7 @@ import pytest
 
 pytest.importorskip("pyiceberg")
 
+from pyiceberg.catalog.memory import InMemoryCatalog  # noqa: E402
 from pyiceberg.catalog.sql import SqlCatalog  # noqa: E402
 from pyiceberg.expressions import AlwaysTrue  # noqa: E402
 from pyiceberg.io.pyarrow import PyArrowFile, PyArrowFileIO  # noqa: E402
@@ -282,7 +283,7 @@ def test_get_reader_defers_discovery(lake, monkeypatch):
     assert reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11").data.num_rows == 120
 
 
-def test_discovery_runs_once_and_publishes_resolved_last():
+def test_discovery_runs_once_and_publishes_resolved_last(catalog):
     tables = [
         decode_table(("binance_perp", "bar_stats_1m"), {"dvault.kind": "feature"}),
         decode_table(("binance_perp", "quotes"), {"dvault.kind": "raw"}),
@@ -299,7 +300,7 @@ def test_discovery_runs_once_and_publishes_resolved_last():
         calls.append(reader._resolved)
         return tables
 
-    reader = Spy(None, "BINANCE.UM", "SWAP", source)
+    reader = Spy(catalog, "BINANCE.UM", "SWAP", source)
     assert reader.tables == tables
     assert calls == [None]
     assert published == ["_resolved"]
@@ -1587,6 +1588,41 @@ def test_a_child_forked_while_its_parent_holds_the_lake_locks_reads(lake):
     finally:
         release.set()
         holder.join()
+    assert got == ("ok", 120)
+
+
+def test_a_reader_needs_a_catalog_or_the_files_of_its_storage():
+    with pytest.raises(ValueError, match="needs a catalog or the files"):
+        IcebergLakeReader(None, "BINANCE.UM", "SWAP", [])
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_gets_a_reader_without_a_catalog_and_reads_through_connect(catalog, lake):
+    opened = []
+
+    def connect():
+        opened.append(os.getpid())
+        return SqlCatalog("test", **catalog.properties)
+
+    storage = IcebergLakeStorage.from_catalog(catalog, connect=connect)
+    assert len(storage["BINANCE.UM", "SWAP"].read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")) == 120
+
+    def child():
+        reader = storage["BINANCE.UM", "SWAP"]
+        before_read = len(opened)
+        rows = len(reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12"))
+        return before_read, rows, opened == [os.getpid()]
+
+    assert _in_forked_child(child) == ("ok", (0, 120, True))
+    assert opened == []
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_of_an_in_memory_catalog_reads_through_the_one_it_inherited(tmp_path):
+    memory = InMemoryCatalog("memory", warehouse=f"file://{tmp_path}")
+    _stats_table(memory, "binance_perp", [(DAYS[0], ["BTCUSDT"])])
+    reader = IcebergLakeStorage.from_catalog(memory, connect=lambda: memory)["BINANCE.UM", "SWAP"]
+    got = _in_forked_child(lambda: len(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")))
     assert got == ("ok", 120)
 
 

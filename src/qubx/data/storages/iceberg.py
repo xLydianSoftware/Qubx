@@ -1136,7 +1136,7 @@ class IcebergLakeReader(IReader):
 
     def __init__(
         self,
-        catalog: Catalog,
+        catalog: Catalog | None,
         exchange: str,
         market: str,
         tables: list[LakeTable] | Callable[[], list[LakeTable]],
@@ -1147,7 +1147,12 @@ class IcebergLakeReader(IReader):
         """`tables` enumerates the slice; `names` and `load` let a single request
         resolve from table names and load only what it reads. Without them the
         enumeration stands in for both. `files` holds the loaded tables and the
-        bytes read, shared with the other readers of the same storage."""
+        bytes read, shared with the other readers of the same storage; without
+        it the reader reads through `catalog` alone."""
+        if files is None:
+            if catalog is None:
+                raise ValueError("a lake reader needs a catalog or the files of its storage")
+            files = LakeFiles(catalog)
         self.exchange = exchange
         self.market = market
         self._source = tables
@@ -1156,7 +1161,7 @@ class IcebergLakeReader(IReader):
         self._resolved: list[LakeTable] | None = None
         self._symbols: dict[tuple[str, ...], list[str]] = {}
         self._days: dict[tuple[str, ...], dict[str, tuple[np.datetime64, np.datetime64]]] = {}
-        self._files = files or LakeFiles(catalog)
+        self._files = files
 
     def _table(self, identifier: tuple[str, ...]) -> Table:
         return self._files.table(identifier)
@@ -1591,6 +1596,7 @@ class IcebergLakeStorage(IStorage):
         cls,
         catalog: Catalog,
         *,
+        connect: Callable[[], Catalog] | None = None,
         namespace_prefix: str | None = None,
         file_cache_mb: float = FILE_CACHE_MB,
         disk_cache_mb: float = DISK_CACHE_MB,
@@ -1599,14 +1605,19 @@ class IcebergLakeStorage(IStorage):
         """`namespace_prefix` omitted (`None`) falls back to
         `DVAULT_ICEBERG_NAMESPACE_PREFIX`, same as `__init__`; there is no
         `account` here, so `~/.qubx/config.json`'s per-account prefix does not
-        apply. An explicit value -- including `""` -- always wins. A forked
-        child opens a catalog of its own, of `catalog`'s class, name and
-        properties."""
+        apply. An explicit value -- including `""` -- always wins.
+
+        `connect` opens the catalog a forked child reads through. By default
+        it is a new catalog of `catalog`'s class, name and properties, which
+        loses any state kept outside the properties: the tables of an
+        in-memory catalog are not in the child's. Such a catalog holds no
+        connection, so `connect=lambda: catalog` lets the child read through
+        the one it inherited."""
         instance = cls.__new__(cls)
         prefix = namespace_prefix if namespace_prefix is not None else _namespace_prefix_from_env()
         instance._setup(
             catalog,
-            connect=None,
+            connect=connect,
             namespace_prefix=prefix,
             file_cache_mb=file_cache_mb,
             disk_cache_mb=disk_cache_mb,
@@ -1675,7 +1686,7 @@ class IcebergLakeStorage(IStorage):
         reader's first request."""
         name, kind = exchange.upper(), market.upper()
         return IcebergLakeReader(
-            self._files.catalog,
+            None,
             name,
             kind,
             partial(self._tables_for, exchange, market),
