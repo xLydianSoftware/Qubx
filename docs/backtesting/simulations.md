@@ -16,7 +16,7 @@ parameters:            # what startegy parameters to use in this run
   parameter1: 123
 
 data:                  # what data should be used for simulation
-  ohlc(4h): (use_as_aux_loader:=loader("BINANCE.UM", "4h", source="mqdb::nebula"))
+  ohlc(4h): (use_as_aux_loader:=loader("BINANCE.UM", "4h", source="mqdb::localhost"))
 
 simulation:
   instruments: ["BINANCE.UM:BTCUSDT"]
@@ -76,7 +76,7 @@ variate:
     parameter2: parameter2 <= 90
 
 data:                  # what data should be used for simulation
-  ohlc(4h): (use_as_aux_loader:=loader("BINANCE.UM", "4h", source="mqdb::nebula"))
+  ohlc(4h): (use_as_aux_loader:=loader("BINANCE.UM", "4h", source="mqdb::localhost"))
 
 simulation:
   instruments: ["BINANCE.UM:BTCUSDT"]

@@ -482,7 +482,7 @@ Sanctioned departures, detailed in the sections above:
 - **`set_instrument_leverage` / `set_margin_mode` delegation**: connector methods exist
   but are unwired from the strategy surface; the AM returns neutral per-instrument
   settings until venue-sourced leverage/margin-mode is held in `AccountState`.
-- **`qubx_lighter` plugin port**: the external plugin targets the removed
+- **Lighter plugin port**: the external Lighter connector plugin targets the removed
   `IBroker`/`IAccountProcessor` registry API and must be ported to
   IConnector + ConnectorRegistry before any Lighter deployment.
 - **Binance `priceMatch` support**: regressed vs main in the IBroker→IConnector cutover.
@@ -547,7 +547,7 @@ where an HL amend ack overwrote `Order.quantity` with a remaining-dialect figure
   cancel is detected and reported as a cancel. No corrupted bookkeeping is possible.
 - **Replacement-dialect venues (HL):** an in-flight fill between reading
   `filled_quantity` and the venue processing the modify oversizes the replacement by that
-  δ. Bounded by one round trip; identical to today's live behavior; quantkit's settle
+  δ. Bounded by one round trip; identical to today's live behavior; a downstream settle
   trim self-corrects the overshoot. Eliminating it needs a framework cancel+replace that
   reads the cancel-ack's final fill before sizing — the PR #367 orchestration this design
   rejects as not worth its complexity.

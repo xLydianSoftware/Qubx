@@ -4,7 +4,7 @@
 
 Need more flexible way for doing this:
 ```python
-s = StorageRegistry.get("qdb::quantlab")
+s = StorageRegistry.get("qdb::localhost")
 r = s["QUBX", "METRICS"]
 
 def metrics_ext(symbols, conditions, resample):
