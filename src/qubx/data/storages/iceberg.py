@@ -29,6 +29,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -116,6 +117,11 @@ class IcebergConfig:
 def build_catalog(cfg: IcebergConfig, name: str = "r2") -> Catalog:
     """R2 vends data-file credentials, so the bearer token is the only credential."""
     return RestCatalog(name, uri=cfg.uri, warehouse=cfg.warehouse, token=cfg.token, **_S3_TIMEOUTS)
+
+
+def _reopened(catalog: Catalog) -> Catalog:
+    """A catalog of `catalog`'s class, name and properties, with connections of its own."""
+    return type(catalog)(catalog.name, **catalog.properties)
 
 
 def resample_minutes(timeframe: str) -> int | None:
@@ -406,10 +412,14 @@ class FileBytesCache:
             self.size = 0
 
 
+# - held across every `_locked` section; a fork waits for it, so no child holds a file lock its parent took
+_FILE_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _locked(path: str) -> Iterator[None]:
     """An exclusive lock on the file at `path`, across processes and threads."""
-    with open(path, "a+b") as f:
+    with _FILE_LOCK, open(path, "a+b") as f:
         if os.name == "nt":
             import msvcrt
 
@@ -423,7 +433,7 @@ def _locked(path: str) -> Iterator[None]:
         else:
             import fcntl
 
-            # - released when the file is closed
+            # - held by every process with the file open, released when the last closes it
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
 
@@ -433,12 +443,14 @@ class DiskCache:
     Parts of lake files (column chunks, footers, whole manifests) on local disk, by file location and part name.
     Past `max_bytes` the least recently read are deleted, down to `EVICT_TO` of it; a read stamps a part's mtime.
     Processes share a directory through its size file, which every write updates under a file lock; an eviction
-    recounts the store from disk. A lake file is never rewritten in place, so a stored part stays valid.
+    recounts the store from disk. A lake file is never rewritten in place, so a stored part stays valid. A part is
+    synced before it is named and ends with its length, so one cut short by a crash is found on read and deleted.
     """
 
     EVICT_TO = 0.8
     SIZE_FILE = ".size"
     LOCK_FILE = ".lock"
+    TRAILER = 8
 
     def __init__(self, root: str, max_bytes: int) -> None:
         self.root = os.path.expanduser(root)
@@ -461,15 +473,20 @@ class DiskCache:
                     continue
                 yield path, stat.st_size, stat.st_mtime
 
-    def get(self, location: str, part: str) -> bytes | None:
+    def get(self, location: str, part: str) -> pa.Buffer | None:
         path = self._path(location, part)
         try:
             with open(path, "rb") as f:
                 data = f.read()
         except FileNotFoundError:
             return None
+        size = len(data) - self.TRAILER
+        if size < 0 or int.from_bytes(data[size:], "little") != size:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+            return None
         self.touch(location, part)
-        return data
+        return pa.py_buffer(memoryview(data)[:size])
 
     def touch(self, location: str, part: str) -> None:
         """Stamp a part as read now."""
@@ -478,20 +495,24 @@ class DiskCache:
 
     def put(self, location: str, part: str, data: pa.Buffer) -> None:
         path = self._path(location, part)
-        if data.size > self.max_bytes or os.path.exists(path):
+        stored = data.size + self.TRAILER
+        if stored > self.max_bytes or os.path.exists(path):
             return
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp, "wb") as f:
                 f.write(data)
+                f.write(data.size.to_bytes(self.TRAILER, "little"))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
         except FileNotFoundError:
             # - an eviction removed the part's folder or its half-written file
             return
         with _locked(os.path.join(self.root, self.LOCK_FILE)):
             size = self._stored_size()
-            size = sum(f[1] for f in self._walk()) if size is None else size + data.size
+            size = sum(f[1] for f in self._walk()) if size is None else size + stored
             if size > self.max_bytes:
                 size = self._evict()
             with open(os.path.join(self.root, self.SIZE_FILE), "w") as f:
@@ -555,7 +576,8 @@ class _CachedInputFile(InputFile):
 class _LakeIO(FileIO):
     """
     A loaded table's FileIO: manifests (`.avro`) are read whole through the storage's caches, data files by byte
-    range on handles kept open, so a file is opened once.
+    range on handles kept open, so a file is opened once. A forked child reads through a client and handles of its
+    own.
     """
 
     HANDLES_KEPT = 256
@@ -565,6 +587,13 @@ class _LakeIO(FileIO):
         self._inner = inner
         self._files = files
         self._handles: OrderedDict[str, InputStream] = OrderedDict()
+        self._lock = threading.Lock()
+        _FORK_AWARE.add(self)
+
+    def _after_fork(self) -> None:
+        _INHERITED.append((self._inner, self._handles))
+        self._inner = type(self._inner)(self._inner.properties)
+        self._handles = OrderedDict()
         self._lock = threading.Lock()
 
     def new_input(self, location: str) -> InputFile:
@@ -598,17 +627,28 @@ class _LakeIO(FileIO):
 
 _POOLS: dict[str, ThreadPoolExecutor] = {}
 _POOLS_LOCK = threading.Lock()
+# - this process's lake objects that hold clients, handles or locks, each with an `_after_fork()`
+_FORK_AWARE = weakref.WeakSet()
+# - what a forked child took over from its parent: never used, and never freed, since freeing a client closes
+# - connections the parent still reads on
+_INHERITED: list[object] = []
 
 
-def _forget_pools() -> None:
-    """A forked child has none of its parent's threads: its pools start empty."""
+def _after_fork_in_child() -> None:
+    """A forked child has none of its parent's threads and shares its sockets: its pools start empty, and every lake
+    object sets its parent's clients, handles and locks aside for its own."""
     global _POOLS_LOCK
+    _FILE_LOCK.release()
     _POOLS.clear()
     _POOLS_LOCK = threading.Lock()
+    for o in list(_FORK_AWARE):
+        o._after_fork()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_pools)
+    os.register_at_fork(
+        before=_FILE_LOCK.acquire, after_in_parent=_FILE_LOCK.release, after_in_child=_after_fork_in_child
+    )
 
 
 def _pool(name: str) -> ThreadPoolExecutor:
@@ -788,13 +828,13 @@ def _merged(ranges: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
 
 class _SparseFile:
     """A read-only file over the fetched byte ranges of a lake file. Arrow reads a column chunk in one read, so a
-    footer-planned read stays inside them; a read outside them is fetched, and counted as stray."""
+    footer-planned read stays inside them; a read outside them is an error."""
 
-    def __init__(self, size: int, segments: dict[int, pa.Buffer], fetch: Callable[[int, int], pa.Buffer]) -> None:
+    def __init__(self, location: str, size: int, segments: dict[int, pa.Buffer]) -> None:
+        self._location = location
         self._size = size
         self._starts = sorted(segments)
         self._segments = segments
-        self._fetch = fetch
         self._pos = 0
         self.closed = False
 
@@ -820,7 +860,7 @@ class _SparseFile:
             segment = self._segments[start]
             if pos + n <= start + segment.size:
                 return segment.slice(pos - start, n)
-        return self._fetch(pos, n)
+        raise OSError(f"{self._location}: a read of {n} bytes at {pos} is outside the column chunks its footer names")
 
     def close(self) -> None:
         self.closed = True
@@ -855,8 +895,8 @@ class LakeFiles:
     """
     What the readers of one storage share: the loaded tables, the live data files of each table snapshot (decoded
     from its manifests once), Parquet footers, and the bytes read from the lake, kept in memory and, with a disk
-    cache, on local disk. `requests` and `fetched` count what was read from the lake itself, `strays` the reads a
-    footer did not plan.
+    cache, on local disk. `requests` and `fetched` count what was read from the lake itself. A forked child keeps
+    only the disk cache: it opens its own catalog and tables, and starts with empty memory caches and new locks.
     """
 
     # - a loaded table is reused this long, then loaded again so a long-lived reader sees new snapshots. Each load
@@ -866,18 +906,42 @@ class LakeFiles:
     FOOTERS_KEPT = 256
 
     def __init__(
-        self, catalog: Catalog, memory_bytes: int = int(FILE_CACHE_MB * 2**20), disk: DiskCache | None = None
+        self,
+        catalog: Catalog,
+        memory_bytes: int = int(FILE_CACHE_MB * 2**20),
+        disk: DiskCache | None = None,
+        connect: Callable[[], Catalog] | None = None,
     ) -> None:
-        self._catalog = catalog
+        """`connect` opens the catalog of a forked child; by default one of `catalog`'s class, name and
+        properties."""
+        self._catalog: Catalog | None = catalog
+        self._connect = connect or partial(_reopened, catalog)
         self.memory = FileBytesCache(memory_bytes) if memory_bytes > 0 else None
         self.disk = disk
         self.requests = 0
         self.fetched = 0
-        self.strays = 0
         self._tables: dict[tuple[str, ...], tuple[Table, float]] = {}
         self._entries: dict[tuple[str, ...], tuple[int, list[_FileEntry]]] = {}
         self._footers: OrderedDict[str, pq.FileMetaData] = OrderedDict()
         self._lock = threading.Lock()
+        _FORK_AWARE.add(self)
+
+    def _after_fork(self) -> None:
+        _INHERITED.append((self._catalog, self._tables))
+        self._catalog = None
+        self._tables = {}
+        self._entries = {}
+        self._footers = OrderedDict()
+        self.memory = FileBytesCache(self.memory.max_bytes) if self.memory is not None else None
+        self._lock = threading.Lock()
+
+    @property
+    def catalog(self) -> Catalog:
+        """This process's catalog."""
+        with self._lock:
+            if self._catalog is None:
+                self._catalog = self._connect()
+            return self._catalog
 
     def table(self, identifier: tuple[str, ...]) -> Table:
         now = time.monotonic()
@@ -885,7 +949,7 @@ class LakeFiles:
             hit = self._tables.get(identifier)
         if hit is not None and now - hit[1] < self.TABLE_TTL_SECONDS:
             return hit[0]
-        table = self._catalog.load_table(identifier)
+        table = self.catalog.load_table(identifier)
         table.io = _LakeIO(table.io, self)
         with self._lock:
             self._tables[identifier] = (table, now)
@@ -902,9 +966,8 @@ class LakeFiles:
             if self.disk is not None:
                 self.disk.touch(location, part)
             return hit
-        if self.disk is None or (stored := self.disk.get(location, part)) is None:
+        if self.disk is None or (data := self.disk.get(location, part)) is None:
             return None
-        data = pa.py_buffer(stored)
         if self.memory is not None:
             self.memory.put(key, data)
         return data
@@ -1009,11 +1072,6 @@ class LakeFiles:
         list(_pool("io").map(fetch, _merged(sorted(missing))))
         return have
 
-    def _stray(self, io: _LakeIO, location: str, offset: int, length: int) -> pa.Buffer:
-        with self._lock:
-            self.strays += 1
-        return io.read_range(location, offset, length)
-
     def _groups(
         self, io: _LakeIO, entry: _FileEntry, plan: _Plan
     ) -> tuple[pq.FileMetaData, pa.Buffer | None, _FileColumns, list[int]]:
@@ -1038,7 +1096,7 @@ class LakeFiles:
             return plan.schema.empty_table()
         location, size = entry.data_file.file_path, entry.data_file.file_size_in_bytes
         wanted = [_chunk_range(metadata.row_group(g).column(c)) for g in groups for c in columns.leaves]
-        sparse = _SparseFile(size, self.chunks(io, location, size, wanted, last), partial(self._stray, io, location))
+        sparse = _SparseFile(location, size, self.chunks(io, location, size, wanted, last))
         data = pq.ParquetFile(sparse, metadata=metadata, pre_buffer=False).read_row_groups(
             groups, columns=list(columns.names.values()), use_threads=False
         )
@@ -1091,7 +1149,7 @@ class IcebergLakeReader(IReader):
 
     def __init__(
         self,
-        catalog: Catalog,
+        catalog: Catalog | None,
         exchange: str,
         market: str,
         tables: list[LakeTable] | Callable[[], list[LakeTable]],
@@ -1102,17 +1160,21 @@ class IcebergLakeReader(IReader):
         """`tables` enumerates the slice; `names` and `load` let a single request
         resolve from table names and load only what it reads. Without them the
         enumeration stands in for both. `files` holds the loaded tables and the
-        bytes read, shared with the other readers of the same storage."""
+        bytes read, shared with the other readers of the same storage; without
+        it the reader reads through `catalog` alone."""
+        if files is None:
+            if catalog is None:
+                raise ValueError("a lake reader needs a catalog or the files of its storage")
+            files = LakeFiles(catalog)
         self.exchange = exchange
         self.market = market
-        self._catalog = catalog
         self._source = tables
         self._names = names or (lambda: [t.identifier for t in self.tables])
         self._load = load or (lambda identifier: {t.identifier: t for t in self.tables}.get(identifier))
         self._resolved: list[LakeTable] | None = None
         self._symbols: dict[tuple[str, ...], list[str]] = {}
         self._days: dict[tuple[str, ...], dict[str, tuple[np.datetime64, np.datetime64]]] = {}
-        self._files = files or LakeFiles(catalog)
+        self._files = files
 
     def _table(self, identifier: tuple[str, ...]) -> Table:
         return self._files.table(identifier)
@@ -1628,9 +1690,10 @@ class IcebergLakeStorage(IStorage):
         caps those kept on disk under `disk_cache_dir` (default `~/.qubx/data/cached/iceberg`), which processes
         can share; past it the least recently read are deleted. 0 turns either cache off."""
         prefix = _resolve_namespace_prefix(account, namespace_prefix)
-        catalog = build_catalog(_resolve_config(account, uri, warehouse, token), name=account)
+        connect = partial(build_catalog, _resolve_config(account, uri, warehouse, token), name=account)
         self._setup(
-            catalog,
+            connect(),
+            connect=connect,
             namespace_prefix=prefix,
             file_cache_mb=file_cache_mb,
             disk_cache_mb=disk_cache_mb,
@@ -1642,6 +1705,7 @@ class IcebergLakeStorage(IStorage):
         cls,
         catalog: Catalog,
         *,
+        connect: Callable[[], Catalog] | None = None,
         namespace_prefix: str | None = None,
         file_cache_mb: float = FILE_CACHE_MB,
         disk_cache_mb: float = DISK_CACHE_MB,
@@ -1650,11 +1714,19 @@ class IcebergLakeStorage(IStorage):
         """`namespace_prefix` omitted (`None`) falls back to
         `DVAULT_ICEBERG_NAMESPACE_PREFIX`, same as `__init__`; there is no
         `account` here, so `~/.qubx/config.json`'s per-account prefix does not
-        apply. An explicit value -- including `""` -- always wins."""
+        apply. An explicit value -- including `""` -- always wins.
+
+        `connect` opens the catalog a forked child reads through. By default
+        it is a new catalog of `catalog`'s class, name and properties, which
+        loses any state kept outside the properties: the tables of an
+        in-memory catalog are not in the child's. Such a catalog holds no
+        connection, so `connect=lambda: catalog` lets the child read through
+        the one it inherited."""
         instance = cls.__new__(cls)
         prefix = namespace_prefix if namespace_prefix is not None else _namespace_prefix_from_env()
         instance._setup(
             catalog,
+            connect=connect,
             namespace_prefix=prefix,
             file_cache_mb=file_cache_mb,
             disk_cache_mb=disk_cache_mb,
@@ -1666,21 +1738,26 @@ class IcebergLakeStorage(IStorage):
         self,
         catalog: Catalog,
         *,
+        connect: Callable[[], Catalog] | None,
         namespace_prefix: str,
         file_cache_mb: float,
         disk_cache_mb: float,
         disk_cache_dir: str | None,
     ) -> None:
-        self._catalog = catalog
         disk = None
         if disk_cache_mb > 0:
             disk = DiskCache(disk_cache_dir or get_local_data_cache_folder("iceberg"), int(disk_cache_mb * 2**20))
-        self._files = LakeFiles(catalog, int(file_cache_mb * 2**20), disk)
+        self._files = LakeFiles(catalog, int(file_cache_mb * 2**20), disk, connect)
         self._namespace_prefix = namespace_prefix
         self._namespaces: dict[tuple[str, str], str] | None = None
         self._names: dict[str, list[tuple[str, ...]]] = {}
         self._tables: dict[str, list[LakeTable]] = {}
         self._decoded: dict[tuple[str, ...], LakeTable | None] = {}
+        self._lock = threading.Lock()
+        self._table_lock = threading.Lock()
+        _FORK_AWARE.add(self)
+
+    def _after_fork(self) -> None:
         self._lock = threading.Lock()
         self._table_lock = threading.Lock()
 
@@ -1689,7 +1766,7 @@ class IcebergLakeStorage(IStorage):
         namespaces = self._namespaces
         if namespaces is None:
             namespaces = {}
-            for identifier in self._catalog.list_namespaces():
+            for identifier in self._files.catalog.list_namespaces():
                 if len(identifier) != 1 or not is_lake_namespace(identifier[0], prefix=self._namespace_prefix):
                     continue
                 namespace = identifier[0]
@@ -1718,7 +1795,7 @@ class IcebergLakeStorage(IStorage):
         reader's first request."""
         name, kind = exchange.upper(), market.upper()
         return IcebergLakeReader(
-            self._catalog,
+            None,
             name,
             kind,
             partial(self._tables_for, exchange, market),
@@ -1761,7 +1838,7 @@ class IcebergLakeStorage(IStorage):
         """Listed on first use and refilled on a miss: a concurrent `close()` may clear the cache."""
         names = self._names.get(namespace)
         if names is None:
-            names = self._names[namespace] = [tuple(t) for t in self._catalog.list_tables(namespace)]
+            names = self._names[namespace] = [tuple(t) for t in self._files.catalog.list_tables(namespace)]
         return names
 
     def _table_names(self, exchange: str, market: str) -> list[tuple[str, ...]]:
