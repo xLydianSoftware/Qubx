@@ -1447,13 +1447,32 @@ class IcebergLakeReader(IReader):
         timeframe = resample or table.timeframe or ""
         if not timeframe:
             return self._stream(table, dtype, data_id, symbols, start_ts, stop_ts, chunksize, columns)
-        if resample and resample in table.rollups:
-            source = resample
-        else:
-            source = self._rollup_for(table, resample, columns) or table.timeframe or timeframe
+        windows = []
+        if start_ts is not None and stop_ts is not None:
+            for low, high, source in self._sources(table, resample, columns, start_ts, stop_ts):
+                windows += bar_windows(low, high, source, timeframe, chunksize)
         # - an open-ended range has no windows to cut: read it as one block
-        windows = bar_windows(start_ts, stop_ts, source, timeframe, chunksize) or [(start_ts, stop_ts)]
+        windows = windows or [(start_ts, stop_ts)]
         return (self._block(table, resample, dtype, data_id, symbols, w0, w1, columns) for w0, w1 in windows)
+
+    def _sources(
+        self, table: LakeTable, resample: str | None, columns: list[str] | None, start: pd.Timestamp, stop: pd.Timestamp
+    ) -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
+        """[start, stop) in consecutive parts, each with the timeframe of the table its rows are read from: a rollup
+        a resample composes from over the bars inside the rollup's span, the table's own elsewhere. Parts meet on the
+        bar grid."""
+        own = table.timeframe or resample or ""
+        if resample and resample in table.rollups:
+            return [(start, stop, resample)]
+        via = self._rollup_for(table, resample, columns)
+        span = self._span(table.rollups[via], TIME_COLUMN) if via else None
+        if span is None:
+            return [(start, stop, own)]
+        bar = pd.Timedelta(resample)
+        first = min(max(pd.Timestamp(span[0]).ceil(bar), start), stop)
+        end = max(min((pd.Timestamp(span[1]) + pd.Timedelta(via)).floor(bar), stop), first)
+        parts = [(start, first, own), (first, end, via), (end, stop, own)]
+        return [p for p in parts if p[0] < p[1]]
 
     def time_span(self, dtype: DataType | str) -> tuple[np.datetime64, np.datetime64]:
         """First and last stamp, across all symbols, of the table that answers `dtype` (the base table of a

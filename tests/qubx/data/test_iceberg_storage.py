@@ -1644,13 +1644,19 @@ def _lake_candles(catalog, minutes: pa.Table, rolled_from: pa.Table | None = Non
         rollup.append(aggregate(source, LAKE_CANDLE_AGGS, "1h").cast(LAKE_CANDLES_SCHEMA))
 
 
+def _between(minutes: pa.Table, start, stop) -> pa.Table:
+    t = minutes.column("timestamp")
+    return minutes.filter(
+        pc.and_(
+            pc.greater_equal(t, pa.scalar(pd.Timestamp(start), t.type)),
+            pc.less(t, pa.scalar(pd.Timestamp(stop), t.type)),
+        )
+    )
+
+
 def _minute_resample(minutes: pa.Table, start, stop, timeframe: str, columns: list[str]) -> pa.Table:
     """The bars of [start, stop) resampled from the minutes alone."""
-    t = minutes.column("timestamp")
-    inside = pc.and_(
-        pc.greater_equal(t, pa.scalar(pd.Timestamp(start), t.type)), pc.less(t, pa.scalar(pd.Timestamp(stop), t.type))
-    )
-    rows = minutes.filter(inside).select(["timestamp", "symbol", *columns])
+    rows = _between(minutes, start, stop).select(["timestamp", "symbol", *columns])
     return aggregate(rows, {c: LAKE_CANDLE_AGGS[c] for c in columns}, timeframe)
 
 
@@ -1795,12 +1801,7 @@ def test_a_resampled_ohlc_read_naming_vwap_reads_the_minutes_alone(catalog, hour
 def test_a_resample_reads_the_minutes_outside_the_rollups_span(catalog, monkeypatch):
     """The rollup holds only the middle day: the first and the last day come from the minutes."""
     minutes = _minute_candles(THREE, *THREE_DAYS, seed=2)
-    t = minutes.column("timestamp")
-    middle = pc.and_(
-        pc.greater_equal(t, pa.scalar(pd.Timestamp("2026-08-11"), t.type)),
-        pc.less(t, pa.scalar(pd.Timestamp("2026-08-12"), t.type)),
-    )
-    _lake_candles(catalog, minutes, rolled_from=minutes.filter(middle))
+    _lake_candles(catalog, minutes, rolled_from=_between(minutes, "2026-08-11", "2026-08-12"))
     reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
     seen = _read_spy(monkeypatch)
     start, stop = pd.Timestamp("2026-08-10T00:20:05"), pd.Timestamp("2026-08-12T21:10")
@@ -1853,3 +1854,19 @@ def test_a_feature_resample_takes_the_rollup_only_when_every_column_composes(cat
         ("bar_stats_1m", pd.Timestamp("2026-08-10T00:20"), pd.Timestamp("2026-08-10T01:00")),
         ("bar_stats_1m", pd.Timestamp("2026-08-11T01:00"), pd.Timestamp("2026-08-11T01:30")),
     ]
+
+
+@pytest.mark.parametrize("rolled", [None, ("2026-08-11", "2026-08-12"), ("2026-08-10", "2026-08-13")])
+def test_a_chunked_resample_window_holds_chunksize_rows_of_the_table_it_reads(catalog, monkeypatch, rolled):
+    """With no rollup rows, the middle day's or all three days': a window inside the rollup's span holds `chunksize`
+    of its hours, any other `chunksize` minutes."""
+    minutes = _minute_candles(THREE, *THREE_DAYS, seed=4)
+    _lake_candles(catalog, minutes, rolled_from=_between(minutes, *rolled) if rolled else minutes.slice(0, 0))
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-10T00:20:05"), pd.Timestamp("2026-08-12T21:10")
+    chunks = list(reader.read([], "ohlc(4h)", start, stop, chunksize=480))
+    _assert_bars_equal(_by_symbol(chunks), _minute_resample(minutes, start, stop, "4h", COMPOSED_COLUMNS))
+    longest = {"candles_1m": pd.Timedelta(minutes=480), "candles_1h": pd.Timedelta(hours=480)}
+    assert all(high - low <= longest[name] for name, low, high in seen), seen
+    assert ("candles_1h" in {name for name, _, _ in seen}) == (rolled is not None)
