@@ -495,6 +495,8 @@ STATS = ReadStats()
 
 # - aggregations whose result over an interval equals the same aggregation over its sub-intervals' results
 COMPOSABLE_AGGS = frozenset({"sum", "min", "max", "first", "last"})
+# - default cap of a storage's on-disk chunk cache
+DISK_CACHE_MB = 4096.0
 # - a Parquet footer of a lake file is tens of KB; one request of this size reads it with its length
 FOOTER_READ_BYTES = 256 * 1024
 # - column chunks closer than this are fetched in one request; a request is cut at RANGE_MAX_BYTES
@@ -503,30 +505,74 @@ RANGE_MAX_BYTES = 16 * 2**20
 
 
 class DiskChunkStore:
-    """Byte ranges of lake files kept on local disk across processes, by file location and offset. A lake file is
-    never rewritten in place, so a stored range stays valid for as long as its location exists."""
+    """Byte ranges of lake files kept on local disk across processes, by file location and offset, at most
+    `max_bytes` of them: past that the least recently read are deleted. A lake file is never rewritten in place,
+    so a stored range stays valid; the ranges of a file the lake has replaced are simply never read again and
+    age out. A read stamps the range's mtime, which is what "recently read" is measured by."""
 
-    def __init__(self, root: str) -> None:
+    # - an eviction brings the store down to this share of `max_bytes`, so it does not run on every write
+    EVICT_TO = 0.8
+
+    def __init__(self, root: str, max_bytes: int) -> None:
         self._root = root
+        self.max_bytes = max_bytes
+        self.evicted = 0
+        self._lock = threading.Lock()
+        self._size = sum(size for _, size, _ in self._walk())
+
+    def _walk(self) -> Iterator[tuple[str, int, float]]:
+        for folder, _, names in os.walk(self._root):
+            for name in names:
+                path = os.path.join(folder, name)
+                try:
+                    stat = os.stat(path)
+                except FileNotFoundError:
+                    continue
+                yield path, stat.st_size, stat.st_mtime
 
     def _path(self, location: str, name: str) -> str:
         digest = hashlib.sha1(location.encode()).hexdigest()
         return os.path.join(self._root, digest[:2], digest, name)
 
     def get(self, location: str, name: str) -> bytes | None:
+        path = self._path(location, name)
         try:
-            with open(self._path(location, name), "rb") as f:
-                return f.read()
+            with open(path, "rb") as f:
+                data = f.read()
+            os.utime(path)
         except FileNotFoundError:
             return None
+        return data
 
     def put(self, location: str, name: str, data: bytes) -> None:
+        if len(data) > self.max_bytes:
+            return
         path = self._path(location, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, path)
+        with self._lock:
+            self._size += len(data)
+            if self._size > self.max_bytes:
+                self._evict()
+
+    def _evict(self) -> None:
+        """Delete the least recently read ranges. The walk also recounts the store, which other processes
+        write to and evict from."""
+        files = sorted(self._walk(), key=lambda f: f[2])
+        size = sum(f[1] for f in files)
+        for path, file_size, _ in files:
+            if size <= self.max_bytes * self.EVICT_TO:
+                break
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                continue
+            size -= file_size
+            self.evicted += 1
+        self._size = size
 
 
 class _SparseFile:
@@ -585,9 +631,11 @@ class LakeFiles:
     table snapshot (decoded from the manifests once), Parquet footers, and fetched column chunks in memory
     and, with `disk_dir`, on disk."""
 
-    def __init__(self, memory: FileBytesCache | None, disk_dir: str | None, fetch_workers: int) -> None:
+    def __init__(
+        self, memory: FileBytesCache | None, disk_dir: str | None, disk_max_bytes: int, fetch_workers: int
+    ) -> None:
         self._memory = memory
-        self._disk = self.disk = DiskChunkStore(disk_dir) if disk_dir else None
+        self._disk = self.disk = DiskChunkStore(disk_dir, disk_max_bytes) if disk_dir else None
         self._entries: dict[tuple[tuple[str, ...], int], list[_FileEntry]] = {}
         self._footers: dict[str, pq.FileMetaData] = {}
         self._handles: dict[tuple[int, str], pa.NativeFile] = {}
@@ -1444,7 +1492,12 @@ class IcebergLakeStorage(IStorage):
         self._file_cache = FileBytesCache(int(file_cache_mb * 2**20)) if file_cache_mb > 0 else None
         self._options = options or ReadOptions()
         self._files = (
-            LakeFiles(self._file_cache, self._options.disk_cache_dir, self._options.fetch_workers)
+            LakeFiles(
+                self._file_cache,
+                self._options.disk_cache_dir,
+                int(self._options.disk_cache_mb * 2**20),
+                self._options.fetch_workers,
+            )
             if self._options.range_reads
             else None
         )
@@ -1605,13 +1658,15 @@ class IcebergLakeStorage(IStorage):
 @dataclass(frozen=True)
 class ReadOptions:
     """How a storage reads data files. `range_reads`: the reader fetches footers and the column chunks of the
-    row groups a read needs, kept in the file cache (and in `disk_cache_dir` across processes), and plans from
+    row groups a read needs, kept in the file cache (and in `disk_cache_dir` across processes, at most
+    `disk_cache_mb`, the least recently read deleted first), and plans from
     manifests decoded once per snapshot. `rollup_resample`: a resample aggregates the coarsest rollup that
     composes, with partial intervals from the base table. `source_windows`: chunk windows are sized by the
     table read, not by the requested timeframe."""
 
     range_reads: bool = False
     disk_cache_dir: str | None = None
+    disk_cache_mb: float = DISK_CACHE_MB
     fetch_workers: int = 16
     rollup_resample: bool = False
     ohlc_drop_averages: bool = False

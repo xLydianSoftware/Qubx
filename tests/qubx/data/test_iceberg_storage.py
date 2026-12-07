@@ -1193,3 +1193,28 @@ def test_source_windows_cut_on_the_bar_grid_and_concatenate_to_the_block(catalog
     joined = pd.concat([c for c in chunks if len(c)])
     assert joined.index.is_unique
     pd.testing.assert_frame_equal(joined, whole)
+
+
+def test_the_disk_cache_stays_under_its_cap_and_drops_the_least_recently_read(tmp_path):
+    from qubx.data.storages.iceberg import DiskChunkStore
+
+    store = DiskChunkStore(str(tmp_path), max_bytes=1000)
+    for i in range(9):
+        store.put("s3://lake/file", f"{i}", bytes(100))
+        os.utime(store._path("s3://lake/file", f"{i}"), (i, i))
+    assert store.get("s3://lake/file", "0") is not None  # read: now the most recent
+    store.put("s3://lake/file", "9", bytes(100))
+    store.put("s3://lake/file", "10", bytes(100))
+    kept = {n for n in map(str, range(11)) if os.path.exists(store._path("s3://lake/file", n))}
+    assert sum(os.path.getsize(store._path("s3://lake/file", n)) for n in kept) <= 1000
+    assert {"0", "9", "10"} <= kept and not {"1", "2"} & kept
+    assert DiskChunkStore(str(tmp_path), max_bytes=1000)._size == 100 * len(kept)
+
+
+def test_a_capped_disk_cache_still_answers_reads(catalog, lake, tmp_path):
+    options = {**RANGE, "disk_cache_dir": str(tmp_path / "chunks"), "disk_cache_mb": 0.002}
+    reader = IcebergLakeStorage.from_catalog(catalog, **options)["BINANCE.UM", "SWAP"]
+    expected = lake["BINANCE.UM", "SWAP"].read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd()
+    pd.testing.assert_frame_equal(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd(), expected)
+    again = IcebergLakeStorage.from_catalog(catalog, **options)["BINANCE.UM", "SWAP"]
+    pd.testing.assert_frame_equal(again.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd(), expected)
