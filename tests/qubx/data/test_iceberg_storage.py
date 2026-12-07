@@ -1,5 +1,6 @@
 import contextlib
 import datetime as dt
+import email.utils
 import json
 import multiprocessing
 import os
@@ -7,6 +8,7 @@ import queue
 import re
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import numpy as np
@@ -1590,6 +1592,100 @@ def test_a_child_forked_while_its_parent_holds_the_lake_locks_reads(lake):
         release.set()
         holder.join()
     assert got == ("ok", 120)
+
+
+class _S3Handler(BaseHTTPRequestHandler):
+    """A read-only S3 endpoint over a folder: HEAD and ranged GET. With `server.stall` set, the next GET signals
+    `server.stalled` and takes a second."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, path=None, length=0, headers=()):
+        self.send_response(status)
+        self.send_header("Content-Length", str(length))
+        if path is not None:
+            self.send_header("Last-Modified", email.utils.formatdate(os.path.getmtime(path), usegmt=True))
+            self.send_header("ETag", '"0"')
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+
+    def _path(self):
+        path = os.path.join(self.server.root, self.path.split("?")[0].lstrip("/"))
+        return path if os.path.isfile(path) else None
+
+    def do_HEAD(self):
+        path = self._path()
+        self._send(404) if path is None else self._send(200, path, os.path.getsize(path))
+
+    def do_GET(self):
+        path = self._path()
+        if path is None:
+            return self._send(404)
+        if self.server.stall.is_set():
+            self.server.stall.clear()
+            self.server.stalled.set()
+            time.sleep(1.0)
+        size = os.path.getsize(path)
+        first, last = 0, size - 1
+        if self.headers.get("Range"):
+            low, high = self.headers["Range"].removeprefix("bytes=").split("-")
+            first, last = int(low), min(int(high), size - 1)
+        with open(path, "rb") as f:
+            f.seek(first)
+            data = f.read(last - first + 1)
+        if self.headers.get("Range"):
+            self._send(206, path, len(data), [("Content-Range", f"bytes {first}-{last}/{size}")])
+        else:
+            self._send(200, path, len(data))
+        self.wfile.write(data)
+
+
+@pytest.fixture
+def s3_lake(tmp_path):
+    """The `lake` feature table with its data files on a local S3 endpoint, and the endpoint."""
+    root = tmp_path / "s3"
+    (root / "lake").mkdir(parents=True)
+    for day in DAYS:
+        pq.write_table(_feature_day(day, ["BTCUSDT", "ETHUSDT"]), root / "lake" / f"{day}.parquet")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _S3Handler)
+    server.daemon_threads = True
+    server.root, server.stall, server.stalled = str(root), threading.Event(), threading.Event()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s3 = {
+        "s3.endpoint": f"http://127.0.0.1:{server.server_port}",
+        "s3.access-key-id": "key",
+        "s3.secret-access-key": "secret",
+        "s3.region": "us-east-1",
+    }
+    catalog = SqlCatalog("s3", uri=f"sqlite:///{tmp_path}/s3.db", warehouse=f"file://{tmp_path}", **s3)
+    table = _create(catalog, ("binance_perp", "bar_stats_1m"), STATS_SCHEMA, _feature_props("bar_stats", "1m"))
+    table.add_files([f"s3://lake/{day}.parquet" for day in DAYS])
+    yield catalog, server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_forked_during_an_s3_request_reads_from_s3(s3_lake):
+    catalog, server = s3_lake
+    reader = IcebergLakeStorage.from_catalog(catalog, file_cache_mb=0, disk_cache_mb=0)["BINANCE.UM", "SWAP"]
+    assert len(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")) == 120
+    # - a parent thread's request stays in flight across the fork, holding Arrow's S3 client lock
+    server.stall.set()
+    busy = threading.Thread(target=reader.read, args=("ETHUSDT", "bar_stats", "2026-08-11", "2026-08-12"))
+    busy.start()
+    assert server.stalled.wait(5)
+    got = _in_forked_child(lambda: reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12").to_pd(), 20.0)
+    busy.join()
+    assert got is not None, "the child hung"
+    assert got[0] == "ok", got
+    expected = reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12").to_pd()
+    assert len(expected) == 120
+    pd.testing.assert_frame_equal(got[1], expected)
 
 
 def test_a_reader_needs_a_catalog_or_the_files_of_its_storage():

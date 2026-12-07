@@ -544,6 +544,51 @@ class DiskCache:
         return size
 
 
+class _Requests:
+    """
+    The lake requests of this process in flight. Arrow's S3 clients share one read-write lock: a request holds it
+    shared, and building a client takes it whole. A child forked during a request finds it held by a thread it
+    does not have, and hangs building its first client. So a fork waits for the requests in flight, and new ones
+    wait for the fork. A request section never encloses another, so a fork cannot wait on itself. Arrow S3 calls
+    made outside this module are not held.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._changed = threading.Condition()
+        self._busy = 0
+        self._forking = False
+
+    @contextlib.contextmanager
+    def request(self) -> Iterator[None]:
+        with self._changed:
+            self._changed.wait_for(lambda: not self._forking)
+            self._busy += 1
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._busy -= 1
+                self._changed.notify_all()
+
+    def quiet(self) -> None:
+        """Wait for the requests in flight, and hold new ones until `resume`."""
+        with self._changed:
+            self._changed.wait_for(lambda: not self._forking)
+            self._forking = True
+            self._changed.wait_for(lambda: self._busy == 0)
+
+    def resume(self) -> None:
+        with self._changed:
+            self._forking = False
+            self._changed.notify_all()
+
+
+# - every call into a lake FileIO or catalog that may reach the store runs in a `_REQUESTS.request()` section
+_REQUESTS = _Requests()
+
 # - names of the parts of a lake file the caches keep
 WHOLE_FILE = "file"
 FOOTER = "footer"
@@ -558,15 +603,17 @@ class _CachedInputFile(InputFile):
         self._files = files
 
     def __len__(self) -> int:
-        return len(self._inner)
+        with _REQUESTS.request():
+            return len(self._inner)
 
     def exists(self) -> bool:
-        return self._inner.exists()
+        with _REQUESTS.request():
+            return self._inner.exists()
 
     def open(self, seekable: bool = True) -> InputStream:
         data = self._files.get(self.location, WHOLE_FILE)
         if data is None:
-            with self._inner.open(seekable=False) as f:
+            with _REQUESTS.request(), self._inner.open(seekable=False) as f:
                 data = pa.py_buffer(f.read())
             self._files.count(data.size)
             self._files.put(self.location, WHOLE_FILE, data)
@@ -597,14 +644,18 @@ class _LakeIO(FileIO):
         self._lock = threading.Lock()
 
     def new_input(self, location: str) -> InputFile:
-        inner = self._inner.new_input(location)
+        # - the first input of a store builds the FileIO's client for it
+        with _REQUESTS.request():
+            inner = self._inner.new_input(location)
         return _CachedInputFile(inner, self._files) if location.endswith(".avro") else inner
 
     def new_output(self, location: str) -> OutputFile:
-        return self._inner.new_output(location)
+        with _REQUESTS.request():
+            return self._inner.new_output(location)
 
     def delete(self, location: str | InputFile | OutputFile) -> None:
-        self._inner.delete(location)
+        with _REQUESTS.request():
+            self._inner.delete(location)
 
     def read_range(self, location: str, offset: int, length: int) -> pa.Buffer:
         with self._lock:
@@ -612,13 +663,15 @@ class _LakeIO(FileIO):
             if handle is not None:
                 self._handles.move_to_end(location)
         if handle is None:
-            handle = self._inner.new_input(location).open(seekable=True)
+            with _REQUESTS.request():
+                handle = self._inner.new_input(location).open(seekable=True)
             self._files.count(0)
             with self._lock:
                 self._handles[location] = handle
                 while len(self._handles) > self.HANDLES_KEPT:
                     self._handles.popitem(last=False)
-        data = handle.read_at(length, offset)  # type: ignore[attr-defined]
+        with _REQUESTS.request():
+            data = handle.read_at(length, offset)  # type: ignore[attr-defined]
         if len(data) != length:
             raise OSError(f"{location}: read {len(data)} of {length} bytes at {offset}")
         self._files.count(len(data))
@@ -634,11 +687,23 @@ _FORK_AWARE = weakref.WeakSet()
 _INHERITED: list[object] = []
 
 
+def _before_fork() -> None:
+    """A fork happens with no lake request in flight and no disk cache file lock held."""
+    _REQUESTS.quiet()
+    _FILE_LOCK.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _FILE_LOCK.release()
+    _REQUESTS.resume()
+
+
 def _after_fork_in_child() -> None:
     """A forked child has none of its parent's threads and shares its sockets: its pools start empty, and every lake
     object sets its parent's clients, handles and locks aside for its own."""
     global _POOLS_LOCK
     _FILE_LOCK.release()
+    _REQUESTS.reset()
     _POOLS.clear()
     _POOLS_LOCK = threading.Lock()
     for o in list(_FORK_AWARE):
@@ -646,9 +711,7 @@ def _after_fork_in_child() -> None:
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(
-        before=_FILE_LOCK.acquire, after_in_parent=_FILE_LOCK.release, after_in_child=_after_fork_in_child
-    )
+    os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_in_parent, after_in_child=_after_fork_in_child)
 
 
 def _pool(name: str) -> ThreadPoolExecutor:
@@ -949,7 +1012,9 @@ class LakeFiles:
             hit = self._tables.get(identifier)
         if hit is not None and now - hit[1] < self.TABLE_TTL_SECONDS:
             return hit[0]
-        table = self.catalog.load_table(identifier)
+        catalog = self.catalog
+        with _REQUESTS.request():
+            table = catalog.load_table(identifier)
         table.io = _LakeIO(table.io, self)
         with self._lock:
             self._tables[identifier] = (table, now)
