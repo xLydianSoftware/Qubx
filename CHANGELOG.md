@@ -2,6 +2,16 @@
 
 All notable changes to Qubx will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- **data:** Iceberg lake reads fetch only the Parquet row groups they need and keep them in a capped disk cache (`disk_cache_mb`, default 4096 MB), and a resample to a timeframe the `_1h` rollup divides (2h to 12h, or 1d with no `_1d` rollup) reads the rollup for whole hours and the 1m table for the partial ones, when every column it reads is a sum, min, max, first or last. **Resampled lake OHLC no longer carries `vwap` and `twap`**, as QuestDB's `ohlc` never did: an average of hourly averages is not the minutes' average. Name them in `columns` to get them, resampled from 1m alone. A read at a rollup's own timeframe (1h, 1d) and a 1m read keep them. A read at a rollup's own timeframe whose stop falls inside an interval now ends at the stop.
+
+### Bug Fixes
+
+- **data:** A process forked from one that reads the Iceberg lake, as parallel simulation runs are, reads through its own catalog, S3 client and file handles instead of its parent's. A fork waits for the lake requests in flight, so the child never hangs building its S3 client.
+
 ## [1.0.1.dev2] - 2026-03-16
 
 ### Bug Fixes
