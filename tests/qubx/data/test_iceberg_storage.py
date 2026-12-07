@@ -1,8 +1,8 @@
 import datetime as dt
 import json
 import os
+import re
 import threading
-from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,20 +13,30 @@ import pytest
 pytest.importorskip("pyiceberg")
 
 from pyiceberg.catalog.sql import SqlCatalog  # noqa: E402
+from pyiceberg.expressions import AlwaysTrue  # noqa: E402
+from pyiceberg.manifest import ManifestFile  # noqa: E402
 from pyiceberg.table import DataScan, Table  # noqa: E402
 from pyiceberg.transforms import DayTransform, MonthTransform  # noqa: E402
+from pyiceberg.types import DoubleType  # noqa: E402
 
 from qubx.core.basics import DataType  # noqa: E402
 from qubx.data.containers import RawData, RawMultiData  # noqa: E402
+from qubx.data.storages import iceberg  # noqa: E402
 from qubx.data.storages.iceberg import (  # noqa: E402
+    OHLC_AGGS,
+    DiskCache,
     FileBytesCache,
     IcebergConfig,
     IcebergLakeReader,
     IcebergLakeStorage,
+    LakeFiles,
+    _entry_order,
+    _FileEntry,
     _resolve_config,
     _resolve_namespace_prefix,
-    _task_order,
+    _shape,
     aggregate,
+    bar_windows,
     decode_table,
 )
 
@@ -134,6 +144,14 @@ def _quotes_table(catalog):
         {"dvault.kind": "raw", "dvault.provider": "vendor"},
         ("symbol", None),
     )
+
+
+@pytest.fixture(autouse=True)
+def disk_cache_dir(tmp_path, monkeypatch):
+    """A storage's default disk cache lives in the test's own directory."""
+    path = tmp_path / "disk-cache"
+    monkeypatch.setattr("qubx.data.storages.iceberg.get_local_data_cache_folder", lambda name="": str(path))
+    return path
 
 
 @pytest.fixture
@@ -394,7 +412,7 @@ def test_repeated_reads_load_the_table_once(lake, monkeypatch):
 def test_a_table_older_than_the_ttl_is_loaded_again(lake, monkeypatch):
     reader = lake["BINANCE.UM", "SWAP"]
     reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")
-    monkeypatch.setattr(reader, "TABLE_TTL_SECONDS", 0.0)
+    monkeypatch.setattr(lake._files, "TABLE_TTL_SECONDS", 0.0)
     loads = _count_loads(reader, monkeypatch)
     for _ in range(3):
         reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")
@@ -418,17 +436,14 @@ def test_chunked_raw_read_orders_files_the_writer_appended_out_of_order(shuffled
     pd.testing.assert_frame_equal(frame, whole.to_pd().sort_index())
 
 
-def test_task_order_keys_on_the_lower_bound_and_sorts_a_missing_one_last():
+def test_entry_order_keys_on_the_lower_bound_and_sorts_a_missing_one_last():
     micros = int(dt.datetime(2026, 8, 10, tzinfo=dt.UTC).timestamp() * 1_000_000)
-    bounded = SimpleNamespace(file=SimpleNamespace(lower_bounds={1: micros.to_bytes(8, "little", signed=True)}))
-    unbounded = SimpleNamespace(file=SimpleNamespace(lower_bounds={}))
-    no_stats = SimpleNamespace(file=SimpleNamespace(lower_bounds=None))
-    assert _task_order(bounded, 1) == (0, micros)
-    assert _task_order(unbounded, 1) == (1, 0)
-    assert _task_order(no_stats, 1) == (1, 0)
-    assert _task_order(bounded, 2) == (1, 0)
-    key = partial(_task_order, field_id=1)
-    assert sorted([unbounded, no_stats, bounded], key=key) == [bounded, unbounded, no_stats]
+    early = _FileEntry(SimpleNamespace(), micros, None, None, None)
+    late = _FileEntry(SimpleNamespace(), micros + 1, None, None, None)
+    unbounded = _FileEntry(SimpleNamespace(), None, None, None, None)
+    assert _entry_order(early) == (0, micros)
+    assert _entry_order(unbounded) == (1, 0)
+    assert sorted([unbounded, late, early], key=_entry_order) == [early, late, unbounded]
 
 
 def test_chunked_raw_read_never_materializes_the_range(raw_lake, monkeypatch):
@@ -603,13 +618,13 @@ def test_read_venues_with_no_rows_anywhere_is_an_empty_frame(two_venue_lake):
 
 def _scan_spy(monkeypatch) -> list[tuple[str, ...]]:
     seen: list[tuple[str, ...]] = []
-    original = Table.scan
+    original = IcebergLakeReader._read
 
-    def record(self, *args, **kwargs):
-        seen.append(tuple(self.name()))
-        return original(self, *args, **kwargs)
+    def record(self, identifier, *args, **kwargs):
+        seen.append(tuple(identifier))
+        return original(self, identifier, *args, **kwargs)
 
-    monkeypatch.setattr(Table, "scan", record)
+    monkeypatch.setattr(IcebergLakeReader, "_read", record)
     return seen
 
 
@@ -727,6 +742,11 @@ FUNDAMENTAL_SCHEMA = pa.schema(
 
 @pytest.fixture
 def coingecko_lake(catalog):
+    _fundamental_table(catalog)
+    return IcebergLakeStorage.from_catalog(catalog)
+
+
+def _fundamental_table(catalog):
     table = _create(
         catalog,
         ("global_crypto", "fundamental"),
@@ -744,7 +764,7 @@ def coingecko_lake(catalog):
                 rows["metric"].append(metric)
                 rows["value"].append(value)
     table.append(pa.Table.from_pydict(rows, schema=FUNDAMENTAL_SCHEMA))
-    return IcebergLakeStorage.from_catalog(catalog)
+    return table
 
 
 def test_coingecko_is_addressed_like_the_questdb_storage_addresses_it(coingecko_lake):
@@ -931,12 +951,13 @@ def test_a_resample_aggregates_the_base_table_not_a_finer_rollup(catalog, lake):
     assert df.to_pd()["buy_volume"].tolist() == [sum(range(30))]
 
 
-def test_a_read_after_enumeration_decodes_nothing_again(lake, monkeypatch):
+def test_a_read_after_enumeration_loads_nothing_again(lake, monkeypatch):
+    """The storage's enumeration load is the one the reader reads with."""
     reader = lake["BINANCE.UM", "SWAP"]
     reader.tables
     loaded = _load_spy(monkeypatch)
     reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")
-    assert loaded == [("binance_perp", "bar_stats_1m")]  # _plan's own read-time load only
+    assert loaded == []
 
 
 def test_table_names_refill_after_a_concurrent_close(lake):
@@ -1065,28 +1086,400 @@ def test_file_cache_drops_the_least_recently_used_file_past_its_cap():
     assert cache.size == 8
 
 
-def test_a_repeated_read_fetches_no_file_again(lake):
+def test_a_repeated_read_fetches_nothing_again(lake):
     reader = lake["BINANCE.UM", "SWAP"]
     first = reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd()
-    fetched = lake._file_cache.misses
+    requests = lake._files.requests
     again = reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd()
-    assert lake._file_cache.misses == fetched
+    assert lake._files.requests == requests
     pd.testing.assert_frame_equal(first, again)
 
 
-def test_a_repeated_chunked_raw_read_fetches_no_file_again(raw_lake):
+def test_a_repeated_chunked_raw_read_fetches_nothing_again(raw_lake):
     reader = raw_lake["BINANCE.UM", "SWAP"]
     first = [c.to_pd() for c in reader.read("BTCUSDT", "quotes", "2026-08-10", "2026-08-12", chunksize=3000)]
-    fetched = raw_lake._file_cache.misses
+    requests = raw_lake._files.requests
     again = [c.to_pd() for c in reader.read("BTCUSDT", "quotes", "2026-08-10", "2026-08-12", chunksize=3000)]
-    assert raw_lake._file_cache.misses == fetched
+    assert raw_lake._files.requests == requests
     for a, b in zip(first, again, strict=True):
         pd.testing.assert_frame_equal(a, b)
 
 
 def test_reads_with_the_file_cache_off_match_reads_with_it_on(catalog, lake):
-    off = IcebergLakeStorage.from_catalog(catalog, file_cache_mb=0)
-    assert off._file_cache is None
+    off = IcebergLakeStorage.from_catalog(catalog, file_cache_mb=0, disk_cache_mb=0)
+    assert off._files.memory is None and off._files.disk is None
     on_df = lake["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
     off_df = off["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
     pd.testing.assert_frame_equal(on_df, off_df)
+
+
+# - a lake whose files hold several row groups, sorted by symbol then time as the lake writes them
+WIDE_SYMBOLS = [f"S{i:02d}USDT" for i in range(25)]
+ROW_GROUP_ROWS = {"write.parquet.row-group-limit": "500"}
+
+
+def _wide_day(day, symbols, minutes=120):
+    rows = {n: [] for n in STATS_SCHEMA.names}
+    t0 = dt.datetime(day.year, day.month, day.day)
+    for k, s in enumerate(symbols):
+        for m in range(minutes):
+            rows["timestamp"].append(t0 + dt.timedelta(minutes=m))
+            rows["symbol"].append(s)
+            for i, c in enumerate(STATS_AGGS):
+                rows[c].append(float(1000 * k + 10 * m + i))
+    return pa.Table.from_pydict(rows, schema=STATS_SCHEMA)
+
+
+@pytest.fixture
+def wide_lake(catalog):
+    table = _create(
+        catalog,
+        ("binance_perp", "bar_stats_1m"),
+        STATS_SCHEMA,
+        _feature_props("bar_stats", "1m") | ROW_GROUP_ROWS,
+        ("timestamp", DayTransform()),
+    )
+    for day in DAYS:
+        table.append(_wide_day(day, WIDE_SYMBOLS))
+    _rollup(catalog, "binance_perp", "1d")
+    _quotes_table(catalog).append(_quotes(dt.datetime(2026, 8, 10), 10, "BTCUSDT", 1.0))
+    _fundamental_table(catalog)
+    return IcebergLakeStorage.from_catalog(catalog)
+
+
+def _today(catalog, identifier, time_column, symbols, start, stop, columns=None) -> pa.Table:
+    """What the reader returned before range reads: pyiceberg's own scan, shaped."""
+    table = catalog.load_table(identifier)
+    names = table.schema().column_names
+    keep = set(names) if columns is None else {time_column, "symbol", *columns}
+    predicates = []
+    if start is not None:
+        predicates.append(f"{time_column} >= '{pd.Timestamp(start).isoformat()}'")
+    if stop is not None:
+        predicates.append(f"{time_column} < '{pd.Timestamp(stop).isoformat()}'")
+    if symbols:
+        predicates.append(f"symbol in ({', '.join(repr(s) for s in symbols)})")
+    data = table.scan(
+        row_filter=" and ".join(predicates) if predicates else AlwaysTrue(),
+        selected_fields=tuple(n for n in names if n in keep),
+    ).to_arrow()
+    return _shape(data, time_column)
+
+
+def _ordered(data: pa.Table) -> pa.Table:
+    return data.sort_by([("symbol", "ascending"), ("timestamp", "ascending")])
+
+
+@pytest.mark.parametrize(
+    "identifier, time_column, symbols, start, stop, columns",
+    [
+        pytest.param(
+            ("binance_perp", "bar_stats_1m"),
+            "timestamp",
+            ["S03USDT"],
+            "2026-08-10T00:17",
+            "2026-08-11T01:03",
+            None,
+            id="one symbol",
+        ),
+        pytest.param(
+            ("binance_perp", "bar_stats_1m"),
+            "timestamp",
+            WIDE_SYMBOLS[2:22],
+            "2026-08-10",
+            "2026-08-12",
+            None,
+            id="20 symbols",
+        ),
+        pytest.param(
+            ("binance_perp", "bar_stats_1d"), "timestamp", None, "2026-08-11", "2026-08-12", None, id="1d universe"
+        ),
+        pytest.param(
+            ("global_crypto", "fundamental"), "timestamp", None, "2026-07-31", "2026-08-02", None, id="fundamental"
+        ),
+        pytest.param(
+            ("binance_perp", "bar_stats_1m"),
+            "timestamp",
+            None,
+            "2026-08-10T01:00",
+            None,
+            ["mean_score"],
+            id="feature table",
+        ),
+        pytest.param(("binance_perp", "quotes"), "ts_event", ["BTCUSDT"], None, None, None, id="raw quotes"),
+    ],
+)
+def test_range_reads_return_what_a_whole_table_scan_returns(
+    catalog, wide_lake, identifier, time_column, symbols, start, stop, columns
+):
+    reader = wide_lake["BINANCE.UM", "SWAP"]
+    got = reader._read(
+        identifier,
+        time_column,
+        symbols,
+        pd.Timestamp(start) if start else None,
+        pd.Timestamp(stop) if stop else None,
+        columns,
+    )
+    expected = _today(catalog, identifier, time_column, symbols, start, stop, columns)
+    assert expected.num_rows > 0
+    assert _ordered(got).equals(_ordered(expected))
+    assert got.schema.equals(expected.schema)
+    assert wide_lake._files.strays == 0
+
+
+def test_a_one_symbol_read_fetches_only_its_row_groups_and_caches_chunks(wide_lake, monkeypatch):
+    admitted = []
+    group_admits = iceberg._group_admits
+    monkeypatch.setattr(iceberg, "_group_admits", lambda *a: admitted.append(group_admits(*a)) or admitted[-1])
+    df = wide_lake["BINANCE.UM", "SWAP"].read("S03USDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd()
+    assert len(df) == 240
+    # - 25 symbols x 120 minutes a day file, 500-row groups: one symbol lies in one or two of six
+    assert len(admitted) == 12 and 2 <= sum(admitted) <= 4
+    cached = [k for k in wide_lake._files.memory._files if ".parquet#" in k]
+    assert cached and all(re.search(r"#(footer|\d+-\d+)$", k) for k in cached)
+
+
+def _data_reads(monkeypatch) -> list[tuple[str, int]]:
+    reads: list[tuple[str, int]] = []
+    read_range = iceberg._LakeIO.read_range
+
+    def spy(self, location, offset, length):
+        reads.append((location, length))
+        return read_range(self, location, offset, length)
+
+    monkeypatch.setattr(iceberg._LakeIO, "read_range", spy)
+    return reads
+
+
+def test_a_one_symbol_read_fetches_a_fraction_of_the_files(catalog, wide_lake, monkeypatch):
+    monkeypatch.setattr(iceberg, "FOOTER_READ_BYTES", 64)
+    reads = _data_reads(monkeypatch)
+    wide_lake["BINANCE.UM", "SWAP"].read("S03USDT", "bar_stats", "2026-08-10", "2026-08-12")
+    files = catalog.load_table(("binance_perp", "bar_stats_1m")).inspect.files().to_pylist()
+    assert {loc for loc, _ in reads} == {f["file_path"] for f in files}
+    assert sum(n for _, n in reads) < sum(f["file_size_in_bytes"] for f in files) / 2
+
+
+def test_a_file_smaller_than_the_footer_read_is_fetched_in_one_request(lake, monkeypatch):
+    reads = _data_reads(monkeypatch)
+    lake["BINANCE.UM", "SWAP"].read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12")
+    locations = [loc for loc, _ in reads]
+    assert len(locations) == 2 and len(set(locations)) == 2
+    assert lake._files.strays == 0
+
+
+def test_a_column_added_or_renamed_later_reads_as_a_whole_table_scan_reads_it(catalog, lake):
+    table = catalog.load_table(("binance_perp", "bar_stats_1m"))
+    with table.update_schema() as update:
+        update.add_column("extra", DoubleType())
+        update.rename_column("sell_volume", "sold_volume")
+    newer = _feature_day(dt.date(2026, 8, 12), ["BTCUSDT"]).rename_columns(
+        ["timestamp", "symbol", "buy_volume", "sold_volume", "mean_score"]
+    )
+    table.append(newer.append_column("extra", pa.array([1.5] * newer.num_rows, pa.float64())))
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    identifier = ("binance_perp", "bar_stats_1m")
+    got = reader._read(identifier, "timestamp", None, None, None)
+    expected = _today(catalog, identifier, "timestamp", None, None, None)
+    assert "sold_volume" in got.column_names and got.column_names[-1] == "extra"
+    assert got.column("extra").null_count == 480 and got.num_rows == 600
+    assert _ordered(got).equals(_ordered(expected))
+
+
+def test_manifests_are_decoded_once_per_table_snapshot(catalog, lake, monkeypatch):
+    decoded = []
+    fetch = ManifestFile.fetch_manifest_entry
+    monkeypatch.setattr(
+        ManifestFile,
+        "fetch_manifest_entry",
+        lambda self, io, discard_deleted=True: decoded.append(self.manifest_path) or fetch(self, io, discard_deleted),
+    )
+    reader = lake["BINANCE.UM", "SWAP"]
+    for symbol in ("BTCUSDT", "ETHUSDT", "BTCUSDT"):
+        reader.read(symbol, "bar_stats", "2026-08-10", "2026-08-12")
+        list(reader.read(symbol, "bar_stats", "2026-08-10", "2026-08-11", chunksize=30))
+    once = len(decoded)
+    assert once > 0
+    catalog.load_table(("binance_perp", "bar_stats_1m")).append(_feature_day(dt.date(2026, 8, 12), ["BTCUSDT"]))
+    monkeypatch.setattr(lake._files, "TABLE_TTL_SECONDS", 0.0)
+    assert len(reader.read("BTCUSDT", "bar_stats", "2026-08-12", "2026-08-13")) == 120
+    assert len(decoded) > once
+
+
+def test_the_disk_cache_deletes_the_least_recently_read_past_its_cap(tmp_path):
+    store = DiskCache(str(tmp_path), max_bytes=1000)
+    for i in range(9):
+        store.put("s3://lake/file", f"{i}", pa.py_buffer(bytes(100)))
+        os.utime(store._path("s3://lake/file", f"{i}"), (i, i))
+    assert store.get("s3://lake/file", "0") == bytes(100)  # read: now the most recent
+    store.put("s3://lake/file", "9", pa.py_buffer(bytes(100)))
+    assert store.evicted == 0
+    store.put("s3://lake/file", "10", pa.py_buffer(bytes(100)))
+    kept = {n for n in map(str, range(11)) if os.path.exists(store._path("s3://lake/file", n))}
+    assert kept == {"0", "4", "5", "6", "7", "8", "9", "10"}
+    assert store.evicted == 3
+
+
+def test_processes_sharing_a_disk_cache_keep_it_under_the_cap_together(tmp_path):
+    first, second = DiskCache(str(tmp_path), max_bytes=1000), DiskCache(str(tmp_path), max_bytes=1000)
+    for i in range(6):
+        first.put("s3://lake/a", f"{i}", pa.py_buffer(bytes(100)))
+        os.utime(first._path("s3://lake/a", f"{i}"), (i, i))
+    second.put("s3://lake/b", "0", pa.py_buffer(bytes(500)))
+    on_disk = [os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(tmp_path) for f in files]
+    assert sum(on_disk) <= 800
+    assert second.get("s3://lake/b", "0") is not None and first.get("s3://lake/a", "0") is None
+
+
+def test_a_second_run_over_the_disk_cache_makes_no_lake_requests(catalog, lake):
+    def run(storage):
+        reader = storage["BINANCE.UM", "SWAP"]
+        ids = reader.get_data_id("bar_stats")
+        block = reader.read(ids, "bar_stats(1h)", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
+        chunks = [c.to_pd() for c in reader.read("BTCUSDT", "quote", "2026-08-10", "2026-08-11", chunksize=4)]
+        return ids, block, chunks
+
+    first = IcebergLakeStorage.from_catalog(catalog, file_cache_mb=0)
+    expected = run(first)
+    assert first._files.requests > 0
+    second = IcebergLakeStorage.from_catalog(catalog)
+    got = run(second)
+    assert second._files.requests == 0 and second._files.fetched == 0
+    assert got[0] == expected[0]
+    pd.testing.assert_frame_equal(got[1], expected[1])
+    for a, b in zip(got[2], expected[2], strict=True):
+        pd.testing.assert_frame_equal(a, b)
+
+
+def test_a_disk_cache_below_the_working_set_still_answers_reads(catalog, lake, tmp_path):
+    options = {"disk_cache_mb": 0.002, "disk_cache_dir": str(tmp_path / "small"), "file_cache_mb": 0}
+    expected = lake["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
+    for _ in range(2):
+        storage = IcebergLakeStorage.from_catalog(catalog, **options)
+        got = storage["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12")
+        pd.testing.assert_frame_equal(got.to_pd(id_in_index=True), expected)
+        assert storage._files.disk.evicted > 0
+
+
+CANDLES_SCHEMA = pa.schema(
+    [pa.field("timestamp", pa.timestamp("us"), nullable=False), pa.field("symbol", pa.string(), nullable=False)]
+    + [pa.field(c, pa.float64()) for c in ("open", "high", "low", "close", "volume")]
+)
+
+
+def _candles_day(day, minutes=120):
+    t0 = dt.datetime(day.year, day.month, day.day)
+    prices = [100.0 + m for m in range(minutes)]
+    return pa.Table.from_pydict(
+        {
+            "timestamp": [t0 + dt.timedelta(minutes=m) for m in range(minutes)],
+            "symbol": ["BTCUSDT"] * minutes,
+            "open": prices,
+            "high": [p + 0.5 for p in prices],
+            "low": [p - 0.5 for p in prices],
+            "close": [p + 0.25 for p in prices],
+            "volume": [1.0] * minutes,
+        },
+        schema=CANDLES_SCHEMA,
+    )
+
+
+@pytest.fixture
+def candles_lake(catalog):
+    props = {"dvault.kind": "feature", "dvault.kernel": "candles", "dvault.interval": "1m"}
+    base = _create(catalog, ("binance_perp", "candles_1m"), CANDLES_SCHEMA, props, ("timestamp", DayTransform()))
+    for day in DAYS:
+        base.append(_candles_day(day))
+    for interval in ("1h", "1d"):
+        rolled = aggregate(base.scan().to_arrow(), OHLC_AGGS, interval).cast(CANDLES_SCHEMA)
+        rollup_props = props | {
+            "dvault.kind": "rollup",
+            "dvault.interval": interval,
+            "dvault.rollup_of": "binance_perp.candles_1m",
+        }
+        _create(catalog, ("binance_perp", f"candles_{interval}"), CANDLES_SCHEMA, rollup_props).append(rolled)
+    return IcebergLakeStorage.from_catalog(catalog)
+
+
+def test_ohlc_1h_with_a_stop_at_half_past_returns_nothing_at_or_after_the_stop(candles_lake):
+    reader = candles_lake["BINANCE.UM", "SWAP"]
+    df = reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10", "2026-08-10T01:30").to_pd()
+    assert list(df.index) == [pd.Timestamp("2026-08-10T00:00"), pd.Timestamp("2026-08-10T01:00")]
+    # - the 00:00 bar whole from the rollup, the 01:00 bar from the minutes 01:00-01:29
+    assert df.iloc[0][["open", "high", "close", "volume"]].tolist() == [100.0, 159.5, 159.25, 60.0]
+    assert df.iloc[1][["open", "high", "low", "close", "volume"]].tolist() == [160.0, 189.5, 159.5, 189.25, 30.0]
+    half = reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10", "2026-08-10T00:30").to_pd()
+    assert half[["high", "close", "volume"]].values.tolist() == [[129.5, 129.25, 30.0]]
+    assert len(reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10T00:10", "2026-08-10T00:30")) == 0
+
+
+def test_ohlc_1d_with_a_stop_inside_the_day_aggregates_the_minutes_up_to_it(candles_lake):
+    reader = candles_lake["BINANCE.UM", "SWAP"]
+    df = reader.read("BTCUSDT", "ohlc(1d)", "2026-08-10", "2026-08-11T00:30").to_pd()
+    assert df[["high", "close", "volume"]].values.tolist() == [[219.5, 219.25, 120.0], [129.5, 129.25, 30.0]]
+
+
+def test_a_stop_on_the_rollup_grid_reads_the_rollup_alone(candles_lake, monkeypatch):
+    seen = _scan_spy(monkeypatch)
+    reader = candles_lake["BINANCE.UM", "SWAP"]
+    assert len(reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10", "2026-08-11T01:00")) == 3
+    assert {i[-1] for i in seen} == {"candles_1h"}
+
+
+def test_a_chunked_rollup_read_ends_on_the_stop_like_a_block(candles_lake):
+    reader = candles_lake["BINANCE.UM", "SWAP"]
+    whole = reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10T00:20", "2026-08-11T01:45").to_pd()
+    chunks = [
+        c.to_pd() for c in reader.read("BTCUSDT", "ohlc(1h)", "2026-08-10T00:20", "2026-08-11T01:45", chunksize=1)
+    ]
+    joined = pd.concat([c for c in chunks if len(c)])
+    pd.testing.assert_frame_equal(joined, whole)
+    assert whole.index[-1] == pd.Timestamp("2026-08-11T01:00") and whole["volume"].iloc[-1] == 45.0
+
+
+def test_bar_windows_are_sized_by_the_table_read_and_cut_on_the_bar_grid():
+    t = pd.Timestamp
+    assert bar_windows(t("2026-08-10T00:20"), t("2026-08-10T13:00"), "1m", "4h", 600) == [
+        (t("2026-08-10T00:20"), t("2026-08-10T08:00")),
+        (t("2026-08-10T08:00"), t("2026-08-10T13:00")),
+    ]
+    assert bar_windows(t("2026-08-10T00:20"), t("2026-08-10T02:00"), "1m", "1h", 10) == [
+        (t("2026-08-10T00:20"), t("2026-08-10T01:00")),
+        (t("2026-08-10T01:00"), t("2026-08-10T02:00")),
+    ]
+    assert bar_windows(t("2026-08-10"), t("2026-08-10T04:00"), "1m", "1m", 60)[1] == (
+        t("2026-08-10T01:00"),
+        t("2026-08-10T02:00"),
+    )
+    assert bar_windows(None, t("2026-08-10"), "1m", "1h", 10) == []
+
+
+def test_chunked_resample_windows_never_split_a_bar(lake):
+    reader = lake["BINANCE.UM", "SWAP"]
+    whole = reader.read("BTCUSDT", "bar_stats(1h)", "2026-08-10T00:20", "2026-08-12").to_pd()
+    chunks = [
+        c.to_pd() for c in reader.read("BTCUSDT", "bar_stats(1h)", "2026-08-10T00:20", "2026-08-12", chunksize=90)
+    ]
+    assert len(chunks) == 48
+    joined = pd.concat([c for c in chunks if len(c)])
+    assert joined.index.is_unique
+    pd.testing.assert_frame_equal(joined, whole)
+
+
+def test_time_span_comes_from_the_manifests_without_a_data_read(lake, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a time span reads no data file")
+
+    monkeypatch.setattr(LakeFiles, "read_file", refuse)
+    monkeypatch.setattr(LakeFiles, "footer", refuse)
+    reader = lake["BINANCE.UM", "SWAP"]
+    assert reader.time_span("bar_stats") == (np.datetime64("2026-08-10T00:00"), np.datetime64("2026-08-11T01:59"))
+    assert reader.time_span("bar_stats(4h)") == reader.time_span("bar_stats(1m)")
+    assert reader.time_span("quote") == (np.datetime64("2026-08-10T00:00:00"), np.datetime64("2026-08-10T00:00:09"))
+
+
+def test_time_span_of_an_empty_table_is_an_error(catalog):
+    _create(catalog, ("binance_perp", "bar_stats_1m"), STATS_SCHEMA, _feature_props("bar_stats", "1m"))
+    with pytest.raises(ValueError, match="bar_stats_1m has no rows"):
+        IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"].time_span("bar_stats")
