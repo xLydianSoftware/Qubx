@@ -13,6 +13,11 @@ readers by. "All data columns" is every column of the table; a raw table's
 A read fetches each data file's Parquet footer and then only the column
 chunks of the row groups whose statistics admit it. A storage keeps those
 bytes, and the manifests, in memory and on local disk (`disk_cache_mb`).
+
+A resample to a timeframe that a rollup (`_1h`) divides takes the rollup's
+whole intervals and the base table's rows for the rest, when every column it
+reads composes (sum, min, max, first, last). A resampled OHLC read of every
+column leaves out the averages (`vwap`, `twap`), as QuestDB's `ohlc` does.
 """
 
 import bisect
@@ -163,6 +168,9 @@ def aggregate(data: pa.Table, aggs: dict[str, str], interval: str) -> pa.Table:
 # - the rollup tables the lake builds next to a minute table; a coarser request without one is resampled in DuckDB
 ROLLUP_INTERVALS = ("1h", "1d")
 OHLC_AGGS = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+# - aggregations whose value over an interval is the same aggregation of its parts' values; not `avg`: a rollup row
+# - does not say how many minutes it averaged
+COMPOSABLE_AGGS = frozenset({"sum", "min", "max", "first", "last"})
 DISCOVERY_ROLLUP = "1d"
 DISCOVERY_PARTITIONS = 7
 # - a day in the `_1d` rollup stands for the whole day of the minute table
@@ -645,7 +653,7 @@ if hasattr(os, "register_at_fork"):
 
 def _pool(name: str) -> ThreadPoolExecutor:
     """Process-wide pools: `io` runs requests and never waits on another task; `files` runs file reads, which wait
-    on `io`, so the two never share threads."""
+    on `io`; `tables` runs table reads, which wait on `files`. No two of them share threads."""
     with _POOLS_LOCK:
         pool = _POOLS.get(name)
         if pool is None:
@@ -661,6 +669,11 @@ _PARQUET_UNIT_NS = {
     "TIMESTAMP_MILLIS": 10**6,
     "TIMESTAMP_MICROS": 10**3,
 }
+
+
+def _naive_utc(value: pd.Timestamp | None) -> pd.Timestamp | None:
+    """A stamp as the lake's tables hold it: UTC, no time zone."""
+    return value.tz_convert(None) if value is not None and value.tzinfo is not None else value
 
 
 def _ticks(value: pd.Timestamp | None, unit: str) -> int | None:
@@ -1236,7 +1249,8 @@ class IcebergLakeReader(IReader):
                     f"{request!r}: no {timeframe} rollup, and only a whole number of minutes that divides a day "
                     "can be resampled"
                 )
-            # - a resample aggregates the finest-grained truth it can: a base table, never another rollup
+            # - a resample resolves to a base table, never another rollup; its read takes whole intervals from a
+            # - rollup only where every column composes (`_rollup_for`)
             for tf in reversed(finer):
                 if _seconds(timeframe) % _seconds(tf):
                     continue
@@ -1271,6 +1285,37 @@ class IcebergLakeReader(IReader):
             raise ValueError(f"{'.'.join(table.identifier)}: no aggregation known for {missing}")
         return aggs
 
+    def _data_columns(self, table: LakeTable) -> list[str]:
+        """Every data column of the table, in its schema's order."""
+        names = self._table(table.identifier).schema().column_names
+        return [n for n in names if n not in (table.time_column, SYMBOL_COLUMN)]
+
+    def _answer_columns(self, table: LakeTable, resample: str | None, columns: list[str] | None) -> list[str] | None:
+        """The data columns a read answers with, None for every one. A resampled OHLC read of every column leaves out
+        those that do not compose (`vwap`, `twap`), as QuestDB's `ohlc` does."""
+        if columns is not None or resample is None or table.dtype != DataType.OHLC:
+            return columns
+        names = self._data_columns(table)
+        aggs = self._aggs_for(table, names)
+        return [n for n in names if aggs[n] in COMPOSABLE_AGGS]
+
+    def _rollup_for(self, table: LakeTable, resample: str | None, columns: list[str] | None) -> str | None:
+        """The coarsest rollup interval finer than `resample` that divides it, when every column read composes;
+        None when the resample reads the table alone."""
+        if resample is None or not table.rollups:
+            return None
+        names = self._data_columns(table) if columns is None else columns
+        if any(op not in COMPOSABLE_AGGS for op in self._aggs_for(table, names).values()):
+            return None
+        fits = [i for i in table.rollups if _seconds(i) < _seconds(resample) and _seconds(resample) % _seconds(i) == 0]
+        return max(fits, key=_seconds, default=None)
+
+    def _layout(self, table: LakeTable, columns: list[str]) -> pa.Schema:
+        """The column layout, in the table's types, of a read of `columns`."""
+        shaped = _shape(_arrow_schema(self._table(table.identifier).schema()).empty_table(), table.time_column)
+        keep = {TIME_COLUMN, SYMBOL_COLUMN, *columns}
+        return shaped.select([n for n in shaped.column_names if n in keep]).schema
+
     def answers(self, dtype: DataType | str) -> bool:
         """Whether a table of this slice answers `dtype`, at its own timeframe or by a resample."""
         try:
@@ -1282,9 +1327,10 @@ class IcebergLakeReader(IReader):
     def schema(self, dtype: DataType | str) -> pa.Schema:
         """The columns a read of `dtype` answers with, `timestamp` first and no `symbol`; a resample keeps the
         types of the table it aggregates."""
-        table, _ = self._resolve(dtype)
-        source = _arrow_schema(self._table(table.identifier).schema())
-        return _shape(source.empty_table(), table.time_column).drop_columns([SYMBOL_COLUMN]).schema
+        table, resample = self._resolve(dtype)
+        columns = self._answer_columns(table, resample, None)
+        layout = self._layout(table, self._data_columns(table) if columns is None else columns)
+        return layout.remove(layout.get_field_index(SYMBOL_COLUMN))
 
     def aggregations(self, dtype: DataType | str) -> dict[str, str]:
         """The aggregation of each data column (`first`, `last`, `sum`, `avg`, `min`, `max`) that `dtype`'s table
@@ -1363,6 +1409,35 @@ class IcebergLakeReader(IReader):
         tail = aggregate(rows, self._aggs_for(base, names), table.timeframe)
         return pa.concat_tables([head, tail.cast(head.schema)])
 
+    def _composed(
+        self, table: LakeTable, interval: str, symbols: list[str] | None, start, stop, columns: list[str] | None
+    ) -> pa.Table:
+        """The rows a resample of the table aggregates: the `interval` rollup's for the whole intervals of
+        [start, stop) inside the rollup's span, the table's own for the rest (part of an interval at either end, and
+        anything outside that span). No part reads before `start` or at or after `stop`."""
+        names = self._data_columns(table) if columns is None else columns
+        rollup = table.rollups[interval]
+        parts = [(table.identifier, table.time_column, start, stop)]
+        span = self._span(rollup, TIME_COLUMN)
+        if span is not None:
+            step = pd.Timedelta(interval)
+            first, end = pd.Timestamp(span[0]), pd.Timestamp(span[1]) + step
+            low = first if start is None else max(start.ceil(step), first)
+            high = end if stop is None else min(stop.floor(step), end)
+            if low < high:
+                parts = [(rollup, TIME_COLUMN, low, high)]
+                if start is None or start < low:
+                    parts.append((table.identifier, table.time_column, start, low))
+                if stop is None or high < stop:
+                    parts.append((table.identifier, table.time_column, high, stop))
+        layout = self._layout(table, names)
+
+        def read(part: tuple) -> pa.Table:
+            identifier, time_column, low, high = part
+            return self._read(identifier, time_column, symbols, low, high, names).select(layout.names).cast(layout)
+
+        return pa.concat_tables(list(_pool("tables").map(read, parts)))
+
     def _block(
         self,
         table: LakeTable,
@@ -1379,7 +1454,11 @@ class IcebergLakeReader(IReader):
             source = replace(table, identifier=rollup, timeframe=resample, rollups={}, base=table.identifier)
         else:
             source = table
-        data = self._bars(source, symbols, start, stop, columns)
+        via = self._rollup_for(table, resample, columns) if rollup is None else None
+        if via:
+            data = self._composed(table, via, symbols, start, stop, columns)
+        else:
+            data = self._bars(source, symbols, start, stop, columns)
         if resample and rollup is None:
             columns = [n for n in data.column_names if n not in (TIME_COLUMN, SYMBOL_COLUMN)]
             data = aggregate(data, self._aggs_for(table, columns), resample)
@@ -1417,35 +1496,65 @@ class IcebergLakeReader(IReader):
         columns = kwargs.get("columns")
         if columns is not None:
             columns = [columns] if isinstance(columns, str) else list(columns)
+        columns = self._answer_columns(table, resample, columns)
         if isinstance(data_id, str):
             symbols = [data_id]
         else:
             symbols = list(data_id) or None
 
-        start_ts, stop_ts = handle_start_stop(start, stop, convert=pd.Timestamp)
+        start_ts, stop_ts = (_naive_utc(t) for t in handle_start_stop(start, stop, convert=pd.Timestamp))
         if chunksize <= 0:
             return self._block(table, resample, dtype, data_id, symbols, start_ts, stop_ts, columns)
 
         timeframe = resample or table.timeframe or ""
         if not timeframe:
             return self._stream(table, dtype, data_id, symbols, start_ts, stop_ts, chunksize, columns)
-        source = resample if resample and resample in table.rollups else table.timeframe or timeframe
+        windows = []
+        if start_ts is not None and stop_ts is not None:
+            for low, high, source in self._sources(table, resample, columns, start_ts, stop_ts):
+                windows += bar_windows(low, high, source, timeframe, chunksize)
         # - an open-ended range has no windows to cut: read it as one block
-        windows = bar_windows(start_ts, stop_ts, source, timeframe, chunksize) or [(start_ts, stop_ts)]
+        windows = windows or [(start_ts, stop_ts)]
         return (self._block(table, resample, dtype, data_id, symbols, w0, w1, columns) for w0, w1 in windows)
+
+    def _sources(
+        self, table: LakeTable, resample: str | None, columns: list[str] | None, start: pd.Timestamp, stop: pd.Timestamp
+    ) -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
+        """[start, stop) in consecutive parts, each with the timeframe of the table its rows are read from: a rollup
+        a resample composes from over the bars inside the rollup's span, the table's own elsewhere. Parts meet on the
+        bar grid."""
+        own = table.timeframe or resample or ""
+        if resample and resample in table.rollups:
+            return [(start, stop, resample)]
+        via = self._rollup_for(table, resample, columns)
+        span = self._span(table.rollups[via], TIME_COLUMN) if via else None
+        if span is None:
+            return [(start, stop, own)]
+        bar = pd.Timedelta(resample)
+        first = min(max(pd.Timestamp(span[0]).ceil(bar), start), stop)
+        end = max(min((pd.Timestamp(span[1]) + pd.Timedelta(via)).floor(bar), stop), first)
+        parts = [(start, first, own), (first, end, via), (end, stop, own)]
+        return [p for p in parts if p[0] < p[1]]
 
     def time_span(self, dtype: DataType | str) -> tuple[np.datetime64, np.datetime64]:
         """First and last stamp, across all symbols, of the table that answers `dtype` (the base table of a
         resample), from its manifests' column bounds: no data file is read."""
         table, _ = self._resolve(dtype)
-        name = ".".join(table.identifier)
-        source = self._table(table.identifier)
-        unit = _arrow_schema(source.schema()).field(table.time_column).type.unit
-        live = [e for e in self._files.entries(table.identifier, source, table.time_column) if e.data_file.record_count]
+        span = self._span(table.identifier, table.time_column)
+        if span is None:
+            raise ValueError(f"{'.'.join(table.identifier)} has no rows")
+        return span
+
+    def _span(self, identifier: tuple[str, ...], time_column: str) -> tuple[np.datetime64, np.datetime64] | None:
+        """First and last stamp of a table across all symbols, from its manifests' column bounds; None when it has
+        no rows."""
+        source = self._table(identifier)
+        unit = _arrow_schema(source.schema()).field(time_column).type.unit
+        live = [e for e in self._files.entries(identifier, source, time_column) if e.data_file.record_count]
         if not live:
-            raise ValueError(f"{name} has no rows")
+            return None
         if any(e.time_low is None or e.time_high is None for e in live):
-            raise ValueError(f"{name}: a data file carries no {table.time_column} bounds")
+            raise ValueError(f"{'.'.join(identifier)}: a data file carries no {time_column} bounds")
         return (
             np.datetime64(min(e.time_low for e in live), unit),  # type: ignore[type-var]
             np.datetime64(max(e.time_high for e in live), unit),  # type: ignore[type-var]

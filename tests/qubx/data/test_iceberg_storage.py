@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -972,7 +973,7 @@ def test_a_raw_table_never_borrows_a_same_stem_feature_familys_rollups(catalog, 
     assert (str(s), str(e)) == ("2026-08-10T00:00:00.000000", "2026-08-10T00:00:09.000000")
 
 
-def test_a_resample_aggregates_the_base_table_not_a_finer_rollup(catalog, lake):
+def test_a_resample_inside_one_rollup_interval_aggregates_the_base_table(catalog, lake):
     """With `_1m` and `_1h` present and no `_1d`, half an hour of minutes sums to 0..29, the 00:00 hour to 0..59."""
     _rollup(catalog, "binance_perp", "1h")
     reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
@@ -1777,6 +1778,327 @@ def test_time_span_of_an_empty_table_is_an_error(catalog):
     _create(catalog, ("binance_perp", "bar_stats_1m"), STATS_SCHEMA, _feature_props("bar_stats", "1m"))
     with pytest.raises(ValueError, match="bar_stats_1m has no rows"):
         IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"].time_span("bar_stats")
+
+
+# - a 1m candles table as the lake holds one: float32 volumes, an int32 count, and the two averages
+LAKE_CANDLE_AGGS = OHLC_AGGS | {
+    "quote_volume": "sum",
+    "taker_buy_volume": "sum",
+    "taker_buy_quote_volume": "sum",
+    "count": "sum",
+    "vwap": "avg",
+    "twap": "avg",
+}
+LAKE_CANDLES_SCHEMA = pa.schema(
+    [
+        pa.field("timestamp", pa.timestamp("us"), nullable=False),
+        pa.field("symbol", pa.string(), nullable=False),
+        *(pa.field(c, pa.float64(), nullable=False) for c in ("open", "high", "low", "close")),
+        pa.field("volume", pa.float32(), nullable=False),
+        pa.field("quote_volume", pa.float32(), nullable=False),
+        pa.field("taker_buy_volume", pa.float64(), nullable=False),
+        pa.field("taker_buy_quote_volume", pa.float64(), nullable=False),
+        pa.field("count", pa.int32(), nullable=False),
+        pa.field("vwap", pa.float64()),
+        pa.field("twap", pa.float64()),
+    ]
+)
+COMPOSED_COLUMNS = [c for c, op in LAKE_CANDLE_AGGS.items() if op != "avg"]
+EXACT_COLUMNS = ("timestamp", "open", "high", "low", "close", "count")
+
+
+def _minute_candles(symbols: list[str], first: dt.date, days: int, seed: int = 0) -> pa.Table:
+    """Random-walk minutes of each symbol, about 2 % of them missing, ordered as the lake's day files are (day,
+    symbol, time). The first symbol lists a third of the way in, the last delists two thirds of the way."""
+    rng = np.random.default_rng(seed)
+    total = days * 1440
+    parts = []
+    for i, symbol in enumerate(symbols):
+        minutes = np.arange(total)
+        keep = rng.random(total) > 0.02
+        if i == 0:
+            keep &= minutes >= total // 3
+        if i == len(symbols) - 1 and i > 0:
+            keep &= minutes < 2 * total // 3
+        minutes = minutes[keep]
+        n = len(minutes)
+        close = 10.0 * (i + 1) * np.exp(np.cumsum(rng.normal(0, 1e-3, n)))
+        open_ = close * np.exp(rng.normal(0, 5e-4, n))
+        high = np.maximum(open_, close) * (1 + rng.random(n) * 1e-3)
+        low = np.minimum(open_, close) * (1 - rng.random(n) * 1e-3)
+        volume = rng.gamma(2.0, 50.0, n)
+        taker = volume * rng.random(n)
+        parts.append(
+            {
+                "minute": minutes,
+                "symbol": np.full(n, i),
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume.astype(np.float32),
+                "quote_volume": (volume * close).astype(np.float32),
+                "taker_buy_volume": taker,
+                "taker_buy_quote_volume": taker * close,
+                "count": rng.integers(1, 500, n).astype(np.int32),
+                "vwap": (high + low + close) / 3,
+                "twap": (open_ + close) / 2,
+            }
+        )
+    columns = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+    order = np.lexsort((columns["minute"], columns["symbol"], columns["minute"] // 1440))
+    stamps = np.datetime64(first, "us") + columns.pop("minute")[order].astype("timedelta64[m]")
+    names = np.array(symbols)[columns.pop("symbol")[order]]
+    data = {"timestamp": stamps, "symbol": names} | {k: v[order] for k, v in columns.items()}
+    return pa.Table.from_pydict(data, schema=LAKE_CANDLES_SCHEMA)
+
+
+def _lake_candles(catalog, minutes: pa.Table, rolled_from: pa.Table | None = None) -> None:
+    """`candles_1m` holding `minutes`, and its `_1h` rollup built from `rolled_from` (the minutes by default) as the
+    lake builds it."""
+    props = {"dvault.kind": "feature", "dvault.kernel": "candles", "dvault.interval": "1m"}
+    props |= {f"dvault.agg.{c}": op for c, op in LAKE_CANDLE_AGGS.items()}
+    base = _create(catalog, ("binance_perp", "candles_1m"), LAKE_CANDLES_SCHEMA, props, ("timestamp", DayTransform()))
+    base.append(minutes)
+    rollup_props = props | {
+        "dvault.kind": "rollup",
+        "dvault.interval": "1h",
+        "dvault.rollup_of": "binance_perp.candles_1m",
+    }
+    rollup = _create(
+        catalog, ("binance_perp", "candles_1h"), LAKE_CANDLES_SCHEMA, rollup_props, ("timestamp", MonthTransform())
+    )
+    source = minutes if rolled_from is None else rolled_from
+    if source.num_rows:
+        rollup.append(aggregate(source, LAKE_CANDLE_AGGS, "1h").cast(LAKE_CANDLES_SCHEMA))
+
+
+def _between(minutes: pa.Table, start, stop) -> pa.Table:
+    t = minutes.column("timestamp")
+    return minutes.filter(
+        pc.and_(
+            pc.greater_equal(t, pa.scalar(pd.Timestamp(start), t.type)),
+            pc.less(t, pa.scalar(pd.Timestamp(stop), t.type)),
+        )
+    )
+
+
+def _minute_resample(minutes: pa.Table, start, stop, timeframe: str, columns: list[str]) -> pa.Table:
+    """The bars of [start, stop) resampled from the minutes alone."""
+    rows = _between(minutes, start, stop).select(["timestamp", "symbol", *columns])
+    return aggregate(rows, {c: LAKE_CANDLE_AGGS[c] for c in columns}, timeframe)
+
+
+def _by_symbol(blocks) -> dict[str, pa.Table]:
+    """One table per symbol of one or more read results."""
+    parts: dict[str, list[pa.Table]] = {}
+    for block in blocks:
+        for raw in block if isinstance(block, RawMultiData) else [block]:
+            if len(raw):
+                parts.setdefault(raw.data_id, []).append(pa.Table.from_batches([raw.data]))
+    return {s: pa.concat_tables(p) for s, p in parts.items()}
+
+
+def _assert_bars_equal(got: dict[str, pa.Table], expected: pa.Table) -> None:
+    """Stamps, prices and counts identical; float32 sums within float32 precision, float64 sums within float64's."""
+    want = {
+        s: expected.filter(pc.equal(expected.column("symbol"), s)).drop_columns(["symbol"])
+        for s in pc.unique(expected.column("symbol")).to_pylist()
+    }
+    assert sorted(got) == sorted(want)
+    for symbol, bars in want.items():
+        mine = got[symbol]
+        assert mine.schema == bars.schema, symbol
+        for name in bars.column_names:
+            if name in EXACT_COLUMNS:
+                assert mine.column(name).equals(bars.column(name)), (symbol, name)
+            else:
+                rtol = 4 * np.finfo(np.float32).eps if bars.schema.field(name).type == pa.float32() else 1e-12
+                np.testing.assert_allclose(mine.column(name).to_numpy(), bars.column(name).to_numpy(), rtol=rtol)
+
+
+def _read_spy(monkeypatch) -> list[tuple[str, pd.Timestamp | None, pd.Timestamp | None]]:
+    """Every table read a reader makes: the table's name and the range read."""
+    seen: list[tuple[str, pd.Timestamp | None, pd.Timestamp | None]] = []
+    original = IcebergLakeReader._read
+
+    def record(self, identifier, time_column, symbols, start, stop, columns=None):
+        seen.append((identifier[-1], start, stop))
+        return original(self, identifier, time_column, symbols, start, stop, columns)
+
+    monkeypatch.setattr(IcebergLakeReader, "_read", record)
+    return seen
+
+
+def _inside(seen, start, stop) -> bool:
+    return all(lo is not None and hi is not None and start <= lo and hi <= stop for _, lo, hi in seen)
+
+
+TWENTY = [f"S{i:02d}USDT" for i in range(20)]
+QUARTER_START = dt.date(2026, 8, 1)
+QUARTER_DAYS = 92
+
+
+@pytest.fixture(scope="module")
+def quarter_candles(tmp_path_factory):
+    """20 symbols x 3 months of 1m candles and their `_1h` rollup."""
+    root = tmp_path_factory.mktemp("quarter")
+    catalog = SqlCatalog("quarter", **{"uri": f"sqlite:///{root}/cat.db", "warehouse": f"file://{root}"})
+    minutes = _minute_candles(TWENTY, QUARTER_START, QUARTER_DAYS)
+    _lake_candles(catalog, minutes)
+    return catalog, minutes
+
+
+def test_ohlc_4h_from_the_rollup_equals_the_minute_resample_over_20_symbols_and_3_months(quarter_candles, monkeypatch):
+    catalog, minutes = quarter_candles
+    reader = IcebergLakeStorage.from_catalog(catalog, disk_cache_mb=0)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-01T00:20:05"), pd.Timestamp("2026-10-31T13:37:05")
+    expected = _minute_resample(minutes, start, stop, "4h", COMPOSED_COLUMNS)
+    assert expected.num_rows > 10_000
+
+    _assert_bars_equal(_by_symbol([reader.read([], "ohlc(4h)", start, stop)]), expected)
+    assert sorted(seen) == [
+        ("candles_1h", pd.Timestamp("2026-08-01T01:00"), pd.Timestamp("2026-10-31T13:00")),
+        ("candles_1m", start, pd.Timestamp("2026-08-01T01:00")),
+        ("candles_1m", pd.Timestamp("2026-10-31T13:00"), stop),
+    ]
+
+    seen.clear()
+    chunks = list(reader.read([], "ohlc(4h)", start, stop, chunksize=500))
+    assert len(chunks) > 1
+    _assert_bars_equal(_by_symbol(chunks), expected)
+    assert _inside(seen, start, stop) and {name for name, _, _ in seen} == {"candles_1h", "candles_1m"}
+
+    # - minute-aligned and :05-second ranges, some inside one hour, over every timeframe the `_1h` rollup divides
+    rng = np.random.default_rng(7)
+    first = pd.Timestamp(QUARTER_START)
+    for _ in range(40):
+        timeframe = str(rng.choice(["2h", "3h", "4h", "6h", "12h", "1d"]))
+        low = first + pd.Timedelta(minutes=int(rng.integers(0, (QUARTER_DAYS - 10) * 1440)))
+        low += pd.Timedelta(seconds=int(rng.choice([0, 5])))
+        high = low + pd.Timedelta(minutes=int(rng.choice([rng.integers(1, 60), rng.integers(60, 10 * 1440)])))
+        symbols = sorted(rng.choice(TWENTY, size=3, replace=False).tolist())
+        seen.clear()
+        got = _by_symbol([reader.read(symbols, f"ohlc({timeframe})", low, high)])
+        want = _minute_resample(minutes, low, high, timeframe, COMPOSED_COLUMNS)
+        want = want.filter(pc.is_in(want.column("symbol"), pa.array(symbols)))
+        _assert_bars_equal(got, want)
+        assert _inside(seen, low, high), (timeframe, low, high, seen)
+
+
+THREE = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+THREE_DAYS = (dt.date(2026, 8, 10), 3)
+
+
+@pytest.fixture
+def hourly_candles(catalog):
+    """Three days of 1m candles of three symbols and their `_1h` rollup; the minutes are returned."""
+    minutes = _minute_candles(THREE, *THREE_DAYS, seed=1)
+    _lake_candles(catalog, minutes)
+    return minutes
+
+
+def test_a_resampled_ohlc_read_of_every_column_leaves_out_vwap_and_twap(catalog, hourly_candles):
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    for timeframe in ("4h", "5m"):
+        df = reader.read("BTCUSDT", f"ohlc({timeframe})", "2026-08-10T00:20", "2026-08-12T13:30").to_pd()
+        assert list(df.columns) == COMPOSED_COLUMNS
+        assert reader.schema(f"ohlc({timeframe})").names == ["timestamp", *COMPOSED_COLUMNS]
+        assert set(reader.aggregations(f"ohlc({timeframe})")) == set(COMPOSED_COLUMNS)
+    # - a rollup's own timeframe and the minutes are no resample: they keep the averages
+    every = [c for c in LAKE_CANDLES_SCHEMA.names if c not in ("timestamp", "symbol")]
+    for request in ("ohlc(1h)", "ohlc(1m)", "ohlc"):
+        df = reader.read("BTCUSDT", request, "2026-08-10T00:20", "2026-08-12T13:30").to_pd()
+        assert list(df.columns) == every
+        assert reader.schema(request).names == ["timestamp", *every]
+
+
+def test_a_resampled_ohlc_read_naming_vwap_reads_the_minutes_alone(catalog, hourly_candles, monkeypatch):
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-10T00:20"), pd.Timestamp("2026-08-12T13:30")
+    got = _by_symbol([reader.read(THREE, "ohlc(4h)", start, stop, columns=["close", "vwap"])])
+    assert seen == [("candles_1m", start, stop)]
+    _assert_bars_equal(got, _minute_resample(hourly_candles, start, stop, "4h", ["close", "vwap"]))
+
+    seen.clear()
+    reader.read(THREE, "ohlc(4h)", start, stop, columns=["close", "volume"])
+    assert {name for name, _, _ in seen} == {"candles_1h", "candles_1m"}
+
+
+def test_a_resample_reads_the_minutes_outside_the_rollups_span(catalog, monkeypatch):
+    """The rollup holds only the middle day: the first and the last day come from the minutes."""
+    minutes = _minute_candles(THREE, *THREE_DAYS, seed=2)
+    _lake_candles(catalog, minutes, rolled_from=_between(minutes, "2026-08-11", "2026-08-12"))
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-10T00:20:05"), pd.Timestamp("2026-08-12T21:10")
+    got = _by_symbol([reader.read([], "ohlc(4h)", start, stop)])
+    _assert_bars_equal(got, _minute_resample(minutes, start, stop, "4h", COMPOSED_COLUMNS))
+    assert sorted(seen) == [
+        ("candles_1h", pd.Timestamp("2026-08-11"), pd.Timestamp("2026-08-12")),
+        ("candles_1m", start, pd.Timestamp("2026-08-11")),
+        ("candles_1m", pd.Timestamp("2026-08-12"), stop),
+    ]
+
+
+def test_a_resample_over_an_empty_rollup_reads_the_minutes(catalog, monkeypatch):
+    minutes = _minute_candles(THREE, *THREE_DAYS, seed=3)
+    _lake_candles(catalog, minutes, rolled_from=minutes.slice(0, 0))
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-10T00:20"), pd.Timestamp("2026-08-12T13:30")
+    got = _by_symbol([reader.read([], "ohlc(4h)", start, stop)])
+    _assert_bars_equal(got, _minute_resample(minutes, start, stop, "4h", COMPOSED_COLUMNS))
+    assert seen == [("candles_1m", start, stop)]
+
+
+def test_a_resample_with_zoned_bounds_reads_as_one_with_utc_bounds(catalog, hourly_candles):
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    naive = reader.read("ETHUSDT", "ohlc(4h)", "2026-08-10T00:20", "2026-08-12T13:30").to_pd()
+    zoned = reader.read(
+        "ETHUSDT",
+        "ohlc(4h)",
+        pd.Timestamp("2026-08-10T03:20", tz="Europe/Kyiv"),
+        pd.Timestamp("2026-08-12T16:30", tz="Europe/Kyiv"),
+    ).to_pd()
+    pd.testing.assert_frame_equal(zoned, naive)
+
+
+def test_a_feature_resample_takes_the_rollup_only_when_every_column_composes(catalog, lake, monkeypatch):
+    _rollup(catalog, "binance_perp", "1h")
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    df = reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10T00:20", "2026-08-11T01:30").to_pd()
+    # - `mean_score` averages: a feature family keeps it and reads the minutes alone
+    assert list(df.columns) == list(STATS_AGGS)
+    assert {name for name, _, _ in seen} == {"bar_stats_1m"}
+
+    seen.clear()
+    df = reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10T00:20", "2026-08-11T01:30", columns=["buy_volume"])
+    assert df.to_pd()["buy_volume"].tolist() == [sum(range(20, 120)), sum(range(90))]
+    assert sorted(seen) == [
+        ("bar_stats_1h", pd.Timestamp("2026-08-10T01:00"), pd.Timestamp("2026-08-11T01:00")),
+        ("bar_stats_1m", pd.Timestamp("2026-08-10T00:20"), pd.Timestamp("2026-08-10T01:00")),
+        ("bar_stats_1m", pd.Timestamp("2026-08-11T01:00"), pd.Timestamp("2026-08-11T01:30")),
+    ]
+
+
+@pytest.mark.parametrize("rolled", [None, ("2026-08-11", "2026-08-12"), ("2026-08-10", "2026-08-13")])
+def test_a_chunked_resample_window_holds_chunksize_rows_of_the_table_it_reads(catalog, monkeypatch, rolled):
+    """With no rollup rows, the middle day's or all three days': a window inside the rollup's span holds `chunksize`
+    of its hours, any other `chunksize` minutes."""
+    minutes = _minute_candles(THREE, *THREE_DAYS, seed=4)
+    _lake_candles(catalog, minutes, rolled_from=_between(minutes, *rolled) if rolled else minutes.slice(0, 0))
+    reader = IcebergLakeStorage.from_catalog(catalog)["BINANCE.UM", "SWAP"]
+    seen = _read_spy(monkeypatch)
+    start, stop = pd.Timestamp("2026-08-10T00:20:05"), pd.Timestamp("2026-08-12T21:10")
+    chunks = list(reader.read([], "ohlc(4h)", start, stop, chunksize=480))
+    _assert_bars_equal(_by_symbol(chunks), _minute_resample(minutes, start, stop, "4h", COMPOSED_COLUMNS))
+    longest = {"candles_1m": pd.Timedelta(minutes=480), "candles_1h": pd.Timedelta(hours=480)}
+    assert all(high - low <= longest[name] for name, low, high in seen), seen
+    assert ("candles_1h" in {name for name, _, _ in seen}) == (rolled is not None)
 
 
 def test_a_read_outside_the_planned_column_chunks_is_an_error(lake, monkeypatch):
