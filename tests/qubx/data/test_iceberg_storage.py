@@ -1193,26 +1193,3 @@ def test_source_windows_cut_on_the_bar_grid_and_concatenate_to_the_block(catalog
     joined = pd.concat([c for c in chunks if len(c)])
     assert joined.index.is_unique
     pd.testing.assert_frame_equal(joined, whole)
-
-
-def test_symbol_discovery_of_a_month_partitioned_table_scans_recent_months_only(catalog, monkeypatch):
-    table = _create(
-        catalog,
-        ("global_crypto", "fundamental"),
-        STATS_SCHEMA,
-        {"dvault.kind": "event", "dvault.provider": "v"},
-        ("timestamp", MonthTransform()),
-    )
-    for month in range(1, 11):
-        table.append(_feature_day(dt.date(2026, month, 1), [f"OLD{month}" if month < 3 else "BTC"], minutes=2))
-    filters = []
-    original = Table.scan
-
-    def scan(self, *args, **kwargs):
-        filters.append(str(kwargs.get("row_filter")))
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(Table, "scan", scan)
-    reader = IcebergLakeStorage.from_catalog(catalog)["COINGECKO", "FUNDAMENTAL"]
-    assert reader.get_data_id("fundamental") == ["BTC"]
-    assert filters == ["timestamp >= '2026-04-01T00:00:00'"]

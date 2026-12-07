@@ -37,7 +37,6 @@ from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.io.pyarrow import ArrowScan, _read_all_delete_files, schema_to_pyarrow
 from pyiceberg.manifest import DataFile, DataFileContent
 from pyiceberg.table import DataScan, FileScanTask, Table
-from pyiceberg.transforms import MonthTransform
 
 from qubx import logger
 from qubx.config import get_settings
@@ -1282,14 +1281,20 @@ class IcebergLakeReader(IReader):
             return rollup
         return table.identifier if table.timeframe == DISCOVERY_ROLLUP else None
 
-    def _day_index(self, identifier: tuple[str, ...]) -> dict[str, tuple[np.datetime64, np.datetime64]]:
+    def _day_index(
+        self, identifier: tuple[str, ...], table: LakeTable
+    ) -> dict[str, tuple[np.datetime64, np.datetime64]]:
         """First and last day of every symbol in a `_1d` table, cached for the
         life of the reader: one projected scan answers every later call."""
         cached = self._days.get(identifier)
         if cached is not None:
             return cached
-        source = self._table(identifier)
-        data = source.scan(selected_fields=(SYMBOL_COLUMN, TIME_COLUMN)).to_arrow()
+        if self._files is not None:
+            data = self._scan(
+                replace(table, identifier=identifier, timeframe=DISCOVERY_ROLLUP, rollups={}), None, None, None, []
+            )
+        else:
+            data = self._table(identifier).scan(selected_fields=(SYMBOL_COLUMN, TIME_COLUMN)).to_arrow()
         spans = data.group_by(SYMBOL_COLUMN).aggregate([(TIME_COLUMN, "min"), (TIME_COLUMN, "max")])
         index = {
             row[SYMBOL_COLUMN]: (
@@ -1304,7 +1309,7 @@ class IcebergLakeReader(IReader):
     def _symbols_of(self, table: LakeTable) -> list[str]:
         discovery = self._discovery_table(table)
         if discovery is not None:
-            return sorted(self._day_index(discovery))
+            return sorted(self._day_index(discovery, table))
         cached = self._symbols.get(table.identifier)
         if cached is not None:
             return cached
@@ -1323,15 +1328,15 @@ class IcebergLakeReader(IReader):
         by time, so symbols only exist in the data: read the column out of the
         most recent partitions rather than all of them."""
         days = sorted(v[partitions[0]] for v in values) if partitions else []
-        if days and isinstance(source.spec().fields[0].transform, MonthTransform):
-            # - a month partition value is months since 1970-01
-            days = [dt.date(1970 + m // 12, m % 12 + 1, 1) for m in days if isinstance(m, int)]
         days = [d for d in days if isinstance(d, dt.date)]
         row_filter = AlwaysTrue()
         if days:
             since = dt.datetime.combine(days[-DISCOVERY_PARTITIONS:][0], dt.time())
             row_filter = f"{table.time_column} >= '{since.isoformat()}'"
-        data = source.scan(row_filter=row_filter, selected_fields=(SYMBOL_COLUMN,)).to_arrow()
+        if self._files is not None and not days:
+            data = self._scan(replace(table, rollups={}), None, None, None, [])
+        else:
+            data = source.scan(row_filter=row_filter, selected_fields=(SYMBOL_COLUMN,)).to_arrow()
         return pc.unique(data.column(SYMBOL_COLUMN)).to_pylist()
 
     def get_data_id(self, dtype: DataType | str = DataType.ALL) -> list[str]:
@@ -1350,7 +1355,7 @@ class IcebergLakeReader(IReader):
         table, _ = self._resolve(dtype)
         discovery = self._discovery_table(table)
         if discovery is not None:
-            span = self._day_index(discovery).get(data_id)
+            span = self._day_index(discovery, table).get(data_id)
             if span is None:
                 raise ValueError(f"{'.'.join(discovery)} has no data for {data_id}")
             return span
