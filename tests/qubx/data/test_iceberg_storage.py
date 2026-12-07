@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import queue
 import re
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1676,16 +1677,67 @@ def test_a_child_forked_during_an_s3_request_reads_from_s3(s3_lake):
     assert len(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")) == 120
     # - a parent thread's request stays in flight across the fork, holding Arrow's S3 client lock
     server.stall.set()
-    busy = threading.Thread(target=reader.read, args=("ETHUSDT", "bar_stats", "2026-08-11", "2026-08-12"))
+    parent_rows = []
+    busy = threading.Thread(
+        target=lambda: parent_rows.append(len(reader.read("ETHUSDT", "bar_stats", "2026-08-11", "2026-08-12")))
+    )
     busy.start()
     assert server.stalled.wait(5)
     got = _in_forked_child(lambda: reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12").to_pd(), 20.0)
     busy.join()
+    assert parent_rows == [120]
     assert got is not None, "the child hung"
     assert got[0] == "ok", got
     expected = reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12").to_pd()
     assert len(expected) == 120
     pd.testing.assert_frame_equal(got[1], expected)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork") or not hasattr(signal, "setitimer"), reason="needs fork and setitimer")
+def test_a_fork_interrupted_while_it_waits_for_a_request_leaves_the_parent_reading(lake):
+    reader = lake["BINANCE.UM", "SWAP"]
+    assert len(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")) == 120
+    inside, release = threading.Event(), threading.Event()
+
+    def in_flight():
+        with iceberg._REQUESTS.request():
+            inside.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=in_flight)
+    holder.start()
+    assert inside.wait(5)
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        # - lands while the fork waits for the request in flight; CPython prints it and forks anyway
+        signal.setitimer(signal.ITIMER_REAL, 1.0)
+        got = _in_forked_child(lambda: len(reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12")), 20.0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        release.set()
+        holder.join()
+    assert got is not None, "the child hung"
+    assert got[0] == "error" and "forked during a lake request" in got[1], got
+    rows = []
+    later = threading.Thread(
+        target=lambda: rows.append(len(reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12"))), daemon=True
+    )
+    later.start()
+    later.join(10)
+    assert rows == [120]
+
+
+def test_the_lake_file_io_opens_no_data_file_whole(lake):
+    lake["BINANCE.UM", "SWAP"].read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")
+    table = lake._files.table(("binance_perp", "bar_stats_1m"))
+    data_file = table.inspect.files().to_pylist()[0]["file_path"]
+    with pytest.raises(ValueError, match="by range only"):
+        table.io.new_input(data_file)
 
 
 def test_a_reader_needs_a_catalog_or_the_files_of_its_storage():

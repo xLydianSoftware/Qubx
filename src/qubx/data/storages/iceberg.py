@@ -412,13 +412,13 @@ class FileBytesCache:
             self.size = 0
 
 
-# - held across every `_locked` section; a fork waits for it, so no child holds a file lock its parent took
+# - one thread of a process in `_locked` at a time: a process's file lock does not exclude its own threads
 _FILE_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
 def _locked(path: str) -> Iterator[None]:
-    """An exclusive lock on the file at `path`, across processes and threads."""
+    """An exclusive lock on the file at `path`, across processes and threads. A forked child does not hold it."""
     with _FILE_LOCK, open(path, "a+b") as f:
         if os.name == "nt":
             import msvcrt
@@ -433,8 +433,9 @@ def _locked(path: str) -> Iterator[None]:
         else:
             import fcntl
 
-            # - held by every process with the file open, released when the last closes it
-            fcntl.flock(f, fcntl.LOCK_EX)
+            # - a POSIX record lock belongs to this process alone and is not inherited by a fork. Closing any of the
+            # - process's descriptors of the file releases it, and only this function opens the file
+            fcntl.lockf(f, fcntl.LOCK_EX)
             yield
 
 
@@ -559,12 +560,17 @@ class _Requests:
     def reset(self) -> None:
         self._changed = threading.Condition()
         self._busy = 0
-        self._forking = False
+        # - the thread whose fork holds new requests back
+        self._holder: int | None = None
+        # - forked while a request was in flight: an S3 client built here would hang
+        self._split = False
 
     @contextlib.contextmanager
     def request(self) -> Iterator[None]:
         with self._changed:
-            self._changed.wait_for(lambda: not self._forking)
+            if self._split:
+                raise RuntimeError("this process was forked during a lake request, so it cannot read the lake")
+            self._changed.wait_for(lambda: self._holder is None)
             self._busy += 1
         try:
             yield
@@ -574,16 +580,28 @@ class _Requests:
                 self._changed.notify_all()
 
     def quiet(self) -> None:
-        """Wait for the requests in flight, and hold new ones until `resume`."""
+        """Wait for the requests in flight, and hold new ones until `resume`. Interrupted, it holds none."""
         with self._changed:
-            self._changed.wait_for(lambda: not self._forking)
-            self._forking = True
-            self._changed.wait_for(lambda: self._busy == 0)
+            self._changed.wait_for(lambda: self._holder is None)
+            try:
+                self._holder = threading.get_ident()
+                self._changed.wait_for(lambda: self._busy == 0)
+            except BaseException:
+                self._holder = None
+                self._changed.notify_all()
+                raise
 
     def resume(self) -> None:
+        """Let new requests in, if this thread held them."""
         with self._changed:
-            self._forking = False
-            self._changed.notify_all()
+            if self._holder == threading.get_ident():
+                self._holder = None
+                self._changed.notify_all()
+
+    def after_fork_in_child(self) -> None:
+        split = self._busy > 0
+        self.reset()
+        self._split = split
 
 
 # - every call into a lake FileIO or catalog that may reach the store runs in a `_REQUESTS.request()` section
@@ -644,10 +662,13 @@ class _LakeIO(FileIO):
         self._lock = threading.Lock()
 
     def new_input(self, location: str) -> InputFile:
+        """A manifest, read whole through the caches. A data file is read by range only (`read_range`)."""
+        if not location.endswith(".avro"):
+            raise ValueError(f"{location}: the lake reader reads a data file by range only")
         # - the first input of a store builds the FileIO's client for it
         with _REQUESTS.request():
             inner = self._inner.new_input(location)
-        return _CachedInputFile(inner, self._files) if location.endswith(".avro") else inner
+        return _CachedInputFile(inner, self._files)
 
     def new_output(self, location: str) -> OutputFile:
         with _REQUESTS.request():
@@ -687,23 +708,13 @@ _FORK_AWARE = weakref.WeakSet()
 _INHERITED: list[object] = []
 
 
-def _before_fork() -> None:
-    """A fork happens with no lake request in flight and no disk cache file lock held."""
-    _REQUESTS.quiet()
-    _FILE_LOCK.acquire()
-
-
-def _after_fork_in_parent() -> None:
-    _FILE_LOCK.release()
-    _REQUESTS.resume()
-
-
 def _after_fork_in_child() -> None:
-    """A forked child has none of its parent's threads and shares its sockets: its pools start empty, and every lake
-    object sets its parent's clients, handles and locks aside for its own."""
-    global _POOLS_LOCK
-    _FILE_LOCK.release()
-    _REQUESTS.reset()
+    """A forked child has none of its parent's threads and shares its sockets: its pools and locks start new, and
+    every lake object sets its parent's clients and handles aside for its own. It assumes nothing of the fork's
+    `quiet`, which a signal can interrupt."""
+    global _POOLS_LOCK, _FILE_LOCK
+    _REQUESTS.after_fork_in_child()
+    _FILE_LOCK = threading.Lock()
     _POOLS.clear()
     _POOLS_LOCK = threading.Lock()
     for o in list(_FORK_AWARE):
@@ -711,7 +722,7 @@ def _after_fork_in_child() -> None:
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_in_parent, after_in_child=_after_fork_in_child)
+    os.register_at_fork(before=_REQUESTS.quiet, after_in_parent=_REQUESTS.resume, after_in_child=_after_fork_in_child)
 
 
 def _pool(name: str) -> ThreadPoolExecutor:
