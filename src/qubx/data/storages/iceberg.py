@@ -76,7 +76,8 @@ FOOTER_READ_BYTES = 256 * 1024
 # - column chunks closer than this are fetched in one request, up to RANGE_MAX_BYTES a request
 RANGE_HOLE_BYTES = 512 * 1024
 RANGE_MAX_BYTES = 16 * 2**20
-# - requests in flight per process: R2 gains nothing past 8
+# - threads of each process-wide pool (`io` and `files`): the store gave nothing past 8 requests in flight, and lost
+# - nothing at 16
 FETCH_WORKERS = 16
 
 _OP_SQL = {
@@ -397,23 +398,44 @@ class FileBytesCache:
             self.size = 0
 
 
+@contextlib.contextmanager
+def _locked(path: str) -> Iterator[None]:
+    """An exclusive lock on the file at `path`, across processes and threads."""
+    with open(path, "a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            # - released when the file is closed
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+
 class DiskCache:
     """
     Parts of lake files (column chunks, footers, whole manifests) on local disk, by file location and part name.
     Past `max_bytes` the least recently read are deleted, down to `EVICT_TO` of it; a read stamps a part's mtime.
-    Several processes can share a directory: a part is renamed into place once written, and the size is recounted
-    from disk at each eviction. A lake file is never rewritten in place, so a stored part stays valid.
+    Processes share a directory through its size file, which every write updates under a file lock; an eviction
+    recounts the store from disk. A lake file is never rewritten in place, so a stored part stays valid.
     """
 
     EVICT_TO = 0.8
+    SIZE_FILE = ".size"
+    LOCK_FILE = ".lock"
 
     def __init__(self, root: str, max_bytes: int) -> None:
         self.root = os.path.expanduser(root)
         self.max_bytes = max_bytes
         self.evicted = 0
-        # - counted on the first write, so a process that only reads never walks the store
-        self._size: int | None = None
-        self._lock = threading.Lock()
 
     def _path(self, location: str, part: str) -> str:
         digest = hashlib.sha1(location.encode()).hexdigest()
@@ -422,6 +444,8 @@ class DiskCache:
     def _walk(self) -> Iterator[tuple[str, int, float]]:
         for folder, _, names in os.walk(self.root):
             for name in names:
+                if folder == self.root:
+                    continue
                 path = os.path.join(folder, name)
                 try:
                     stat = os.stat(path)
@@ -436,29 +460,45 @@ class DiskCache:
                 data = f.read()
         except FileNotFoundError:
             return None
-        with contextlib.suppress(FileNotFoundError):
-            os.utime(path)
+        self.touch(location, part)
         return data
 
+    def touch(self, location: str, part: str) -> None:
+        """Stamp a part as read now."""
+        with contextlib.suppress(FileNotFoundError):
+            os.utime(self._path(location, part))
+
     def put(self, location: str, part: str, data: pa.Buffer) -> None:
-        if data.size > self.max_bytes:
-            return
         path = self._path(location, part)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if data.size > self.max_bytes or os.path.exists(path):
+            return
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, path)
         except FileNotFoundError:
-            # - another process evicted the half-written part
+            # - an eviction removed the part's folder or its half-written file
             return
-        with self._lock:
-            self._size = sum(f[1] for f in self._walk()) if self._size is None else self._size + data.size
-            if self._size > self.max_bytes:
-                self._evict()
+        with _locked(os.path.join(self.root, self.LOCK_FILE)):
+            size = self._stored_size()
+            size = sum(f[1] for f in self._walk()) if size is None else size + data.size
+            if size > self.max_bytes:
+                size = self._evict()
+            with open(os.path.join(self.root, self.SIZE_FILE), "w") as f:
+                f.write(str(size))
 
-    def _evict(self) -> None:
+    def _stored_size(self) -> int | None:
+        try:
+            with open(os.path.join(self.root, self.SIZE_FILE)) as f:
+                return int(f.read())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def _evict(self) -> int:
+        """Delete the least recently read parts, and folders left empty, down to `EVICT_TO` of the cap; the size
+        left on disk."""
         files = sorted(self._walk(), key=lambda f: f[2])
         size = sum(f[1] for f in files)
         for path, file_size, _ in files:
@@ -467,8 +507,12 @@ class DiskCache:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path)
                 self.evicted += 1
+            folder = os.path.dirname(path)
+            with contextlib.suppress(OSError):
+                os.rmdir(folder)
+                os.rmdir(os.path.dirname(folder))
             size -= file_size
-        self._size = size
+        return size
 
 
 # - names of the parts of a lake file the caches keep
@@ -546,6 +590,17 @@ class _LakeIO(FileIO):
 
 _POOLS: dict[str, ThreadPoolExecutor] = {}
 _POOLS_LOCK = threading.Lock()
+
+
+def _forget_pools() -> None:
+    """A forked child has none of its parent's threads: its pools start empty."""
+    global _POOLS_LOCK
+    _POOLS.clear()
+    _POOLS_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_pools)
 
 
 def _pool(name: str) -> ThreadPoolExecutor:
@@ -831,6 +886,8 @@ class LakeFiles:
     def get(self, location: str, part: str) -> pa.Buffer | None:
         key = f"{location}#{part}"
         if self.memory is not None and (hit := self.memory.get(key)) is not None:
+            if self.disk is not None:
+                self.disk.touch(location, part)
             return hit
         if self.disk is None or (stored := self.disk.get(location, part)) is None:
             return None
@@ -899,7 +956,8 @@ class LakeFiles:
                 raise ValueError(f"{location}: its footer claims {need} of {size} bytes")
             if need > last.size:
                 last = io.read_range(location, size - need, need)
-            footer = last.slice(last.size - need)
+            # - a copy, so a cached footer does not hold the rest of the tail read
+            footer = pa.py_buffer(last.slice(last.size - need).to_pybytes())
             self.put(location, FOOTER, footer)
         # - Arrow parses a footer from any buffer that ends with it and starts with the magic
         parsed = pq.read_metadata(pa.BufferReader(pa.py_buffer(b"PAR1" + footer.to_pybytes())))
@@ -943,14 +1001,29 @@ class LakeFiles:
             self.strays += 1
         return io.read_range(location, offset, length)
 
-    def read_file(self, io: _LakeIO, entry: _FileEntry, plan: _Plan) -> pa.Table:
-        """The rows of one data file inside the plan: only the row groups whose statistics admit them are fetched."""
-        location, size = entry.data_file.file_path, entry.data_file.file_size_in_bytes
-        metadata, last = self.footer(io, location, size)
+    def _groups(
+        self, io: _LakeIO, entry: _FileEntry, plan: _Plan
+    ) -> tuple[pq.FileMetaData, pa.Buffer | None, _FileColumns, list[int]]:
+        """A data file's footer and the row groups whose statistics admit the plan."""
+        metadata, last = self.footer(io, entry.data_file.file_path, entry.data_file.file_size_in_bytes)
         columns = _file_columns(metadata, plan)
         groups = [g for g in range(metadata.num_row_groups) if _group_admits(metadata.row_group(g), columns, plan)]
+        return metadata, last, columns, groups
+
+    def _read_groups(
+        self,
+        io: _LakeIO,
+        entry: _FileEntry,
+        plan: _Plan,
+        metadata: pq.FileMetaData,
+        last: pa.Buffer | None,
+        columns: _FileColumns,
+        groups: list[int],
+    ) -> pa.Table:
+        """The plan's rows of some row groups of a data file: only their column chunks are fetched."""
         if not groups:
             return plan.schema.empty_table()
+        location, size = entry.data_file.file_path, entry.data_file.file_size_in_bytes
         wanted = [_chunk_range(metadata.row_group(g).column(c)) for g in groups for c in columns.leaves]
         sparse = _SparseFile(size, self.chunks(io, location, size, wanted, last), partial(self._stray, io, location))
         data = pq.ParquetFile(sparse, metadata=metadata, pre_buffer=False).read_row_groups(
@@ -959,6 +1032,17 @@ class LakeFiles:
         data = _conform(data, columns, plan)
         mask = _row_mask(data, plan)
         return data if mask is None else data.filter(mask)
+
+    def read_file(self, io: _LakeIO, entry: _FileEntry, plan: _Plan) -> pa.Table:
+        """The plan's rows of one data file."""
+        metadata, last, columns, groups = self._groups(io, entry, plan)
+        return self._read_groups(io, entry, plan, metadata, last, columns, groups)
+
+    def stream_file(self, io: _LakeIO, entry: _FileEntry, plan: _Plan) -> Iterator[pa.Table]:
+        """The plan's rows of one data file, one row group at a time."""
+        metadata, last, columns, groups = self._groups(io, entry, plan)
+        for g in groups:
+            yield self._read_groups(io, entry, plan, metadata, last, columns, [g])
 
     def read(self, io: _LakeIO, entries: list[_FileEntry], plan: _Plan) -> list[pa.Table]:
         return list(_pool("files").map(lambda e: self.read_file(io, e, plan), entries))
@@ -1251,10 +1335,10 @@ class IcebergLakeReader(IReader):
         columns: list[str] | None = None,
     ) -> Iterator[Transformable]:
         """A table with no native timeframe has no windows to cut, so `chunksize`
-        counts rows: plan once, then read the files one at a time, oldest first."""
+        counts rows: plan once, then read the files oldest first, one row group at a time."""
         source, plan, entries = self._plan(table.identifier, table.time_column, symbols, start, stop, columns)
-        files = (self._files.read_file(source.io, e, plan) for e in entries)  # type: ignore[arg-type]
-        batches = (b for data in files for b in data.to_batches())
+        groups = (data for e in entries for data in self._files.stream_file(source.io, e, plan))  # type: ignore[arg-type]
+        batches = (b for data in groups for b in data.to_batches())
         for chunk in _row_chunks(batches, chunksize):
             yield _containers(_shape(chunk, table.time_column), dtype, data_id)
 

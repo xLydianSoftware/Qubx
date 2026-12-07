@@ -15,7 +15,7 @@ pytest.importorskip("pyiceberg")
 from pyiceberg.catalog.sql import SqlCatalog  # noqa: E402
 from pyiceberg.expressions import AlwaysTrue  # noqa: E402
 from pyiceberg.manifest import ManifestFile  # noqa: E402
-from pyiceberg.table import DataScan, Table  # noqa: E402
+from pyiceberg.table import Table  # noqa: E402
 from pyiceberg.transforms import DayTransform, MonthTransform  # noqa: E402
 from pyiceberg.types import DoubleType  # noqa: E402
 
@@ -446,15 +446,37 @@ def test_entry_order_keys_on_the_lower_bound_and_sorts_a_missing_one_last():
     assert sorted([unbounded, late, early], key=_entry_order) == [early, late, unbounded]
 
 
-def test_chunked_raw_read_never_materializes_the_range(raw_lake, monkeypatch):
-    reader = raw_lake["BINANCE.UM", "SWAP"]
+@pytest.fixture
+def grouped_raw_lake(catalog):
+    """The `raw_lake` files of BTCUSDT, written in 1000-row groups."""
+    props = {"dvault.kind": "raw", "dvault.provider": "vendor", "write.parquet.row-group-limit": "1000"}
+    table = _create(catalog, ("binance_perp", "quotes"), QUOTES_SCHEMA, props, ("symbol", None))
+    for t0, rows in QUOTE_FILES:
+        table.append(_quotes(t0, rows, "BTCUSDT", 100.0))
+    return IcebergLakeStorage.from_catalog(catalog)
 
+
+def test_a_chunked_raw_read_holds_one_row_group_at_a_time(grouped_raw_lake, monkeypatch):
     def refuse(*args, **kwargs):
-        raise AssertionError("a chunked raw read must not materialize the whole range")
+        raise AssertionError("a chunked raw read must not read a whole file at once")
 
-    monkeypatch.setattr(DataScan, "to_arrow", refuse)
-    chunks = list(reader.read("BTCUSDT", "quotes", "2026-08-10", "2026-08-12", chunksize=3000))
-    assert [len(c) for c in chunks] == [3000, 3000, 3000, 1000]
+    reads: list[int] = []
+    read_groups = LakeFiles._read_groups
+
+    def spy(self, *args):
+        data = read_groups(self, *args)
+        reads.append(data.num_rows)
+        return data
+
+    monkeypatch.setattr(LakeFiles, "read_file", refuse)
+    monkeypatch.setattr(LakeFiles, "_read_groups", spy)
+    chunks = grouped_raw_lake["BINANCE.UM", "SWAP"].read(
+        "BTCUSDT", "quotes", "2026-08-10", "2026-08-12", chunksize=1500
+    )
+    first = next(chunks)
+    assert len(first) == 1500 and reads == [1000, 1000]
+    assert [len(c) for c in chunks] == [1500] * 5 + [1000]
+    assert reads == [1000] * 10
 
 
 def test_chunked_raw_read_of_several_symbols_yields_multi_data(raw_lake):
@@ -1236,8 +1258,10 @@ def test_a_one_symbol_read_fetches_only_its_row_groups_and_caches_chunks(wide_la
     assert len(df) == 240
     # - 25 symbols x 120 minutes a day file, 500-row groups: one symbol lies in one or two of six
     assert len(admitted) == 12 and 2 <= sum(admitted) <= 4
-    cached = [k for k in wide_lake._files.memory._files if ".parquet#" in k]
+    cached = {k: v for k, v in wide_lake._files.memory._files.items() if ".parquet#" in k}
     assert cached and all(re.search(r"#(footer|\d+-\d+)$", k) for k in cached)
+    # - a cached part holds no larger request it was cut from
+    assert all(v.parent is None for v in cached.values())
 
 
 def _data_reads(monkeypatch) -> list[tuple[str, int]]:
@@ -1321,15 +1345,56 @@ def test_the_disk_cache_deletes_the_least_recently_read_past_its_cap(tmp_path):
     assert store.evicted == 3
 
 
+def _parts_on_disk(root) -> int:
+    return sum(os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(root) for f in files if d != str(root))
+
+
 def test_processes_sharing_a_disk_cache_keep_it_under_the_cap_together(tmp_path):
-    first, second = DiskCache(str(tmp_path), max_bytes=1000), DiskCache(str(tmp_path), max_bytes=1000)
-    for i in range(6):
-        first.put("s3://lake/a", f"{i}", pa.py_buffer(bytes(100)))
-        os.utime(first._path("s3://lake/a", f"{i}"), (i, i))
-    second.put("s3://lake/b", "0", pa.py_buffer(bytes(500)))
-    on_disk = [os.path.getsize(os.path.join(d, f)) for d, _, files in os.walk(tmp_path) for f in files]
-    assert sum(on_disk) <= 800
-    assert second.get("s3://lake/b", "0") is not None and first.get("s3://lake/a", "0") is None
+    caches = [DiskCache(str(tmp_path), max_bytes=1000) for _ in range(2)]
+    for i in range(20):
+        caches[i % 2].put(f"s3://lake/{i % 2}", f"{i}", pa.py_buffer(bytes(90)))
+        assert _parts_on_disk(tmp_path) <= 1000
+    # - each counts the other's writes: alone, neither would have passed its cap
+    assert sum(c.evicted for c in caches) > 0
+
+
+def test_an_eviction_leaves_no_empty_folders(tmp_path):
+    store = DiskCache(str(tmp_path), max_bytes=1000)
+    for i in range(12):
+        store.put(f"s3://lake/{i}", "0", pa.py_buffer(bytes(100)))
+    folders = [d for d, subdirs, files in os.walk(tmp_path) if not subdirs and not files]
+    assert store.evicted > 0 and folders == []
+
+
+def test_a_memory_hit_stamps_the_part_on_disk(catalog, lake, tmp_path):
+    storage = IcebergLakeStorage.from_catalog(catalog, disk_cache_dir=str(tmp_path / "stamped"))
+    reader = storage["BINANCE.UM", "SWAP"]
+    reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12")
+    parts = [os.path.join(d, f) for d, _, files in os.walk(tmp_path / "stamped") for f in files if f[0] != "."]
+    for path in parts:
+        os.utime(path, (0, 0))
+    reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12")
+    assert storage._files.memory.hits > 0
+    assert any(os.path.getmtime(p) > 0 for p in parts)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_reads_after_its_parent_read(lake):
+    import multiprocessing
+
+    reader = lake["BINANCE.UM", "SWAP"]
+    assert len(reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")) == 120
+    context = multiprocessing.get_context("fork")
+    rows = context.Queue()
+    child = context.Process(
+        target=lambda: rows.put(len(reader.read("BTCUSDT", "bar_stats", "2026-08-11", "2026-08-12")))
+    )
+    child.start()
+    child.join(30)
+    hung = child.is_alive()
+    if hung:
+        child.kill()
+    assert not hung and rows.get(timeout=5) == 120
 
 
 def test_a_second_run_over_the_disk_cache_makes_no_lake_requests(catalog, lake):
