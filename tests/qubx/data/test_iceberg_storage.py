@@ -1090,3 +1090,129 @@ def test_reads_with_the_file_cache_off_match_reads_with_it_on(catalog, lake):
     on_df = lake["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
     off_df = off["BINANCE.UM", "SWAP"].read([], "bar_stats", "2026-08-10", "2026-08-12").to_pd(id_in_index=True)
     pd.testing.assert_frame_equal(on_df, off_df)
+
+
+RANGE = {"range_reads": True, "share_tables": True}
+
+
+def _reader_scan_spy(monkeypatch):
+    scans = []
+    original = IcebergLakeReader._scan
+
+    def scan(self, table, symbols, start, stop, columns=None):
+        scans.append((table.identifier[-1], start, stop))
+        return original(self, table, symbols, start, stop, columns)
+
+    monkeypatch.setattr(IcebergLakeReader, "_scan", scan)
+    return scans
+
+
+@pytest.mark.parametrize(
+    "ids, dtype, start, stop",
+    [
+        ("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11"),
+        ([], "bar_stats(1h)", "2026-08-10", "2026-08-12"),
+        (["ETHUSDT"], "bar_stats", "2026-08-10T00:17", "2026-08-11T01:03"),
+        ("BTCUSDT", "quote", "2026-08-10", "2026-08-11"),
+    ],
+)
+def test_range_reads_answer_as_whole_file_reads(catalog, lake, ids, dtype, start, stop):
+    ranged = IcebergLakeStorage.from_catalog(catalog, **RANGE)["BINANCE.UM", "SWAP"].read(ids, dtype, start, stop)
+    whole = lake["BINANCE.UM", "SWAP"].read(ids, dtype, start, stop)
+    multi = isinstance(whole, RawMultiData)
+    pd.testing.assert_frame_equal(
+        ranged.to_pd(multi) if multi else ranged.to_pd(), whole.to_pd(multi) if multi else whole.to_pd()
+    )
+
+
+def test_a_repeated_range_read_fetches_nothing(catalog, lake):
+    from qubx.data.storages.iceberg import STATS
+
+    reader = IcebergLakeStorage.from_catalog(catalog, **RANGE)["BINANCE.UM", "SWAP"]
+    reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12")
+    before = STATS.snapshot()
+    reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12")
+    after = STATS.snapshot()
+    assert after["requests"] == before["requests"] and after["chunk_hits_mem"] > before["chunk_hits_mem"]
+
+
+def test_a_disk_cache_serves_a_new_storage_without_fetching(catalog, lake, tmp_path):
+    from qubx.data.storages.iceberg import STATS
+
+    options = {**RANGE, "disk_cache_dir": str(tmp_path / "chunks")}
+    first = IcebergLakeStorage.from_catalog(catalog, **options)["BINANCE.UM", "SWAP"]
+    expected = first.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd()
+    before = STATS.snapshot()
+    second = IcebergLakeStorage.from_catalog(catalog, **options)["BINANCE.UM", "SWAP"]
+    pd.testing.assert_frame_equal(second.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-12").to_pd(), expected)
+    after = STATS.snapshot()
+    assert after["bytes_fetched"] == before["bytes_fetched"] and after["chunk_hits_disk"] > before["chunk_hits_disk"]
+
+
+def test_a_rollup_resample_reads_whole_hours_from_the_rollup_and_the_edges_from_the_base(catalog, lake, monkeypatch):
+    _rollup(catalog, "binance_perp", "1h")
+    scans = _reader_scan_spy(monkeypatch)
+    reader = IcebergLakeStorage.from_catalog(catalog, **RANGE, rollup_resample=True)["BINANCE.UM", "SWAP"]
+    df = reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10T00:20", "2026-08-10T01:30", columns=["buy_volume"])
+    assert df.to_pd()["buy_volume"].tolist() == [sum(range(20, 90))]
+    # - no whole hour inside the range: the base table alone
+    assert scans == [("bar_stats_1m", pd.Timestamp("2026-08-10T00:20"), pd.Timestamp("2026-08-10T01:30"))]
+    scans.clear()
+    df = reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10T00:00", "2026-08-10T01:30", columns=["buy_volume"])
+    assert df.to_pd()["buy_volume"].tolist() == [sum(range(90))]
+    assert sorted(scans) == [
+        ("bar_stats_1h", pd.Timestamp("2026-08-10T00:00"), pd.Timestamp("2026-08-10T01:00")),
+        ("bar_stats_1m", pd.Timestamp("2026-08-10T01:00"), pd.Timestamp("2026-08-10T01:30")),
+    ]
+
+
+def test_a_rollup_resample_reads_the_base_past_the_rollups_last_row(catalog, lake, monkeypatch):
+    _rollup(catalog, "binance_perp", "1h")
+    catalog.load_table(("binance_perp", "bar_stats_1m")).append(_feature_day(dt.date(2026, 8, 12), ["BTCUSDT"]))
+    reader = IcebergLakeStorage.from_catalog(catalog, **RANGE, rollup_resample=True)["BINANCE.UM", "SWAP"]
+    df = reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-11", "2026-08-13", columns=["buy_volume"]).to_pd()
+    assert df["buy_volume"].tolist() == [sum(range(120)), sum(range(120))]
+
+
+def test_a_column_that_averages_keeps_the_resample_on_the_base_table(catalog, lake, monkeypatch):
+    _rollup(catalog, "binance_perp", "1h")
+    scans = _reader_scan_spy(monkeypatch)
+    reader = IcebergLakeStorage.from_catalog(catalog, **RANGE, rollup_resample=True)["BINANCE.UM", "SWAP"]
+    reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10", "2026-08-11")
+    reader.read("BTCUSDT", "bar_stats(2h)", "2026-08-10", "2026-08-11", columns=["mean_score"])
+    assert {name for name, _, _ in scans} == {"bar_stats_1m"}
+
+
+def test_source_windows_cut_on_the_bar_grid_and_concatenate_to_the_block(catalog, lake):
+    reader = IcebergLakeStorage.from_catalog(catalog, **RANGE, source_windows=True)["BINANCE.UM", "SWAP"]
+    whole = reader.read("BTCUSDT", "bar_stats(1h)", "2026-08-10T00:20", "2026-08-12").to_pd()
+    chunks = [
+        c.to_pd() for c in reader.read("BTCUSDT", "bar_stats(1h)", "2026-08-10T00:20", "2026-08-12", chunksize=90)
+    ]
+    assert len(chunks) > 1
+    joined = pd.concat([c for c in chunks if len(c)])
+    assert joined.index.is_unique
+    pd.testing.assert_frame_equal(joined, whole)
+
+
+def test_symbol_discovery_of_a_month_partitioned_table_scans_recent_months_only(catalog, monkeypatch):
+    table = _create(
+        catalog,
+        ("global_crypto", "fundamental"),
+        STATS_SCHEMA,
+        {"dvault.kind": "event", "dvault.provider": "v"},
+        ("timestamp", MonthTransform()),
+    )
+    for month in range(1, 11):
+        table.append(_feature_day(dt.date(2026, month, 1), [f"OLD{month}" if month < 3 else "BTC"], minutes=2))
+    filters = []
+    original = Table.scan
+
+    def scan(self, *args, **kwargs):
+        filters.append(str(kwargs.get("row_filter")))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Table, "scan", scan)
+    reader = IcebergLakeStorage.from_catalog(catalog)["COINGECKO", "FUNDAMENTAL"]
+    assert reader.get_data_id("fundamental") == ["BTC"]
+    assert filters == ["timestamp >= '2026-04-01T00:00:00'"]

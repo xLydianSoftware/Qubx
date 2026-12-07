@@ -11,7 +11,9 @@ readers by. "All data columns" is every column of the table; a raw table's
 (receive time) is kept as a column.
 """
 
+import bisect
 import datetime as dt
+import hashlib
 import os
 import re
 import threading
@@ -27,12 +29,15 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.io.pyarrow import ArrowScan, _read_all_delete_files, schema_to_pyarrow
+from pyiceberg.manifest import DataFile, DataFileContent
 from pyiceberg.table import DataScan, FileScanTask, Table
+from pyiceberg.transforms import MonthTransform
 
 from qubx import logger
 from qubx.config import get_settings
@@ -392,10 +397,14 @@ class FileBytesCache:
 
 
 class _CachingInputFile(InputFile):
-    def __init__(self, inner: InputFile, cache: FileBytesCache) -> None:
+    def __init__(
+        self, inner: InputFile, cache: FileBytesCache, small_only: bool = False, disk: "DiskChunkStore | None" = None
+    ) -> None:
         super().__init__(inner.location)
         self._inner = inner
         self._cache = cache
+        self._small_only = small_only
+        self._disk = disk
 
     def __len__(self) -> int:
         return len(self._inner)
@@ -404,10 +413,20 @@ class _CachingInputFile(InputFile):
         return self._inner.exists()
 
     def open(self, seekable: bool = True) -> InputStream:
+        if self._small_only and self.location.endswith(".parquet"):
+            return self._inner.open(seekable=seekable)
         data = self._cache.get(self.location)
         if data is None:
-            with self._inner.open(seekable=False) as f:
-                data = pa.py_buffer(f.read())
+            stored = self._disk.get(self.location, "file") if self._disk is not None else None
+            if stored is None:
+                with self._inner.open(seekable=False) as f:
+                    stored = f.read()
+                STATS.add(requests=1, bytes_fetched=len(stored))
+                if self._disk is not None:
+                    self._disk.put(self.location, "file", stored)
+            else:
+                STATS.add(chunk_hits_disk=1, bytes_from_cache=len(stored))
+            data = pa.py_buffer(stored)
             self._cache.put(self.location, data)
         return pa.BufferReader(data)
 
@@ -417,19 +436,430 @@ class _CachingFileIO(FileIO):
     A table's FileIO whose reads go through a FileBytesCache.
     """
 
-    def __init__(self, inner: FileIO, cache: FileBytesCache) -> None:
+    def __init__(
+        self, inner: FileIO, cache: FileBytesCache, small_only: bool = False, disk: "DiskChunkStore | None" = None
+    ) -> None:
         super().__init__(inner.properties)
         self._inner = inner
         self._cache = cache
+        self._small_only = small_only
+        self._disk = disk
 
     def new_input(self, location: str) -> InputFile:
-        return _CachingInputFile(self._inner.new_input(location), self._cache)
+        return _CachingInputFile(self._inner.new_input(location), self._cache, self._small_only, self._disk)
 
     def new_output(self, location: str) -> OutputFile:
         return self._inner.new_output(location)
 
     def delete(self, location: str | InputFile | OutputFile) -> None:
         self._inner.delete(location)
+
+
+class ReadStats:
+    """Process-wide counters of what the readers fetched; `snapshot()` is a plain dict."""
+
+    FIELDS = (
+        "requests",
+        "bytes_fetched",
+        "chunk_hits_mem",
+        "chunk_hits_disk",
+        "bytes_from_cache",
+        "footers_fetched",
+        "files_read",
+        "row_groups_read",
+        "row_groups_total",
+        "plans",
+        "manifests_decoded",
+        "table_loads",
+        "stray_reads",
+    )
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._n = dict.fromkeys(self.FIELDS, 0)
+        self._t = {"plan_s": 0.0, "fetch_s": 0.0, "decode_s": 0.0}
+
+    def add(self, **counts: float) -> None:
+        with self._lock:
+            for key, value in counts.items():
+                if key in self._n:
+                    self._n[key] += int(value)
+                else:
+                    self._t[key] += value
+
+    def snapshot(self) -> dict[str, float]:
+        with self._lock:
+            return {**self._n, **{k: round(v, 4) for k, v in self._t.items()}}
+
+
+STATS = ReadStats()
+
+# - aggregations whose result over an interval equals the same aggregation over its sub-intervals' results
+COMPOSABLE_AGGS = frozenset({"sum", "min", "max", "first", "last"})
+# - a Parquet footer of a lake file is tens of KB; one request of this size reads it with its length
+FOOTER_READ_BYTES = 256 * 1024
+# - column chunks closer than this are fetched in one request; a request is cut at RANGE_MAX_BYTES
+RANGE_HOLE_BYTES = 512 * 1024
+RANGE_MAX_BYTES = 16 * 2**20
+
+
+class DiskChunkStore:
+    """Byte ranges of lake files kept on local disk across processes, by file location and offset. A lake file is
+    never rewritten in place, so a stored range stays valid for as long as its location exists."""
+
+    def __init__(self, root: str) -> None:
+        self._root = root
+
+    def _path(self, location: str, name: str) -> str:
+        digest = hashlib.sha1(location.encode()).hexdigest()
+        return os.path.join(self._root, digest[:2], digest, name)
+
+    def get(self, location: str, name: str) -> bytes | None:
+        try:
+            with open(self._path(location, name), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def put(self, location: str, name: str, data: bytes) -> None:
+        path = self._path(location, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+
+
+class _SparseFile:
+    """A file object over the fetched ranges of a remote file. A read outside them is fetched on demand
+    and counted as stray: the ranges are computed from the footer, so there should be none."""
+
+    def __init__(self, size: int, segments: dict[int, bytes], fetch: Callable[[int, int], bytes]) -> None:
+        self._size = size
+        self._starts = sorted(segments)
+        self._segments = segments
+        self._fetch = fetch
+        self._pos = 0
+        self.closed = False
+
+    def seekable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._pos = offset if whence == 0 else (self._pos + offset if whence == 1 else self._size + offset)
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        if n < 0:
+            n = self._size - self._pos
+        pos, self._pos = self._pos, self._pos + n
+        i = bisect.bisect_right(self._starts, pos) - 1
+        if i >= 0:
+            start = self._starts[i]
+            segment = self._segments[start]
+            if pos + n <= start + len(segment):
+                return segment[pos - start : pos - start + n]
+        STATS.add(stray_reads=1)
+        return self._fetch(pos, n)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass(frozen=True)
+class _FileEntry:
+    data_file: DataFile
+    time_low: int | None
+    time_high: int | None
+    symbol_low: str | None
+    symbol_high: str | None
+
+
+class LakeFiles:
+    """What the readers of one storage share when they read data files themselves: the live data files of each
+    table snapshot (decoded from the manifests once), Parquet footers, and fetched column chunks in memory
+    and, with `disk_dir`, on disk."""
+
+    def __init__(self, memory: FileBytesCache | None, disk_dir: str | None, fetch_workers: int) -> None:
+        self._memory = memory
+        self._disk = self.disk = DiskChunkStore(disk_dir) if disk_dir else None
+        self._entries: dict[tuple[tuple[str, ...], int], list[_FileEntry]] = {}
+        self._footers: dict[str, pq.FileMetaData] = {}
+        self._handles: dict[tuple[int, str], pa.NativeFile] = {}
+        self._lock = threading.Lock()
+        self._io_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="lake-io")
+        self._file_pool = ThreadPoolExecutor(max_workers=fetch_workers, thread_name_prefix="lake-file")
+
+    def entries(self, table: Table, time_field_id: int, symbol_field_id: int | None) -> list[_FileEntry] | None:
+        """The live data files of the table's current snapshot with their time and symbol bounds;
+        None when the snapshot carries delete files, which this reader does not apply."""
+        snapshot = table.current_snapshot()
+        if snapshot is None:
+            return []
+        key = (table.name(), snapshot.snapshot_id)
+        with self._lock:
+            hit = self._entries.get(key)
+        if hit is not None:
+            return hit
+        t0 = time.perf_counter()
+        manifests = snapshot.manifests(table.io)
+        decoded = list(self._io_pool.map(lambda m: m.fetch_manifest_entry(table.io, discard_deleted=True), manifests))
+        found: list[_FileEntry] = []
+        for entry in (e for part in decoded for e in part):
+            data_file = entry.data_file
+            if data_file.content != DataFileContent.DATA:
+                return None
+            lows, highs = data_file.lower_bounds or {}, data_file.upper_bounds or {}
+            found.append(
+                _FileEntry(
+                    data_file,
+                    _int_bound(lows.get(time_field_id)),
+                    _int_bound(highs.get(time_field_id)),
+                    _str_bound(lows.get(symbol_field_id)),
+                    _str_bound(highs.get(symbol_field_id)),
+                )
+            )
+        STATS.add(manifests_decoded=len(manifests), plan_s=time.perf_counter() - t0)
+        with self._lock:
+            # - one snapshot per table is enough: a new snapshot replaces the old
+            for old in [k for k in self._entries if k[0] == key[0]]:
+                del self._entries[old]
+            self._entries[key] = found
+        return found
+
+    def _handle(self, io: FileIO, location: str) -> pa.NativeFile:
+        key = (id(io), location)
+        with self._lock:
+            handle = self._handles.get(key)
+        if handle is None:
+            handle = io.new_input(location).open(seekable=True)
+            STATS.add(requests=1)
+            with self._lock:
+                self._handles[key] = handle
+        return handle
+
+    def forget_io(self, io: FileIO) -> None:
+        with self._lock:
+            for key in [k for k in self._handles if k[0] == id(io)]:
+                del self._handles[key]
+
+    def _get(self, io: FileIO, location: str, offset: int, length: int) -> bytes:
+        t0 = time.perf_counter()
+        data = self._handle(io, location).read_at(length, offset)
+        STATS.add(requests=1, bytes_fetched=len(data), fetch_s=time.perf_counter() - t0)
+        return data
+
+    def _cached(self, location: str, name: str) -> bytes | None:
+        key = f"{location}#{name}"
+        if self._memory is not None and (hit := self._memory.get(key)) is not None:
+            STATS.add(chunk_hits_mem=1, bytes_from_cache=hit.size)
+            return hit.to_pybytes()
+        if self._disk is not None and (data := self._disk.get(location, name)) is not None:
+            STATS.add(chunk_hits_disk=1, bytes_from_cache=len(data))
+            if self._memory is not None:
+                self._memory.put(key, pa.py_buffer(data))
+            return data
+        return None
+
+    def _store(self, location: str, name: str, data: bytes) -> None:
+        if self._memory is not None:
+            self._memory.put(f"{location}#{name}", pa.py_buffer(data))
+        if self._disk is not None:
+            self._disk.put(location, name, data)
+
+    def footer(self, io: FileIO, location: str, size: int) -> pq.FileMetaData:
+        with self._lock:
+            hit = self._footers.get(location)
+        if hit is not None:
+            return hit
+        tail = self._cached(location, "footer")
+        if tail is None:
+            n = min(size, FOOTER_READ_BYTES)
+            tail = self._get(io, location, size - n, n)
+            footer_bytes = int.from_bytes(tail[-8:-4], "little") + 8
+            if footer_bytes > len(tail):
+                tail = self._get(io, location, size - footer_bytes, footer_bytes)
+            # - Arrow opens a file by reading its last 64 KB
+            tail = tail[-max(footer_bytes, 65536) :]
+            STATS.add(footers_fetched=1)
+            self._store(location, "footer", tail)
+        offset = size - len(tail)
+        sparse = _SparseFile(size, {offset: tail}, partial(self._get, io, location))
+        metadata = pq.ParquetFile(sparse).metadata
+        with self._lock:
+            self._footers[location] = metadata
+        return metadata
+
+    def chunks(self, io: FileIO, location: str, wanted: list[tuple[int, int]]) -> dict[int, bytes]:
+        """The bytes of the column chunks `(offset, length)`, from the caches or fetched in as few requests
+        as their layout allows."""
+        have: dict[int, bytes] = {}
+        missing: list[tuple[int, int]] = []
+        for offset, length in wanted:
+            data = self._cached(location, f"{offset}-{length}")
+            if data is None:
+                missing.append((offset, length))
+            else:
+                have[offset] = data
+        requests: list[list[tuple[int, int]]] = []
+        for offset, length in sorted(missing):
+            last = requests[-1] if requests else None
+            if (
+                last is not None
+                and offset - (last[-1][0] + last[-1][1]) <= RANGE_HOLE_BYTES
+                and offset + length - last[0][0] <= RANGE_MAX_BYTES
+            ):
+                last.append((offset, length))
+            else:
+                requests.append([(offset, length)])
+
+        def fetch(group: list[tuple[int, int]]) -> None:
+            start = group[0][0]
+            data = self._get(io, location, start, group[-1][0] + group[-1][1] - start)
+            for offset, length in group:
+                part = data[offset - start : offset - start + length]
+                have[offset] = part
+                self._store(location, f"{offset}-{length}", part)
+
+        list(self._io_pool.map(fetch, requests))
+        return have
+
+    def read_file(
+        self,
+        io: FileIO,
+        entry: _FileEntry,
+        columns: list[str],
+        time_column: str,
+        start: int | None,
+        stop: int | None,
+        symbols: list[str] | None,
+    ) -> pa.Table:
+        """The rows of one data file inside `[start, stop)` (microseconds) for `symbols`: only the row groups
+        whose statistics admit them are fetched."""
+        location, size = entry.data_file.file_path, entry.data_file.file_size_in_bytes
+        metadata = self.footer(io, location, size)
+        names = metadata.schema.names
+        time_index, symbol_index = names.index(time_column), names.index(SYMBOL_COLUMN)
+        column_indices = [names.index(c) for c in columns]
+        groups, wanted = [], []
+        for g in range(metadata.num_row_groups):
+            group = metadata.row_group(g)
+            if not _group_admits(group, time_index, symbol_index, start, stop, symbols):
+                continue
+            groups.append(g)
+            for c in column_indices:
+                chunk = group.column(c)
+                first = chunk.dictionary_page_offset if chunk.has_dictionary_page else chunk.data_page_offset
+                wanted.append((first, chunk.total_compressed_size))
+        STATS.add(files_read=1, row_groups_total=metadata.num_row_groups, row_groups_read=len(groups))
+        if not groups:
+            return metadata.schema.to_arrow_schema().empty_table().select(columns)
+        segments = self.chunks(io, location, wanted)
+        t0 = time.perf_counter()
+        sparse = _SparseFile(size, segments, partial(self._get, io, location))
+        data = pq.ParquetFile(sparse, metadata=metadata, pre_buffer=False).read_row_groups(
+            groups, columns=columns, use_threads=False
+        )
+        times = data.column(time_column).cast(pa.int64())
+        mask = None
+        if start is not None:
+            mask = pc.greater_equal(times, start)
+        if stop is not None:
+            below = pc.less(times, stop)
+            mask = below if mask is None else pc.and_(mask, below)
+        if symbols:
+            among = pc.is_in(data.column(SYMBOL_COLUMN), value_set=pa.array(symbols, type=pa.string()))
+            mask = among if mask is None else pc.and_(mask, among)
+        if mask is not None:
+            data = data.filter(mask)
+        STATS.add(decode_s=time.perf_counter() - t0)
+        return data
+
+    def read_files(self, io: FileIO, entries: list[_FileEntry], *args) -> list[pa.Table]:
+        return list(self._file_pool.map(lambda e: self.read_file(io, e, *args), entries))
+
+    def close(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._footers.clear()
+            self._handles.clear()
+
+
+def _int_bound(raw: bytes | None) -> int | None:
+    return None if raw is None else int.from_bytes(raw, "little", signed=True)
+
+
+def _str_bound(raw: bytes | None) -> str | None:
+    return None if raw is None else raw.decode("utf-8")
+
+
+def _group_admits(group, time_index: int, symbol_index: int, start, stop, symbols: list[str] | None) -> bool:
+    """Whether a row group's min/max statistics allow a row in `[start, stop)` for one of `symbols`;
+    a column without statistics admits everything."""
+    stats = group.column(time_index).statistics
+    if stats is not None and stats.has_min_max:
+        low, high = _micros(stats.min), _micros(stats.max)
+        if (stop is not None and low >= stop) or (start is not None and high < start):
+            return False
+    stats = group.column(symbol_index).statistics
+    if symbols and stats is not None and stats.has_min_max:
+        if not any(stats.min <= s <= stats.max for s in symbols):
+            return False
+    return True
+
+
+def _micros(value) -> int:
+    if isinstance(value, dt.datetime):
+        return (
+            int(pd.Timestamp(value).tz_localize(None).value // 1000)
+            if value.tzinfo is None
+            else int(pd.Timestamp(value).tz_convert(None).value // 1000)
+        )
+    return int(value)
+
+
+def _ts_micros(value) -> int | None:
+    return None if value is None else int(pd.Timestamp(value).value // 1000)
+
+
+def _entry_admits(entry: _FileEntry, start: int | None, stop: int | None, symbols: list[str] | None) -> bool:
+    """File-level pruning by the manifest's column bounds. An upper string bound may be a truncated prefix
+    rounded up, a lower one a truncated prefix: both stay bounds, so a file is never dropped wrongly."""
+    if entry.data_file.record_count == 0:
+        return False
+    if stop is not None and entry.time_low is not None and entry.time_low >= stop:
+        return False
+    if start is not None and entry.time_high is not None and entry.time_high < start:
+        return False
+    if symbols and entry.symbol_low is not None and entry.symbol_high is not None:
+        return any(entry.symbol_low <= s <= entry.symbol_high for s in symbols)
+    return True
+
+
+def _floor_to(value: pd.Timestamp, interval: str) -> pd.Timestamp:
+    return value.floor(pd.Timedelta(interval))
+
+
+def _ceil_to(value: pd.Timestamp, interval: str) -> pd.Timestamp:
+    return value.ceil(pd.Timedelta(interval))
+
+
+def source_windows(start: pd.Timestamp, stop: pd.Timestamp, source: str, target: str, chunksize: int):
+    """Windows of about `chunksize` rows per symbol of the `source` timeframe, cut on the `target` bar grid so
+    no bar is split between two windows."""
+    step = max(pd.Timedelta(target), (pd.Timedelta(source) * chunksize).floor(pd.Timedelta(target)))
+    windows, low = [], start
+    while low < stop:
+        high = min(_floor_to(low, target) + step, stop)
+        windows.append((low, high))
+        low = high
+    return windows
 
 
 class IcebergLakeReader(IReader):
@@ -448,6 +878,8 @@ class IcebergLakeReader(IReader):
         names: Callable[[], list[tuple[str, ...]]] | None = None,
         load: Callable[[tuple[str, ...]], LakeTable | None] | None = None,
         file_cache: FileBytesCache | None = None,
+        files: "LakeFiles | None" = None,
+        options: "ReadOptions | None" = None,
     ) -> None:
         """`tables` enumerates the slice; `names` and `load` let a single request
         resolve from table names and load only what it reads. Without them the
@@ -465,6 +897,8 @@ class IcebergLakeReader(IReader):
         self._loaded: dict[tuple[str, ...], tuple[Table, float]] = {}
         self._loaded_lock = threading.Lock()
         self._file_cache = file_cache
+        self._files = files
+        self._options = options or ReadOptions()
 
     def _table(self, identifier: tuple[str, ...]) -> Table:
         """The loaded table, reloaded once it is older than `TABLE_TTL_SECONDS` so a long-lived reader
@@ -475,9 +909,17 @@ class IcebergLakeReader(IReader):
             if hit is not None and now - hit[1] < self.TABLE_TTL_SECONDS:
                 return hit[0]
         table = self._catalog.load_table(identifier)
+        STATS.add(table_loads=1)
         if self._file_cache is not None:
-            table.io = _CachingFileIO(table.io, self._file_cache)
+            table.io = _CachingFileIO(
+                table.io,
+                self._file_cache,
+                small_only=self._files is not None,
+                disk=self._files.disk if self._files is not None else None,
+            )
         with self._loaded_lock:
+            if hit is not None and self._files is not None:
+                self._files.forget_io(hit[0].io)
             self._loaded[identifier] = (table, now)
         return table
 
@@ -639,8 +1081,115 @@ class IcebergLakeReader(IReader):
     def _scan(
         self, table: LakeTable, symbols: list[str] | None, start, stop, columns: list[str] | None = None
     ) -> pa.Table:
+        if self._files is not None:
+            data = self._scan_files(table, symbols, start, stop, columns)
+            if data is not None:
+                return data
         _, scan = self._plan(table, symbols, start, stop, columns)
         return _shape(scan.to_arrow(), table.time_column)
+
+    def _scan_files(
+        self, table: LakeTable, symbols: list[str] | None, start, stop, columns: list[str] | None
+    ) -> pa.Table | None:
+        """The scan read file by file with row-group pruning and the shared chunk cache; None for a table
+        with delete files, which goes through pyiceberg."""
+        source = self._table(table.identifier)
+        schema = source.schema()
+        time_column = table.time_column
+        names = schema.column_names
+        if columns is None:
+            projection = list(names)
+        else:
+            missing = sorted(set(columns) - set(names))
+            if missing:
+                raise ValueError(f"{'.'.join(table.identifier)} has no column(s) {missing}")
+            keep = {time_column, SYMBOL_COLUMN, *columns}
+            projection = [n for n in names if n in keep]
+        t0 = time.perf_counter()
+        entries = self._files.entries(
+            source, schema.find_field(time_column).field_id, schema.find_field(SYMBOL_COLUMN).field_id
+        )
+        if entries is None:
+            return None
+        low, high = _ts_micros(start), _ts_micros(stop)
+        chosen = [e for e in entries if _entry_admits(e, low, high, symbols)]
+        chosen.sort(key=lambda e: (e.time_low is None, e.time_low or 0))
+        STATS.add(plans=1, plan_s=time.perf_counter() - t0)
+        target = schema_to_pyarrow(schema.select(*projection), include_field_ids=False)
+        parts = self._files.read_files(source.io, chosen, projection, time_column, low, high, symbols)
+        parts = [p.select(target.names).cast(target) for p in parts if p.num_rows]
+        data = pa.concat_tables(parts) if parts else target.empty_table()
+        return _shape(data, time_column)
+
+    def _time_span(self, table: LakeTable) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        """First and last timestamp any file of the table holds, from the manifests' column bounds."""
+        source = self._table(table.identifier)
+        schema = source.schema()
+        entries = self._files.entries(
+            source, schema.find_field(table.time_column).field_id, schema.find_field(SYMBOL_COLUMN).field_id
+        )
+        bounds = [(e.time_low, e.time_high) for e in entries or [] if e.data_file.record_count]
+        if not bounds or any(lo is None or hi is None for lo, hi in bounds):
+            return None
+        return (
+            pd.Timestamp(min(lo for lo, _ in bounds), unit="us"),
+            pd.Timestamp(max(hi for _, hi in bounds), unit="us"),
+        )
+
+    def _rollup_for(self, table: LakeTable, resample: str, columns: list[str] | None) -> str | None:
+        """The coarsest rollup interval a resample to `resample` can aggregate instead of the base table: it
+        divides the target and every requested column's aggregation composes. With `ohlc_drop_averages` a
+        whole-table request leaves the averaging columns out instead of giving the rollup up."""
+        if not self._options.rollup_resample or self._files is None:
+            return None
+        return next(
+            (
+                i
+                for i in sorted(table.rollups, key=_seconds, reverse=True)
+                if _seconds(i) < _seconds(resample) and _seconds(resample) % _seconds(i) == 0
+            ),
+            None,
+        )
+
+    def _resample_columns(self, table: LakeTable, columns: list[str] | None) -> tuple[list[str], bool]:
+        """The data columns a resample answers with, and whether all of their aggregations compose."""
+        names = [
+            n
+            for n in self._table(table.identifier).schema().column_names
+            if n not in (table.time_column, SYMBOL_COLUMN)
+        ]
+        if columns is not None:
+            names = [n for n in names if n in columns]
+        aggs = self._aggs_for(table, names)
+        if columns is None and self._options.ohlc_drop_averages and table.dtype == DataType.OHLC:
+            names = [n for n in names if aggs[n] in COMPOSABLE_AGGS]
+        return names, all(aggs[n] in COMPOSABLE_AGGS for n in names)
+
+    def _resample_from_rollup(
+        self, table: LakeTable, rollup: str, resample: str, symbols: list[str] | None, start, stop, names: list[str]
+    ) -> pa.Table:
+        """Rows to aggregate to `resample`: the rollup's rows for the whole `rollup` intervals inside
+        `[start, stop)` that the rollup table covers, and the base table's rows for the rest (a partial
+        interval at either end, and anything after the rollup's last row). No row at or after `stop` and
+        none before `start` is read from either table."""
+        coarse = replace(table, identifier=table.rollups[rollup], timeframe=rollup, rollups={})
+        span = self._time_span(coarse)
+        if span is None:
+            return self._scan(table, symbols, start, stop, names)
+        step = pd.Timedelta(rollup)
+        covered = span[1] + step
+        whole_from = span[0] if start is None else max(_ceil_to(start, rollup), span[0])
+        whole_to = covered if stop is None else min(_floor_to(stop, rollup), covered)
+        if whole_from >= whole_to:
+            return self._scan(table, symbols, start, stop, names)
+        jobs = [(coarse, whole_from, whole_to)]
+        if start is None or start < whole_from:
+            jobs.append((table, start, whole_from))
+        if stop is None or whole_to < stop:
+            jobs.append((table, whole_to, stop))
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            parts = list(pool.map(lambda j: self._scan(j[0], symbols, j[1], j[2], names), jobs))
+        return pa.concat_tables(parts, promote_options="permissive")
 
     def _block(
         self,
@@ -655,6 +1204,12 @@ class IcebergLakeReader(IReader):
     ) -> Transformable:
         rollup = table.rollups.get(resample) if resample else None
         source = replace(table, identifier=rollup, timeframe=resample) if rollup else table
+        via = self._rollup_for(table, resample, columns) if resample and rollup is None else None
+        if via is not None:
+            names, composable = self._resample_columns(table, columns)
+            if composable:
+                data = self._resample_from_rollup(table, via, resample, symbols, start, stop, names)
+                return _containers(aggregate(data, self._aggs_for(table, names), resample), dtype, data_id)
         data = self._scan(source, symbols, start, stop, columns)
         if resample and rollup is None:
             columns = [n for n in data.column_names if n not in (TIME_COLUMN, SYMBOL_COLUMN)]
@@ -707,7 +1262,15 @@ class IcebergLakeReader(IReader):
         if not timeframe:
             return self._stream(table, dtype, data_id, symbols, start_ts, stop_ts, chunksize, columns)
         # - an open-ended range has no windows to cut: read it as one block
-        windows = calculate_time_windows_for_chunking(start_ts, stop_ts, timeframe, chunksize) or [(start_ts, stop_ts)]
+        if resample and self._options.source_windows and start_ts is not None and stop_ts is not None:
+            via = self._rollup_for(table, resample, columns)
+            if via is not None and not self._resample_columns(table, columns)[1]:
+                via = None
+            windows = source_windows(start_ts, stop_ts, via or table.timeframe or resample, resample, chunksize)
+        else:
+            windows = calculate_time_windows_for_chunking(start_ts, stop_ts, timeframe, chunksize) or [
+                (start_ts, stop_ts)
+            ]
         return (self._block(table, resample, dtype, data_id, symbols, w0, w1, columns) for w0, w1 in windows)
 
     def _discovery_table(self, table: LakeTable) -> tuple[str, ...] | None:
@@ -760,6 +1323,9 @@ class IcebergLakeReader(IReader):
         by time, so symbols only exist in the data: read the column out of the
         most recent partitions rather than all of them."""
         days = sorted(v[partitions[0]] for v in values) if partitions else []
+        if days and isinstance(source.spec().fields[0].transform, MonthTransform):
+            # - a month partition value is months since 1970-01
+            days = [dt.date(1970 + m // 12, m % 12 + 1, 1) for m in days if isinstance(m, int)]
         days = [d for d in days if isinstance(d, dt.date)]
         row_filter = AlwaysTrue()
         if days:
@@ -840,15 +1406,17 @@ class IcebergLakeStorage(IStorage):
         token: str | None = None,
         namespace_prefix: str = "",
         file_cache_mb: float = FILE_CACHE_MB,
+        **options,
     ) -> None:
-        """`file_cache_mb` caps the bytes of lake files kept in memory and shared by the readers; 0 turns it off."""
+        """`file_cache_mb` caps the bytes of lake files kept in memory and shared by the readers; 0 turns it off.
+        `options` are the fields of `ReadOptions`."""
         prefix = _resolve_namespace_prefix(account, namespace_prefix)
         catalog = build_catalog(_resolve_config(account, uri, warehouse, token), name=account)
-        self._setup(catalog, namespace_prefix=prefix, file_cache_mb=file_cache_mb)
+        self._setup(catalog, namespace_prefix=prefix, file_cache_mb=file_cache_mb, options=ReadOptions(**options))
 
     @classmethod
     def from_catalog(
-        cls, catalog: Catalog, *, namespace_prefix: str | None = None, file_cache_mb: float = FILE_CACHE_MB
+        cls, catalog: Catalog, *, namespace_prefix: str | None = None, file_cache_mb: float = FILE_CACHE_MB, **options
     ) -> "IcebergLakeStorage":
         """`namespace_prefix` omitted (`None`) falls back to
         `DVAULT_ICEBERG_NAMESPACE_PREFIX`, same as `__init__`; there is no
@@ -856,12 +1424,26 @@ class IcebergLakeStorage(IStorage):
         apply. An explicit value -- including `""` -- always wins."""
         instance = cls.__new__(cls)
         prefix = namespace_prefix if namespace_prefix is not None else _namespace_prefix_from_env()
-        instance._setup(catalog, namespace_prefix=prefix, file_cache_mb=file_cache_mb)
+        instance._setup(catalog, namespace_prefix=prefix, file_cache_mb=file_cache_mb, options=ReadOptions(**options))
         return instance
 
-    def _setup(self, catalog: Catalog, *, namespace_prefix: str = "", file_cache_mb: float = FILE_CACHE_MB) -> None:
+    def _setup(
+        self,
+        catalog: Catalog,
+        *,
+        namespace_prefix: str = "",
+        file_cache_mb: float = FILE_CACHE_MB,
+        options: "ReadOptions | None" = None,
+    ) -> None:
         self._catalog = catalog
         self._file_cache = FileBytesCache(int(file_cache_mb * 2**20)) if file_cache_mb > 0 else None
+        self._options = options or ReadOptions()
+        self._files = (
+            LakeFiles(self._file_cache, self._options.disk_cache_dir, self._options.fetch_workers)
+            if self._options.range_reads
+            else None
+        )
+        self._readers: dict[tuple[str, str], IcebergLakeReader] = {}
         self._namespace_prefix = namespace_prefix
         self._namespaces: dict[tuple[str, str], str] | None = None
         self._names: dict[str, list[tuple[str, ...]]] = {}
@@ -903,7 +1485,9 @@ class IcebergLakeStorage(IStorage):
         """Handing out a reader costs nothing: the layout is discovered on the
         reader's first request."""
         name, kind = exchange.upper(), market.upper()
-        return IcebergLakeReader(
+        if self._options.share_tables and (name, kind) in self._readers:
+            return self._readers[name, kind]
+        reader = IcebergLakeReader(
             self._catalog,
             name,
             kind,
@@ -911,7 +1495,11 @@ class IcebergLakeStorage(IStorage):
             names=partial(self._table_names, exchange, market),
             load=self._load_table,
             file_cache=self._file_cache,
+            files=self._files,
+            options=self._options,
         )
+        self._readers[name, kind] = reader
+        return reader
 
     def read_venues(
         self,
@@ -943,6 +1531,9 @@ class IcebergLakeStorage(IStorage):
             raise _no_tables(exchange, market)
         return namespace
 
+    def _venue_of(self, namespace: str) -> tuple[str, str]:
+        return next(venue for venue, name in self._lake_namespaces().items() if name == namespace)
+
     def _list_names(self, namespace: str) -> list[tuple[str, ...]]:
         """Listed on first use and refilled on a miss: a concurrent `close()` may clear the cache."""
         names = self._names.get(namespace)
@@ -961,7 +1552,13 @@ class IcebergLakeStorage(IStorage):
         The lock is held across the load: a lazy read needs one or two tables."""
         with self._table_lock:
             if identifier not in self._decoded:
-                properties = self._catalog.load_table(identifier).properties
+                if self._options.share_tables:
+                    # - the reader that scans the table keeps this load
+                    exchange, market = self._venue_of(identifier[0])
+                    properties = self.get_reader(exchange, market)._table(identifier).properties
+                else:
+                    properties = self._catalog.load_table(identifier).properties
+                    STATS.add(table_loads=1)
                 self._decoded[identifier] = decode_table(identifier, properties, prefix=self._namespace_prefix)
             return self._decoded[identifier]
 
@@ -995,6 +1592,26 @@ class IcebergLakeStorage(IStorage):
         self._decoded.clear()
         if self._file_cache is not None:
             self._file_cache.clear()
+        if self._files is not None:
+            self._files.close()
+        self._readers.clear()
+
+
+@dataclass(frozen=True)
+class ReadOptions:
+    """How a storage reads data files. `range_reads`: the reader fetches footers and the column chunks of the
+    row groups a read needs, kept in the file cache (and in `disk_cache_dir` across processes), and plans from
+    manifests decoded once per snapshot. `rollup_resample`: a resample aggregates the coarsest rollup that
+    composes, with partial intervals from the base table. `source_windows`: chunk windows are sized by the
+    table read, not by the requested timeframe."""
+
+    range_reads: bool = False
+    disk_cache_dir: str | None = None
+    fetch_workers: int = 16
+    rollup_resample: bool = False
+    ohlc_drop_averages: bool = False
+    source_windows: bool = False
+    share_tables: bool = False
 
 
 def _no_tables(exchange: str, market: str) -> ValueError:
