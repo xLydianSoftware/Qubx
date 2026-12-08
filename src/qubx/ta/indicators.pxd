@@ -283,6 +283,8 @@ cdef class SuperTrend(IndicatorOHLC):
 cdef class Fdi(Indicator):
     cdef int period
     cdef double _inv_period_sq
+    cdef double _log_2
+    cdef double _log_2period
     cdef TimeSeries _close_series
     cdef object _hh
     cdef object _ll
