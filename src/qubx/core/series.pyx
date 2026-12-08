@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 cimport numpy as np
+from libc.math cimport isnan, NAN
 from cython cimport abs
 from typing import Union
 from qubx.core.utils import time_to_str, time_delta_to_str, recognize_timeframe
@@ -18,7 +19,7 @@ cdef np.ndarray nans(int dims):
     :param dims: array size
     :return: nans matrix 
     """
-    return np.nan * np.ones(dims)
+    return NAN * np.ones(dims)
 
 
 cdef inline long long floor_t64(long long time, long long dt):
@@ -61,8 +62,8 @@ cdef class RollingSum:
         self.is_init_stage = 1
 
     cpdef double update(self, double value, short new_item_started):
-        if np.isnan(value):
-            return np.nan
+        if isnan(value):
+            return NAN
         sub = self.__s[self.__i]
         if new_item_started:
             self.__i += 1
@@ -97,19 +98,19 @@ cdef class Indexed:
             return [self.values[self._get_index(i)] for i in range(*idx.indices(len(self.values)))]
         return self.values[self._get_index(idx)]
 
-    def _get_index(self, idx: int) -> int:
-        n_len = len(self)
-        if n_len == 0 or (idx > 0 and idx > (n_len - 1)) or (idx < 0 and abs(idx) > n_len):
+    cdef Py_ssize_t _get_index(self, Py_ssize_t idx) except -1:
+        cdef Py_ssize_t n_len = len(self.values)
+        if n_len == 0 or (idx > 0 and idx > (n_len - 1)) or (idx < 0 and -idx > n_len):
             raise IndexError(f"Can't find record at index {idx}")
-        return (n_len - idx - 1) if idx >= 0 else abs(1 + idx)
+        return (n_len - idx - 1) if idx >= 0 else -(1 + idx)
 
-    def add(self, v):
+    cpdef add(self, object v):
         self.values.append(v)
         self._is_empty = 0
         if len(self.values) >= self.max_series_length:
             self.values.pop(0)
 
-    def update_last(self, v):
+    cpdef update_last(self, object v):
         if self.values:
             self.values[-1] = v
         else:
@@ -246,7 +247,7 @@ cdef class TimeSeries:
 
         # - processing every update
         self._process_every_update = process_every_update
-        self._last_bar_update_value = np.nan
+        self._last_bar_update_value = NAN
         self._last_bar_update_time = -1
 
     def __len__(self) -> int:
@@ -278,43 +279,50 @@ cdef class TimeSeries:
     def __getitem__(self, idx):
         return self.values[idx]
 
-    def _add_new_item(self, long long time, double value):
+    cpdef _add_new_item(self, long long time, object value):
+        cdef double v = value
         self.times.add(time)
-        self.values.add(value)
+        self.values.add(v)
         self._is_new_item = True
 
-    def _update_last_item(self, long long time, double value):
+    cpdef _update_last_item(self, long long time, object value):
+        cdef double v = value
         self.times.update_last(time)
-        self.values.update_last(value)
+        self.values.update_last(v)
         self._is_new_item = False
 
     def update(self, long long time, double value) -> bool:
-        item_start_time = floor_t64(time, self.timeframe)
+        return self._update(time, value)
 
-        if not self.times:
+    cdef int _update(self, long long time, double value) except -1:
+        cdef long long item_start_time = floor_t64(time, self.timeframe)
+        cdef long long dt
+
+        if not self.times.values:
             self._add_new_item(item_start_time, value)
 
             # - disable first notification because first item may be incomplete
             self._is_new_item = False
-
-        elif (_dt := time - self.times[0]) >= self.timeframe:
-            # - add new item
-            self._add_new_item(item_start_time, value)
-
-            # - if it's needed to process every tick in indicator
-            if self._process_every_update:
-                self._update_indicators(item_start_time, value, True)
-            else:
-                # - it's required to update indicators only on closed (formed) bar
-                self._update_indicators(self._last_bar_update_time, self._last_bar_update_value, True)
-
-            # - store last data
-            self._last_bar_update_time = item_start_time
-            self._last_bar_update_value = value
-
-            return self._is_new_item
         else:
-            if _dt < 0:
+            dt = time - <long long>self.times.values[-1]
+            if dt >= self.timeframe:
+                # - add new item
+                self._add_new_item(item_start_time, value)
+
+                # - if it's needed to process every tick in indicator
+                if self._process_every_update:
+                    self._update_indicators(item_start_time, value, True)
+                else:
+                    # - it's required to update indicators only on closed (formed) bar
+                    self._update_indicators(self._last_bar_update_time, self._last_bar_update_value, True)
+
+                # - store last data
+                self._last_bar_update_time = item_start_time
+                self._last_bar_update_value = value
+
+                return self._is_new_item
+
+            if dt < 0:
                 raise ValueError(f"{self.name}.{self.timeframe}: Attempt to update past data at {time_to_str(time)} !")
             self._update_last_item(item_start_time, value)
 
@@ -329,12 +337,18 @@ cdef class TimeSeries:
         return self._is_new_item
 
     cdef _update_indicators(self, long long time, value, short new_item_started):
+        if not self.calculation_order:
+            return
         mem = dict()              # store calculated values during this update
         mem[id(self)] = value     # initail value - new data from itself
         for input, indicator, iid in self.calculation_order:
             if input not in mem:
                 raise ValueError("> No input data - something wrong in calculation order !")
-            mem[iid] = indicator.update(time, mem[input], new_item_started)
+            # - an Indicator is updated through its C method, other series (Resampler, ...) through Python
+            if isinstance(indicator, Indicator):
+                mem[iid] = (<Indicator>indicator).update(time, mem[input], new_item_started)
+            else:
+                mem[iid] = indicator.update(time, mem[input], new_item_started)
 
     def shift(self, int period):
         """
@@ -516,7 +530,7 @@ cdef class Indicator(TimeSeries):
         for t, v in zip(series.times[::-1], series.values[::-1]):
             self.update(t, v, True)
 
-    def update(self, long long time, value, short new_item_started) -> object:
+    cpdef object update(self, long long time, object value, short new_item_started):
         if new_item_started or len(self) == 0:
             self.series._add_new_item(time, value)
             iv = self.calculate(time, value, new_item_started)
@@ -610,7 +624,7 @@ cdef class Resampler(TimeSeries):
 cdef class SeriesCachedValue:
     def __init__(self, TimeSeries ser):
         # - initialize series cache
-        self.cached_ser_value = np.nan
+        self.cached_ser_value = NAN
         self.cached_ser_time = -1
         self.cached_ser_idx = -1
         self.ser = ser
@@ -631,13 +645,13 @@ cdef class SeriesCachedValue:
                     self.cached_ser_value = self.ser.values.values[idx]
                     self.cached_ser_idx = idx
                 else:
-                    self.cached_ser_value = np.nan
+                    self.cached_ser_value = NAN
                     self.cached_ser_idx = -1
                 self.cached_ser_time = ser_period_start
 
             ser_value = self.cached_ser_value
         else:
-            ser_value = np.nan
+            ser_value = NAN
 
         return ser_value
 
@@ -651,7 +665,7 @@ cdef class Lag(Indicator):
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
         if len(self.series) <= self.period:
-            return np.nan
+            return NAN
         return self.series[self.period]
      
      
@@ -689,8 +703,8 @@ cdef class Compare(Indicator):
         super().__init__(name, original)
 
     cdef double _operation(self, double a, double b):
-        if np.isnan(a) or np.isnan(b):
-            return np.nan
+        if isnan(a) or isnan(b):
+            return NAN
         return +1 if a > b else -1 if a < b else 0
 
     def _initial_data_recalculate(self, TimeSeries series):
@@ -708,11 +722,11 @@ cdef class Compare(Indicator):
     cpdef double calculate(self, long long time, double value, short new_item_started):
         if self._cmp_to_series:
             if len(self.to_compare) == 0 or len(self.series) == 0 or time != self.to_compare.times[0]:
-                return np.nan
+                return NAN
             return self._operation(value, self.to_compare[0])
         else:
             if len(self.series) == 0:
-                return np.nan
+                return NAN
             return self._operation(value, self.comparable_scalar)
 
 
@@ -894,6 +908,23 @@ cdef class Quote:
         return "[%s]\t%.5f (%.2f) | %.5f (%.2f)" % (
             time_to_str(self.time, 'ns'), self.bid, self.bid_size, self.ask, self.ask_size
         )
+
+
+cdef inline Bar _new_bar(long long time, double open, double high, double low, double close, double volume,
+                         double bought_volume, double volume_quote, double bought_volume_quote, int trade_count):
+    # - Bar(...) without its Python call: the fields Bar.__init__ sets, from a time already in ns
+    cdef Bar b = Bar.__new__(Bar)
+    b.time = time
+    b.open = open
+    b.high = high
+    b.low = low
+    b.close = close
+    b.volume = volume
+    b.bought_volume = bought_volume
+    b.volume_quote = volume_quote
+    b.bought_volume_quote = bought_volume_quote
+    b.trade_count = trade_count
+    return b
 
 
 cdef class Bar:
@@ -1256,7 +1287,8 @@ cdef class OHLCV(TimeSeries):
     def _clone_empty(self, str name, long long timeframe, float max_series_length):
         return OHLCV(name, timeframe, max_series_length)
 
-    def _add_new_item(self, long long time, Bar value):
+    cpdef _add_new_item(self, long long time, object bar):
+        cdef Bar value = <Bar?>bar
         self.times.add(time)
         self.values.add(value)
         self.open._add_new_item(time, value.open)
@@ -1270,7 +1302,8 @@ cdef class OHLCV(TimeSeries):
         self.trade_count._add_new_item(time, value.trade_count)
         self._is_new_item = True
 
-    def _update_last_item(self, long long time, Bar value):
+    cpdef _update_last_item(self, long long time, object bar):
+        cdef Bar value = <Bar?>bar
         self.times.update_last(time)
         self.values.update_last(value)
         self.open._update_last_item(time, value.open)
@@ -1287,22 +1320,19 @@ cdef class OHLCV(TimeSeries):
     cpdef short update(self, long long time, double price, double volume=0.0, double bvolume=0.0,
                       double volume_quote=0.0, double bought_volume_quote=0.0, int trade_count=0):
         cdef Bar b
-        bar_start_time = floor_t64(time, self.timeframe)
+        cdef long long bar_start_time = floor_t64(time, self.timeframe)
+        cdef long long _dt = 0
 
-        if not self.times:
-            self._add_new_item(bar_start_time, Bar(bar_start_time, price, price, price, price,
-                                                  volume=volume, bought_volume=bvolume,
-                                                  volume_quote=volume_quote, bought_volume_quote=bought_volume_quote,
-                                                  trade_count=trade_count))
+        if not self.times.values:
+            self._add_new_item(bar_start_time, _new_bar(bar_start_time, price, price, price, price, volume, bvolume,
+                                                        volume_quote, bought_volume_quote, trade_count))
 
             # Here we disable first notification because first item may be incomplete
             self._is_new_item = False
 
-        elif (_dt := time - self.times[0]) >= self.timeframe:
-            b = Bar(bar_start_time, price, price, price, price,
-                   volume=volume, bought_volume=bvolume,
-                   volume_quote=volume_quote, bought_volume_quote=bought_volume_quote,
-                   trade_count=trade_count)
+        elif (_dt := time - <long long>self.times.values[-1]) >= self.timeframe:
+            b = _new_bar(bar_start_time, price, price, price, price, volume, bvolume, volume_quote, bought_volume_quote,
+                         trade_count)
 
             # - add new item
             self._add_new_item(bar_start_time, b)
@@ -1315,12 +1345,12 @@ cdef class OHLCV(TimeSeries):
             if _dt < 0:
                 raise ValueError(f"Attempt to update past data at {time_to_str(time)} !")
 
-            self._update_last_item(bar_start_time, self[0].update(price, volume, bvolume,
+            self._update_last_item(bar_start_time, (<Bar>self.values.values[-1]).update(price, volume, bvolume,
                                                                   volume_quote, bought_volume_quote,
                                                                   trade_count))
 
         # - update indicators by new data
-        self._update_indicators(bar_start_time, self[0], False)
+        self._update_indicators(bar_start_time, self.values.values[-1], False)
 
         return self._is_new_item
 
@@ -1330,16 +1360,16 @@ cdef class OHLCV(TimeSeries):
     ):
         cdef Bar b
         cdef Bar l_bar
-        bar_start_time = floor_t64(time, self.timeframe)
+        cdef long long bar_start_time = floor_t64(time, self.timeframe)
 
-        if not self.times:
-            self._add_new_item(bar_start_time, Bar(bar_start_time, open, high, low, close, volume=vol_incr, bought_volume=b_vol_incr, volume_quote=volume_quote, bought_volume_quote=bought_volume_quote, trade_count=trade_count))
+        if not self.times.values:
+            self._add_new_item(bar_start_time, _new_bar(bar_start_time, open, high, low, close, vol_incr, b_vol_incr, volume_quote, bought_volume_quote, trade_count))
 
             # Here we disable first notification because first item may be incomplete
             self._is_new_item = False
 
-        elif time - self.times[0] >= self.timeframe:
-            b = Bar(bar_start_time, open, high, low, close, volume=vol_incr, bought_volume=b_vol_incr, volume_quote=volume_quote, bought_volume_quote=bought_volume_quote, trade_count=trade_count)
+        elif time - <long long>self.times.values[-1] >= self.timeframe:
+            b = _new_bar(bar_start_time, open, high, low, close, vol_incr, b_vol_incr, volume_quote, bought_volume_quote, trade_count)
 
             # - add new item
             self._add_new_item(bar_start_time, b)
@@ -1351,10 +1381,10 @@ cdef class OHLCV(TimeSeries):
         else:
             # - skip past-data bars: when live feed sends a final closed bar after
             # - the series has already advanced to a newer bar (e.g. via update_by_bars)
-            if time - self.times[0] < 0:
+            if time - <long long>self.times.values[-1] < 0:
                 return False
 
-            l_bar = self[0]
+            l_bar = <Bar>self.values.values[-1]
             l_bar.high = max(high, l_bar.high)
             l_bar.low = min(low, l_bar.low)
             l_bar.close = close
@@ -1374,7 +1404,7 @@ cdef class OHLCV(TimeSeries):
             self._update_last_item(bar_start_time, l_bar)
 
         # # - update indicators by new data
-        self._update_indicators(bar_start_time, self[0], False)
+        self._update_indicators(bar_start_time, self.values.values[-1], False)
 
         return self._is_new_item
     
@@ -1680,12 +1710,12 @@ cdef class GenericSeries(TimeSeries):
         """
         return GenericSeries(name, timeframe, max_series_length)
 
-    def _add_new_item(self, long long time, object value):
+    cpdef _add_new_item(self, long long time, object value):
         self.times.add(time)
         self.values.add(value)
         self._is_new_item = True
 
-    def _update_last_item(self, long long time, object value):
+    cpdef _update_last_item(self, long long time, object value):
         self.times.update_last(time)
         self.values.update_last(value)
         self._is_new_item = False
@@ -1787,7 +1817,7 @@ cdef class ColumnarSeries(GenericSeries):
         if hasattr(value, 'data'):
             data = value.data
             if isinstance(data, dict):
-                return float(data.get(col, np.nan))
+                return float(data.get(col, NAN))
 
         # Object with direct attributes
         if hasattr(value, col):
@@ -1795,11 +1825,11 @@ cdef class ColumnarSeries(GenericSeries):
 
         # Plain dict
         if isinstance(value, dict):
-            return float(value.get(col, np.nan))
+            return float(value.get(col, NAN))
 
-        return np.nan
+        return NAN
 
-    def _add_new_item(self, long long time, object value):
+    cpdef _add_new_item(self, long long time, object value):
         """Override to propagate to child series."""
         # Call parent to store complete object
         GenericSeries._add_new_item(self, time, value)
@@ -1812,7 +1842,7 @@ cdef class ColumnarSeries(GenericSeries):
             v = self._get_column_value(value, col)
             ts._add_new_item(time, v)
 
-    def _update_last_item(self, long long time, object value):
+    cpdef _update_last_item(self, long long time, object value):
         """Override to propagate to child series."""
         # Call parent
         GenericSeries._update_last_item(self, time, value)
@@ -2002,12 +2032,12 @@ cdef class BundledSeries(TimeSeries):
         """Look up value from a series at given timestamp."""
         cdef int idx
         if len(series) == 0:
-            return np.nan
+            return NAN
 
         idx = series.times.lookup_idx(time, 'ffill')
         if idx >= 0:
             return series.values.values[idx]
-        return np.nan
+        return NAN
 
     def _add_new_item_bundle(self, long long time, object value):
         """Add a new item storing dict value."""

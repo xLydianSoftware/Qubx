@@ -1,10 +1,11 @@
 import numpy as np
 import pandas as pd
 cimport numpy as np
+from libc.math cimport isnan, NAN
 from scipy.special.cython_special import ndtri, stdtrit, gamma
 from collections import deque
 
-from qubx.core.series cimport TimeSeries, Indicator, IndicatorOHLC, RollingSum, nans, OHLCV, Bar, SeriesCachedValue
+from qubx.core.series cimport TimeSeries, Indicator, IndicatorOHLC, RollingSum, nans, OHLCV, Bar, SeriesCachedValue, Indexed
 from qubx.core.utils import time_to_str
 from qubx.pandaz.utils import scols, srows
 
@@ -62,7 +63,7 @@ cdef class Sma(Indicator):
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
         cdef double r = self.summator.update(value, new_item_started)
-        return np.nan if self.summator.is_init_stage else r / self.period
+        return NAN if self.summator.is_init_stage else r / self.period
 
 
 def sma(series:TimeSeries, period: int): 
@@ -92,7 +93,7 @@ cdef class Ema(Indicator):
         cdef int prev_bar_idx = 0 if new_item_started else 1 
 
         if self._init_stage:
-            if np.isnan(value): return np.nan
+            if isnan(value): return NAN
 
             if new_item_started:
                 self.__i += 1
@@ -105,7 +106,7 @@ cdef class Ema(Indicator):
                 return np.nansum(self.__s) / self.period
 
             self.__s[self.__i] = value 
-            return np.nan
+            return NAN
 
         if len(self) == 0:
             return value
@@ -145,7 +146,7 @@ cdef class Rma(Indicator):
         cdef int prev_bar_idx = 0 if new_item_started else 1
 
         if self._init_stage:
-            if np.isnan(value): return np.nan
+            if isnan(value): return NAN
 
             if new_item_started:
                 self.__i += 1
@@ -161,7 +162,7 @@ cdef class Rma(Indicator):
 
             # - still collecting init values
             self.__s[self.__i] = value
-            return np.nan
+            return NAN
 
         if len(self) == 0:
             return value
@@ -197,7 +198,7 @@ cdef class Tema(Indicator):
         super().__init__(name, series)
         
     cpdef double calculate(self, long long time, double value, short new_item_started):
-        self.ser0.update(time, value)
+        (<TimeSeries?>self.ser0)._update(time, value)
         return 3 * self.ema1[0] - 3 * self.ema2[0] + self.ema3[0]
 
 
@@ -216,7 +217,7 @@ cdef class Dema(Indicator):
         super().__init__(name, series)
         
     cpdef double calculate(self, long long time, double value, short new_item_started):
-        self.ser0.update(time, value)
+        (<TimeSeries?>self.ser0)._update(time, value)
         return 2 * self.ema1[0] - self.ema2[0]
 
 
@@ -254,9 +255,9 @@ cdef class Kama(Indicator):
         cdef double sc = (er * self._K1 + self._S1) ** 2
 
         if self.summator.is_init_stage:
-            if not np.isnan(self._x_past[1]):
+            if not isnan(self._x_past[1]):
                 return value
-            return np.nan
+            return NAN
 
         return sc * value + (1 - sc) * self[0 if new_item_started else 1]
 
@@ -269,22 +270,22 @@ cdef class Highest(Indicator):
 
     def __init__(self, str name, TimeSeries series, int period):
         self.period = period
-        self.queue = deque([np.nan] * period, maxlen=period)
+        self.queue = deque([NAN] * period, maxlen=period)
         super().__init__(name, series)
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
         """
         Not a most effictive algo but simplest and can handle updated last value
         """
-        cdef double r = np.nan
+        cdef double r = NAN
 
-        if not np.isnan(value):
+        if not isnan(value):
             if new_item_started:
                 self.queue.append(value)
             else:
                 self.queue[-1] = value
 
-        if not np.isnan(self.queue[0]):
+        if not isnan(self.queue[0]):
             r = max(self.queue)
 
         return r
@@ -298,22 +299,22 @@ cdef class Lowest(Indicator):
 
     def __init__(self, str name, TimeSeries series, int period):
         self.period = period
-        self.queue = deque([np.nan] * period, maxlen=period)
+        self.queue = deque([NAN] * period, maxlen=period)
         super().__init__(name, series)
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
         """
         Not a most effictive algo but simplest and can handle updated last value
         """
-        cdef double r = np.nan
+        cdef double r = NAN
 
-        if not np.isnan(value):
+        if not isnan(value):
             if new_item_started:
                 self.queue.append(value)
             else:
                 self.queue[-1] = value
 
-        if not np.isnan(self.queue[0]):
+        if not isnan(self.queue[0]):
             r = min(self.queue)
 
         return r
@@ -356,14 +357,14 @@ cdef class Std(Indicator):
             if len(self.values_deque) == self.period:
                 # Remove oldest value from sums
                 old_value = self.values_deque[0]
-                if not np.isnan(old_value):
+                if not isnan(old_value):
                     self._sum -= old_value
                     self._sum_sq -= old_value * old_value
                     self.count -= 1
 
             # Add new value
             self.values_deque.append(value)
-            if not np.isnan(value):
+            if not isnan(value):
                 self._sum += value
                 self._sum_sq += value * value
                 self.count += 1
@@ -371,13 +372,13 @@ cdef class Std(Indicator):
             # Update current bar: replace last value
             if len(self.values_deque) > 0:
                 old_value = self.values_deque[-1]
-                if not np.isnan(old_value):
+                if not isnan(old_value):
                     self._sum -= old_value
                     self._sum_sq -= old_value * old_value
                     self.count -= 1
 
                 self.values_deque[-1] = value
-                if not np.isnan(value):
+                if not isnan(value):
                     self._sum += value
                     self._sum_sq += value * value
                     self.count += 1
@@ -386,11 +387,11 @@ cdef class Std(Indicator):
         n = len(self.values_deque)
         # We need at least min_periods values in the deque and enough non-NaN values for calculation
         if n < self.min_periods or self.count < max(self.min_periods, self.ddof + 1):
-            return np.nan
+            return NAN
 
         # Use actual count of non-NaN values for calculation
         if self.count == 0:
-            return np.nan
+            return NAN
 
         _mean = self._sum / self.count
 
@@ -401,7 +402,7 @@ cdef class Std(Indicator):
         else:
             # Sample variance (Bessel's correction)
             if self.count <= self.ddof:
-                return np.nan
+                return NAN
             _variance = (self._sum_sq - self._sum * self._sum / self.count) / (self.count - self.ddof)
 
         # Handle numerical errors that might make variance negative
@@ -474,7 +475,7 @@ cdef class Pewma(Indicator):
             self._vstd = 0.0
             self._var = 0.0
             self._store()
-            self.std.update(time, self.vstd)
+            (<TimeSeries?>self.std)._update(time, self.vstd)
             return self.mean
 
         if new_item_started:
@@ -493,7 +494,7 @@ cdef class Pewma(Indicator):
         self.mean += incr
         self.var = a_t * (self.var + diff * incr)
         self.vstd = np.sqrt(self.var)
-        self.std.update(time, self.vstd)
+        (<TimeSeries?>self.std)._update(time, self.vstd)
 
         return self.mean
 
@@ -571,7 +572,7 @@ cdef class PewmaOutliersDetector(Indicator):
         return np.sqrt(max(variance - np.square(mean), 0.0))
 
     cdef double _get_p(self, double x):
-        cdef double z_t = ((x - self.mean) / self.vstd) if (self.vstd != 0 and not np.isnan(x)) else 0.0
+        cdef double z_t = ((x - self.mean) / self.vstd) if (self.vstd != 0 and not isnan(x)) else 0.0
         if self.dist == 'normal':
             p_t = norm_pdf(z_t)
         elif self.dist == 'student_t':
@@ -589,9 +590,9 @@ cdef class PewmaOutliersDetector(Indicator):
             self._variance = x ** 2
             self._vstd = 0.0
             self._store()
-            self.std.update(time, self.vstd)
-            self.upper.update(time, x)
-            self.lower.update(time, x)
+            (<TimeSeries?>self.std)._update(time, self.vstd)
+            (<TimeSeries?>self.upper)._update(time, x)
+            (<TimeSeries?>self.lower)._update(time, x)
             return self._mean
 
         # - new bar is started use n-1 values for calculate innovations
@@ -609,15 +610,15 @@ cdef class PewmaOutliersDetector(Indicator):
         cdef double ub = self.mean + self._z_thr * self.vstd
         cdef double lb = self.mean - self._z_thr * self.vstd
 
-        self.upper.update(time, ub)
-        self.lower.update(time, lb)
-        self.std.update(time, self.vstd)
+        (<TimeSeries?>self.upper)._update(time, ub)
+        (<TimeSeries?>self.lower)._update(time, lb)
+        (<TimeSeries?>self.std)._update(time, self.vstd)
 
         # - check if it's outlier
         if p_t < self.threshold:
-            self.outliers.update(time, x)
+            (<TimeSeries?>self.outliers)._update(time, x)
         else:
-            self.outliers.update(time, np.nan)
+            (<TimeSeries?>self.outliers)._update(time, NAN)
         return self.mean
 
 
@@ -727,11 +728,11 @@ cdef class Psar(IndicatorOHLC):
                     self.psar = h2
 
         if self.bull:
-            self.lower.update(time, self.psar)
-            self.upper.update(time, np.nan)
+            (<TimeSeries?>self.lower)._update(time, self.psar)
+            (<TimeSeries?>self.upper)._update(time, NAN)
         else:
-            self.upper.update(time, self.psar)
-            self.lower.update(time, np.nan)
+            (<TimeSeries?>self.upper)._update(time, self.psar)
+            (<TimeSeries?>self.lower)._update(time, NAN)
 
         return self.psar
 
@@ -753,13 +754,13 @@ cdef class Atr(IndicatorOHLC):
 
     cpdef double calculate(self, long long time, Bar bar, short new_item_started):
         if len(self.series) <= 1:
-            return np.nan
+            return NAN
 
         cdef double c1 = self.series[1].close
         cdef double h_l = abs(bar.high - bar.low)
         cdef double h_pc = abs(bar.high - c1)
         cdef double l_pc = abs(bar.low - c1)
-        self.tr.update(time, max(h_l, h_pc, l_pc))
+        (<TimeSeries?>self.tr)._update(time, max(h_l, h_pc, l_pc))
         return (100 * self.ma[0] / c1) if self.percentage else self.ma[0]
 
 
@@ -781,9 +782,9 @@ cdef class Zscore(Indicator):
         super().__init__(name, series)
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
-        self.tr.update(time, value)
-        if len(self.ma) < 1 or len(self.std) < 1 or np.isnan(self.ma[0]) or np.isnan(self.std[0]) or self.std[0] == 0:
-            return np.nan
+        (<TimeSeries?>self.tr)._update(time, value)
+        if len(self.ma) < 1 or len(self.std) < 1 or isnan(self.ma[0]) or isnan(self.std[0]) or self.std[0] == 0:
+            return NAN
         return (value - self.ma[0]) / self.std[0]
 
 
@@ -818,34 +819,34 @@ cdef class BollingerBands(Indicator):
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
         # Update the tracking series
-        self.tr.update(time, value)
+        (<TimeSeries?>self.tr)._update(time, value)
         
         # Get the current moving average
-        cdef double ma_value = self.ma[0] if len(self.ma) > 0 else np.nan
+        cdef double ma_value = self.ma[0] if len(self.ma) > 0 else NAN
         
         # Get the current standard deviation
-        cdef double std_value = self.std[0] if len(self.std) > 0 else np.nan
+        cdef double std_value = self.std[0] if len(self.std) > 0 else NAN
         
         # Declare band variables
         cdef double upper_band
         cdef double lower_band
         
         # Calculate bands if we have valid values
-        if not np.isnan(ma_value) and not np.isnan(std_value):
+        if not isnan(ma_value) and not isnan(std_value):
             upper_band = ma_value + self.nstd * std_value
             lower_band = ma_value - self.nstd * std_value
             
             # Update the band series
-            self.upper.update(time, upper_band)
-            self.lower.update(time, lower_band)
+            (<TimeSeries?>self.upper)._update(time, upper_band)
+            (<TimeSeries?>self.lower)._update(time, lower_band)
             
             # Return the middle band (moving average)
             return ma_value
         else:
             # Update with NaN if we don't have enough data
-            self.upper.update(time, np.nan)
-            self.lower.update(time, np.nan)
-            return np.nan
+            (<TimeSeries?>self.upper)._update(time, NAN)
+            (<TimeSeries?>self.lower)._update(time, NAN)
+            return NAN
 
 
 def bollinger_bands(series: TimeSeries, period: int = 20, nstd: float = 2.0, smoother: str = "sma"):
@@ -880,8 +881,8 @@ cdef class Swings(IndicatorOHLC):
         self._trend_indicator = trend_indicator
         self._indicator_args = indicator_args
 
-        self._min_l = +np.inf
-        self._max_h = -np.inf
+        self._min_l = +INFINITY
+        self._max_h = -INFINITY
         self._max_t = 0
         self._min_t = 0
         super().__init__(name, series)
@@ -894,34 +895,34 @@ cdef class Swings(IndicatorOHLC):
             _u = self.trend.upper[0]
             _d = self.trend.lower[0]
 
-            if not np.isnan(_u):
+            if not isnan(_u):
                 if self._max_t > 0:
-                    self.tops.update(self._max_t, self._max_h)
-                    self.tops_detection_lag.update(self._max_t, time - self._max_t)
+                    self.tops._update(self._max_t, self._max_h)
+                    self.tops_detection_lag._update(self._max_t, time - self._max_t)
                     if len(self.bottoms) > 0:
-                        self.middles.update(time, (self.tops[0] + self.bottoms[0]) / 2)
-                        self.deltas.update(time, self.tops[0] - self.bottoms[0])
+                        (<TimeSeries?>self.middles)._update(time, (self.tops[0] + self.bottoms[0]) / 2)
+                        (<TimeSeries?>self.deltas)._update(time, self.tops[0] - self.bottoms[0])
 
                 if bar.low <= self._min_l:
                     self._min_l = bar.low
                     self._min_t = time
 
-                self._max_h = -np.inf
+                self._max_h = -INFINITY
                 self._max_t = 0
                 _t = -1
-            elif not np.isnan(_d):
+            elif not isnan(_d):
                 if self._min_t > 0:
-                    self.bottoms.update(self._min_t, self._min_l)
-                    self.bottoms_detection_lag.update(self._min_t, time - self._min_t)
+                    self.bottoms._update(self._min_t, self._min_l)
+                    self.bottoms_detection_lag._update(self._min_t, time - self._min_t)
                     if len(self.tops) > 0:
-                        self.middles.update(time, (self.tops[0] + self.bottoms[0]) / 2)
-                        self.deltas.update(time, self.tops[0] - self.bottoms[0])
+                        (<TimeSeries?>self.middles)._update(time, (self.tops[0] + self.bottoms[0]) / 2)
+                        (<TimeSeries?>self.deltas)._update(time, self.tops[0] - self.bottoms[0])
 
                 if bar.high >= self._max_h:
                     self._max_h = bar.high
                     self._max_t = time
 
-                self._min_l = +np.inf
+                self._min_l = +INFINITY
                 self._min_t = 0
                 _t = +1
 
@@ -1047,7 +1048,7 @@ cdef class Pivots(IndicatorOHLC):
             # Check if we have enough completed bars to detect a pivot
             # We need exactly before + after + 1 bars in the buffer
             if len(self.bars_buffer) < self.before + self.after + 1:
-                return np.nan
+                return NAN
             
             # The pivot candidate is at index 'before'
             pivot_idx = self.before
@@ -1074,15 +1075,15 @@ cdef class Pivots(IndicatorOHLC):
             
             # Record pivot high if found
             if is_pivot_high:
-                self.tops.update(pivot_time, pivot_high)
+                self.tops._update(pivot_time, pivot_high)
                 # Detection time is now (when we actually detect it)
-                self.tops_detection_lag.update(pivot_time, time - pivot_time)
+                self.tops_detection_lag._update(pivot_time, time - pivot_time)
             
             # Record pivot low if found
             if is_pivot_low:
-                self.bottoms.update(pivot_time, pivot_low)
+                self.bottoms._update(pivot_time, pivot_low)
                 # Detection time is now (when we actually detect it)
-                self.bottoms_detection_lag.update(pivot_time, time - pivot_time)
+                self.bottoms_detection_lag._update(pivot_time, time - pivot_time)
             
             # Return 1 for pivot high, -1 for pivot low, 0 for both, nan for neither
             if is_pivot_high and is_pivot_low:
@@ -1092,12 +1093,12 @@ cdef class Pivots(IndicatorOHLC):
             elif is_pivot_low:
                 return -1
             else:
-                return np.nan
+                return NAN
         else:
             # Just update the current unfinished bar
             self.current_bar = bar
             # Note: current_bar_time stays the same since we're updating the same bar
-            return np.nan
+            return NAN
 
     def pd(self) -> pd.DataFrame:
         """
@@ -1219,15 +1220,15 @@ cdef class PctChange(Indicator):
             prev_value = self.past_values[-(self.period + 1)]
 
             # Handle zero or NaN previous value
-            if np.isnan(prev_value) or prev_value == 0:
-                return np.nan
+            if isnan(prev_value) or prev_value == 0:
+                return NAN
 
             # Calculate percentage change (as decimal, like pandas)
             result = (value - prev_value) / prev_value
             return result
         else:
             # Not enough history yet
-            return np.nan
+            return NAN
 
 
 def pct_change(series: TimeSeries, period: int = 1):
@@ -1263,8 +1264,8 @@ cdef class Rsi(Indicator):
 
     def __init__(self, str name, TimeSeries series, int period, str smoother="ema"):
         self.period = period
-        self.prev_value = np.nan
-        self.last_value = np.nan
+        self.prev_value = NAN
+        self.last_value = NAN
 
         # - create internal series for up and down moves
         self.up_moves = TimeSeries("up_moves", series.timeframe, series.max_series_length)
@@ -1281,11 +1282,11 @@ cdef class Rsi(Indicator):
 
         # - very first tick ever: initialize working value, emit 0 up/down moves,
         # - keep prev_value = NaN so no diff is computed until the first bar finalizes
-        if np.isnan(self.last_value):
+        if isnan(self.last_value):
             self.last_value = value
-            self.up_moves.update(time, 0.0)
-            self.down_moves.update(time, 0.0)
-            return np.nan
+            (<TimeSeries?>self.up_moves)._update(time, 0.0)
+            (<TimeSeries?>self.down_moves)._update(time, 0.0)
+            return NAN
 
         # - on new bar: the previously tracked working value (last_value) has just
         # - been finalized as the previous bar's close — promote it to prev_value
@@ -1299,10 +1300,10 @@ cdef class Rsi(Indicator):
 
         # - still in the first bar (no finalized prev close yet): emit 0 moves
         # - and NaN — matches the single-call init path from batch replay
-        if np.isnan(self.prev_value):
-            self.up_moves.update(time, 0.0)
-            self.down_moves.update(time, 0.0)
-            return np.nan
+        if isnan(self.prev_value):
+            (<TimeSeries?>self.up_moves)._update(time, 0.0)
+            (<TimeSeries?>self.down_moves)._update(time, 0.0)
+            return NAN
 
         # - diff is always against the previous COMPLETED bar's close
         diff = value - self.prev_value
@@ -1319,16 +1320,16 @@ cdef class Rsi(Indicator):
             down_move = 0.0
 
         # - update internal series
-        self.up_moves.update(time, up_move)
-        self.down_moves.update(time, down_move)
+        (<TimeSeries?>self.up_moves)._update(time, up_move)
+        (<TimeSeries?>self.down_moves)._update(time, down_move)
 
         # - get smoothed values
         smooth_u = self.smooth_up[0]
         smooth_d = self.smooth_down[0]
 
         # - check if we have valid smoothed values
-        if np.isnan(smooth_u) or np.isnan(smooth_d):
-            return np.nan
+        if isnan(smooth_u) or isnan(smooth_d):
+            return NAN
 
         # - avoid division by zero
         if smooth_u + smooth_d == 0:
@@ -1409,8 +1410,8 @@ cdef class StdEma(Indicator):
         cdef double current_mean, old_value_estimate, numer_without_last, var_without_last
 
         # - skip NaN values
-        if np.isnan(value):
-            return np.nan
+        if isnan(value):
+            return NAN
 
         # - If this is the very first value (indicator created on empty series),
         # - treat it as a new item regardless of new_item_started flag
@@ -1468,7 +1469,7 @@ cdef class StdEma(Indicator):
 
         # - need at least `period` values before we can calculate
         if self.count < self.period:
-            return np.nan
+            return NAN
 
         # - calculate EWM variance with bias correction
         # - for adjust=True mode, we need sum(w_i^2) / sum(w_i)
@@ -1545,8 +1546,8 @@ cdef class CusumFilter(Indicator):
         self.target_cache = SeriesCachedValue(target)
         self.s_pos = 0.0
         self.s_neg = 0.0
-        self.prev_value = np.nan
-        self.last_value = np.nan  # - Track last processed value
+        self.prev_value = NAN
+        self.last_value = NAN  # - Track last processed value
         self.prev_bar_event = 0.0  # - Event from previous completed bar (what we return)
         self.current_bar_event = 0.0  # - Event for current bar
         super().__init__(name, series)
@@ -1575,7 +1576,7 @@ cdef class CusumFilter(Indicator):
         cdef double return_value
 
         # - first value - just store it
-        if np.isnan(self.prev_value):
+        if isnan(self.prev_value):
             self.prev_value = value
             self.last_value = value
             self._store()
@@ -1619,7 +1620,7 @@ cdef class CusumFilter(Indicator):
         target_value = self.target_cache.value(lookup_time)
 
         # - check for events if threshold is available
-        if not np.isnan(target_value):
+        if not isnan(target_value):
             threshold = abs(target_value * value)
 
             # - check for events (comparisons with valid threshold)
@@ -1712,23 +1713,23 @@ cdef class Macd(Indicator):
         cdef double fast_value, slow_value, macd_value
 
         # - update internal input series first
-        self.input_series.update(time, value)
+        (<TimeSeries?>self.input_series)._update(time, value)
 
         # - get fast and slow MA values (they are automatically calculated)
-        fast_value = self.fast_ma[0] if len(self.fast_ma) > 0 else np.nan
-        slow_value = self.slow_ma[0] if len(self.slow_ma) > 0 else np.nan
+        fast_value = self.fast_ma[0] if len(self.fast_ma) > 0 else NAN
+        slow_value = self.slow_ma[0] if len(self.slow_ma) > 0 else NAN
 
         # - calculate MACD line (fast - slow)
-        if np.isnan(fast_value) or np.isnan(slow_value):
-            macd_value = np.nan
+        if isnan(fast_value) or isnan(slow_value):
+            macd_value = NAN
         else:
             macd_value = fast_value - slow_value
 
         # - update MACD line series
-        self.macd_line_series.update(time, macd_value)
+        (<TimeSeries?>self.macd_line_series)._update(time, macd_value)
 
         # - return signal line value (smoothed MACD)
-        return self.signal_line[0] if len(self.signal_line) > 0 else np.nan
+        return self.signal_line[0] if len(self.signal_line) > 0 else NAN
 
 
 def macd(series: TimeSeries, fast=12, slow=26, signal=9, method="ema", signal_method="ema"):
@@ -1770,14 +1771,14 @@ cdef class SuperTrend(IndicatorOHLC):
         self.atr_smoother = atr_smoother
 
         # - working state variables (updated during calculation)
-        self._prev_longstop = np.nan
-        self._prev_shortstop = np.nan
-        self._prev_direction = np.nan
+        self._prev_longstop = NAN
+        self._prev_shortstop = NAN
+        self._prev_direction = NAN
 
         # - saved state variables (for handling partial bar updates)
-        self.prev_longstop = np.nan
-        self.prev_shortstop = np.nan
-        self.prev_direction = np.nan
+        self.prev_longstop = NAN
+        self.prev_shortstop = NAN
+        self.prev_direction = NAN
 
         # - create internal TR series and smooth it for ATR calculation
         self.tr = TimeSeries("tr", series.timeframe, series.max_series_length)
@@ -1825,11 +1826,11 @@ cdef class SuperTrend(IndicatorOHLC):
         # - need at least 2 bars for prev calculations
         if len(self.series) < 2:
             # - initialize on first bar
-            self._prev_longstop = np.nan
-            self._prev_shortstop = np.nan
-            self._prev_direction = np.nan
+            self._prev_longstop = NAN
+            self._prev_shortstop = NAN
+            self._prev_direction = NAN
             self._store()
-            return np.nan
+            return NAN
 
         # - handle store/restore for partial bar updates
         if new_item_started:
@@ -1846,12 +1847,12 @@ cdef class SuperTrend(IndicatorOHLC):
         tr_value = max(h_l, h_pc, l_pc)
 
         # - update TR series (this will automatically update ATR via smooth)
-        self.tr.update(time, tr_value)
+        (<TimeSeries?>self.tr)._update(time, tr_value)
 
         # - get ATR value
         atr_value = self.atr_ma[0]
-        if np.isnan(atr_value):
-            return np.nan
+        if isnan(atr_value):
+            return NAN
 
         atr_value = abs(self.mult) * atr_value
 
@@ -1886,7 +1887,7 @@ cdef class SuperTrend(IndicatorOHLC):
         saved_prev_shortstop = self._prev_shortstop
 
         # - adjust longstop based on previous value
-        if np.isnan(self._prev_longstop):
+        if isnan(self._prev_longstop):
             self._prev_longstop = longstop
 
         if longstop > 0:
@@ -1900,7 +1901,7 @@ cdef class SuperTrend(IndicatorOHLC):
             longstop = self._prev_longstop
 
         # - adjust shortstop based on previous value
-        if np.isnan(self._prev_shortstop):
+        if isnan(self._prev_shortstop):
             self._prev_shortstop = shortstop
 
         if shortstop > 0:
@@ -1915,16 +1916,16 @@ cdef class SuperTrend(IndicatorOHLC):
 
         # - determine direction based on price breaking PREVIOUS bar's stops
         # - only check for breaks if we have valid previous stops
-        if np.isnan(saved_prev_longstop) or np.isnan(saved_prev_shortstop):
+        if isnan(saved_prev_longstop) or isnan(saved_prev_shortstop):
             # - not enough data yet, forward fill previous direction or return NaN
-            direction = self._prev_direction if not np.isnan(self._prev_direction) else np.nan
+            direction = self._prev_direction if not isnan(self._prev_direction) else NAN
         elif low_price < saved_prev_longstop:
             direction = -1.0
         elif high_price > saved_prev_shortstop:
             direction = 1.0
         else:
             # - no break, keep previous direction (forward fill)
-            direction = self._prev_direction if not np.isnan(self._prev_direction) else np.nan
+            direction = self._prev_direction if not isnan(self._prev_direction) else NAN
 
         # - update working state for next iteration
         self._prev_longstop = longstop
@@ -1934,9 +1935,9 @@ cdef class SuperTrend(IndicatorOHLC):
         # - update utl and dtl series based on direction
         # - only update when we have a valid direction
         if direction == 1.0:
-            self.utl.update(time, longstop)
+            (<TimeSeries?>self.utl)._update(time, longstop)
         elif direction == -1.0:
-            self.dtl.update(time, shortstop)
+            (<TimeSeries?>self.dtl)._update(time, shortstop)
 
         # - return trend direction
         return direction
@@ -2007,18 +2008,18 @@ cdef class Vwma(IndicatorOHLC):
 
         # - update internal series
         # - price * volume for numerator
-        self.pv_series.update(time, price * volume)
+        (<TimeSeries?>self.pv_series)._update(time, price * volume)
 
         # - volume for denominator
-        self.vol_series.update(time, volume)
+        (<TimeSeries?>self.vol_series)._update(time, volume)
 
         # - get moving averages
-        cdef double pv_avg = self.pv_ma[0] if len(self.pv_ma) > 0 else np.nan
-        cdef double vol_avg = self.vol_ma[0] if len(self.vol_ma) > 0 else np.nan
+        cdef double pv_avg = self.pv_ma[0] if len(self.pv_ma) > 0 else NAN
+        cdef double vol_avg = self.vol_ma[0] if len(self.vol_ma) > 0 else NAN
 
         # - calculate VWMA = sum(pv) / sum(vol)
-        if np.isnan(pv_avg) or np.isnan(vol_avg) or vol_avg == 0.0:
-            return np.nan
+        if isnan(pv_avg) or isnan(vol_avg) or vol_avg == 0.0:
+            return NAN
 
         return pv_avg / vol_avg
 
@@ -2075,15 +2076,15 @@ cdef class Stochastic(IndicatorOHLC):
         cdef double hh_val, ll_val, k_val, denom
 
         # - feed high and low into their respective rolling indicators
-        self.high_series.update(time, bar.high)
-        self.low_series.update(time, bar.low)
+        (<TimeSeries?>self.high_series)._update(time, bar.high)
+        (<TimeSeries?>self.low_series)._update(time, bar.low)
 
         hh_val = self.hh[0]
         ll_val = self.ll[0]
 
-        if np.isnan(hh_val) or np.isnan(ll_val):
-            self.k_series.update(time, np.nan)
-            return np.nan
+        if isnan(hh_val) or isnan(ll_val):
+            (<TimeSeries?>self.k_series)._update(time, NAN)
+            return NAN
 
         # - compute %K; when range is flat, return neutral 50
         denom = hh_val - ll_val
@@ -2093,7 +2094,7 @@ cdef class Stochastic(IndicatorOHLC):
             k_val = 100.0 * (bar.close - ll_val) / denom
 
         # - push %K to k_series so %D smoother updates automatically
-        self.k_series.update(time, k_val)
+        (<TimeSeries?>self.k_series)._update(time, k_val)
 
         # - return %K; %D accessible via .d
         return k_val
@@ -2170,7 +2171,7 @@ cdef class Adx(IndicatorOHLC):
 
         # - need at least 2 bars to compute directional movement vs previous bar
         if len(self.series) < 2:
-            return np.nan
+            return NAN
 
         cdef Bar prev_bar = self.series[1]
         cdef double prev_close = prev_bar.close
@@ -2196,32 +2197,32 @@ cdef class Adx(IndicatorOHLC):
             dm_minus = 0.0
 
         # - update internal series (smoothers cascade automatically via TimeSeries.update)
-        self.tr_series.update(time, tr_val)
-        self.dm_plus_series.update(time, dm_plus)
-        self.dm_minus_series.update(time, dm_minus)
+        (<TimeSeries?>self.tr_series)._update(time, tr_val)
+        (<TimeSeries?>self.dm_plus_series)._update(time, dm_plus)
+        (<TimeSeries?>self.dm_minus_series)._update(time, dm_minus)
 
         # - get smoothed ATR value
         atr_val = self.atr_ma[0]
-        if np.isnan(atr_val) or atr_val == 0.0:
-            self.dip.update(time, np.nan)
-            self.dim.update(time, np.nan)
-            self.dx_series.update(time, np.nan)
-            return np.nan
+        if isnan(atr_val) or atr_val == 0.0:
+            (<TimeSeries?>self.dip)._update(time, NAN)
+            (<TimeSeries?>self.dim)._update(time, NAN)
+            (<TimeSeries?>self.dx_series)._update(time, NAN)
+            return NAN
 
         dm_plus_smooth = self.dm_plus_ma[0]
         dm_minus_smooth = self.dm_minus_ma[0]
-        if np.isnan(dm_plus_smooth) or np.isnan(dm_minus_smooth):
-            self.dip.update(time, np.nan)
-            self.dim.update(time, np.nan)
-            self.dx_series.update(time, np.nan)
-            return np.nan
+        if isnan(dm_plus_smooth) or isnan(dm_minus_smooth):
+            (<TimeSeries?>self.dip)._update(time, NAN)
+            (<TimeSeries?>self.dim)._update(time, NAN)
+            (<TimeSeries?>self.dx_series)._update(time, NAN)
+            return NAN
 
         # - compute DI+ and DI-
         di_plus = 100.0 * dm_plus_smooth / atr_val
         di_minus = 100.0 * dm_minus_smooth / atr_val
 
-        self.dip.update(time, di_plus)
-        self.dim.update(time, di_minus)
+        (<TimeSeries?>self.dip)._update(time, di_plus)
+        (<TimeSeries?>self.dim)._update(time, di_minus)
 
         # - compute DX
         di_sum = di_plus + di_minus
@@ -2230,7 +2231,7 @@ cdef class Adx(IndicatorOHLC):
         else:
             dx_val = 100.0 * abs(di_plus - di_minus) / di_sum
 
-        self.dx_series.update(time, dx_val)
+        (<TimeSeries?>self.dx_series)._update(time, dx_val)
 
         # - ADX is smooth(DX)
         return self.adx_ma[0]
@@ -2267,6 +2268,9 @@ cdef class Fdi(Indicator):
     def __init__(self, str name, TimeSeries series, int period):
         self.period = period
         self._inv_period_sq = 1.0 / (<double>period * <double>period)
+        # - the formula's constant logs, computed once with np.log
+        self._log_2 = np.log(2.0)
+        self._log_2period = np.log(2.0 * period)
         # - internal series fed with incoming values; highest/lowest track rolling max/min
         self._close_series = TimeSeries("fdi_close", series.timeframe, series.max_series_length)
         self._hh = highest(self._close_series, period)
@@ -2276,38 +2280,42 @@ cdef class Fdi(Indicator):
     cpdef double calculate(self, long long time, double value, short new_item_started):
         cdef int i
         cdef double price_max, price_min, denom, arc_sum, dy, v_cur, v_prev, fdi_val
+        cdef Indexed closes
+        cdef list values
 
-        if np.isnan(value):
-            return np.nan
+        if isnan(value):
+            return NAN
 
         # - feed internal series (highest/lowest cascade automatically)
-        self._close_series.update(time, value)
+        (<TimeSeries?>self._close_series)._update(time, value)
 
         price_max = self._hh[0]
         price_min = self._ll[0]
 
-        if np.isnan(price_max) or np.isnan(price_min):
-            return np.nan
+        if isnan(price_max) or isnan(price_min):
+            return NAN
 
         denom = price_max - price_min
         if denom == 0.0:
-            return np.nan
+            return NAN
 
         # - sum arc-lengths over normalised consecutive pairs
         # - TimeSeries[0] = newest, TimeSeries[period-1] = oldest
         # - skip the pair (oldest, second-oldest) to match pandas length[1:] slice
         # - → iterate i in 0..period-3: pair (series[i+1], series[i])
         arc_sum = 0.0
+        closes = self._close_series.values
+        values = closes.values
         for i in range(self.period - 2):
-            v_cur  = (self._close_series[i]     - price_min) / denom
-            v_prev = (self._close_series[i + 1] - price_min) / denom
+            v_cur  = (<double>values[closes._get_index(i)]     - price_min) / denom
+            v_prev = (<double>values[closes._get_index(i + 1)] - price_min) / denom
             dy = v_cur - v_prev
             arc_sum += (dy * dy + self._inv_period_sq) ** 0.5
 
         if arc_sum <= 0.0:
-            return np.nan
+            return NAN
 
-        fdi_val = 1.0 + (np.log(arc_sum) + np.log(2.0)) / np.log(2.0 * self.period)
+        fdi_val = 1.0 + (<double>np.log(arc_sum) + self._log_2) / self._log_2period
         return fdi_val
 
 
@@ -2339,7 +2347,7 @@ cdef class Wma(Indicator):
     def __init__(self, str name, TimeSeries series, int period):
         self.period = period
         self._denom = <double>(period * (period + 1)) / 2.0
-        self._queue = deque([np.nan] * period, maxlen=period)
+        self._queue = deque([NAN] * period, maxlen=period)
         super().__init__(name, series)
 
     cpdef double calculate(self, long long time, double value, short new_item_started):
@@ -2352,8 +2360,8 @@ cdef class Wma(Indicator):
             self._queue[-1] = value
 
         # - not yet warm
-        if np.isnan(self._queue[0]):
-            return np.nan
+        if isnan(self._queue[0]):
+            return NAN
 
         # - weighted sum: queue[i] * (i+1), oldest=weight 1, newest=weight period
         wsum = 0.0
@@ -2406,18 +2414,18 @@ cdef class Hma(Indicator):
         cdef double half_val, full_val, diff_val
 
         # - feed raw value into the shared internal series (cascades to both WMAs)
-        self._in_series.update(time, value)
+        (<TimeSeries?>self._in_series)._update(time, value)
 
         half_val = self._wma_half[0]
         full_val = self._wma_full[0]
 
-        if np.isnan(half_val) or np.isnan(full_val):
-            self._diff_series.update(time, np.nan)
-            return np.nan
+        if isnan(half_val) or isnan(full_val):
+            (<TimeSeries?>self._diff_series)._update(time, NAN)
+            return NAN
 
         # - de-lagged signal: 2*wma(n/2) - wma(n)
         diff_val = 2.0 * half_val - full_val
-        self._diff_series.update(time, diff_val)
+        (<TimeSeries?>self._diff_series)._update(time, diff_val)
 
         return self._wma_sqrt[0]
 
@@ -2457,8 +2465,8 @@ cdef class Mcginley(Indicator):
     cpdef double calculate(self, long long time, double value, short new_item_started):
         cdef double ratio
 
-        if np.isnan(value):
-            return np.nan
+        if isnan(value):
+            return NAN
 
         if not self._initialized:
             if self._is_initial_recalculate:

@@ -10,6 +10,10 @@ cdef class Indexed:
     cdef public float max_series_length
     cdef unsigned short _is_empty
 
+    cdef Py_ssize_t _get_index(self, Py_ssize_t idx) except -1
+    cpdef add(self, object v)
+    cpdef update_last(self, object v)
+
 
 cdef class Locator:
     cdef TimeSeries _series
@@ -30,6 +34,9 @@ cdef class TimeSeries:
     cdef long long _last_bar_update_time
 
     cdef _update_indicators(TimeSeries self, long long time, object value, short new_item_started)
+    cpdef _add_new_item(TimeSeries self, long long time, object value)
+    cpdef _update_last_item(TimeSeries self, long long time, object value)
+    cdef int _update(TimeSeries self, long long time, double value) except -1
 
 
 cdef class Indicator(TimeSeries):
@@ -37,13 +44,15 @@ cdef class Indicator(TimeSeries):
     cdef public TimeSeries parent
     cdef unsigned short _is_initial_recalculate
 
+    cpdef object update(Indicator self, long long time, object value, short new_item_started)
+
 
 cdef class RollingSum:
     """
     Rolling fast summator
     """
     cdef unsigned int period
-    cdef np.ndarray __s
+    cdef double[::1] __s
     cdef unsigned int __i
     cdef double rsum
     cdef public unsigned short is_init_stage 
