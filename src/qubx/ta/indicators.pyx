@@ -885,11 +885,67 @@ cdef class Swings(IndicatorOHLC):
         self._max_h = -INFINITY
         self._max_t = 0
         self._min_t = 0
+        self._store()
+        self._top_written = 0
+        self._bottom_written = 0
+        self._middle_written = 0
         super().__init__(name, series)
 
+    cdef void _store(self):
+        """
+        Keeps the state the bar starts with.
+        """
+        self._s_min_l = self._min_l
+        self._s_min_t = self._min_t
+        self._s_max_h = self._max_h
+        self._s_max_t = self._max_t
+
+    cdef void _restore(self):
+        """
+        Back to the state the bar started with: each update of a bar is processed from there, so the bar's last update
+        gives what the whole bar gives.
+        """
+        self._min_l = self._s_min_l
+        self._min_t = self._s_min_t
+        self._max_h = self._s_max_h
+        self._max_t = self._s_max_t
+
+    cdef short _write(self, TimeSeries series, short written, short wanted, long long time, double value):
+        """
+        Puts (time, value) in `series` as the item this bar gives it.
+
+          1. An item an earlier update of the bar put there is replaced, or taken out when the bar gives none now.
+          2. Returns whether `series` holds an item from this bar.
+        """
+        if written and wanted:
+            if time == <long long>series.times.values[-1]:
+                series._update(time, value)
+            else:
+                series._update_last_item(time, value)
+        elif written:
+            series.times.values.pop()
+            series.values.values.pop()
+            if not series.times.values:
+                series.times._is_empty = 1
+                series.values._is_empty = 1
+        elif wanted:
+            series._update(time, value)
+        return wanted
+
     cpdef double calculate(self, long long time, Bar bar, short new_item_started):
-        self.base.update_by_bar(time, bar.open, bar.high, bar.low, bar.close, bar.volume)
         cdef int _t = 0
+        cdef short top = 0, bottom = 0
+        cdef long long top_t = 0, bottom_t = 0
+        cdef double top_v = NAN, bottom_v = NAN
+
+        self.base.update_by_bar(time, bar.open, bar.high, bar.low, bar.close, bar.volume)
+        if new_item_started:
+            self._store()
+            self._top_written = 0
+            self._bottom_written = 0
+            self._middle_written = 0
+        else:
+            self._restore()
 
         if len(self.trend.upper) > 0:
             _u = self.trend.upper[0]
@@ -897,11 +953,11 @@ cdef class Swings(IndicatorOHLC):
 
             if not isnan(_u):
                 if self._max_t > 0:
-                    self.tops._update(self._max_t, self._max_h)
-                    self.tops_detection_lag._update(self._max_t, time - self._max_t)
-                    if len(self.bottoms) > 0:
-                        (<TimeSeries?>self.middles)._update(time, (self.tops[0] + self.bottoms[0]) / 2)
-                        (<TimeSeries?>self.deltas)._update(time, self.tops[0] - self.bottoms[0])
+                    # - the bar the trend turns down on counts: its high can be the top
+                    if bar.high >= self._max_h:
+                        self._max_h = bar.high
+                        self._max_t = time
+                    top, top_t, top_v = 1, self._max_t, self._max_h
 
                 if bar.low <= self._min_l:
                     self._min_l = bar.low
@@ -912,11 +968,11 @@ cdef class Swings(IndicatorOHLC):
                 _t = -1
             elif not isnan(_d):
                 if self._min_t > 0:
-                    self.bottoms._update(self._min_t, self._min_l)
-                    self.bottoms_detection_lag._update(self._min_t, time - self._min_t)
-                    if len(self.tops) > 0:
-                        (<TimeSeries?>self.middles)._update(time, (self.tops[0] + self.bottoms[0]) / 2)
-                        (<TimeSeries?>self.deltas)._update(time, self.tops[0] - self.bottoms[0])
+                    # - the bar the trend turns up on counts: its low can be the bottom
+                    if bar.low <= self._min_l:
+                        self._min_l = bar.low
+                        self._min_t = time
+                    bottom, bottom_t, bottom_v = 1, self._min_t, self._min_l
 
                 if bar.high >= self._max_h:
                     self._max_h = bar.high
@@ -926,6 +982,17 @@ cdef class Swings(IndicatorOHLC):
                 self._min_t = 0
                 _t = +1
 
+        self._write(self.tops_detection_lag, self._top_written, top, top_t, time - top_t)
+        self._top_written = self._write(self.tops, self._top_written, top, top_t, top_v)
+        self._write(self.bottoms_detection_lag, self._bottom_written, bottom, bottom_t, time - bottom_t)
+        self._bottom_written = self._write(self.bottoms, self._bottom_written, bottom, bottom_t, bottom_v)
+
+        # - middle and delta of the last top and bottom, when this bar gives one of them and the other exists
+        middle = (top and len(self.bottoms) > 0) or (bottom and len(self.tops) > 0)
+        mid_v = (self.tops[0] + self.bottoms[0]) / 2 if middle else NAN
+        delta_v = self.tops[0] - self.bottoms[0] if middle else NAN
+        self._write(self.deltas, self._middle_written, middle, time, delta_v)
+        self._middle_written = self._write(self.middles, self._middle_written, middle, time, mid_v)
         return _t
 
     def get_current_trend_end(self):
@@ -963,37 +1030,48 @@ cdef class Swings(IndicatorOHLC):
         return n_ts
 
     def pd(self) -> pd.DataFrame:
+        """
+        Trends between the swing points, indexed by their start.
+
+          1. DownTrends: from each top to the bottom after it. UpTrends: from each bottom to the top after it.
+          2. The extreme of the trend still running ends the last trend. It is spotted when asked (lag 0).
+          3. A bar that is both a top and a bottom starts a trend of each kind. The point spotted first ends the move
+             before it and starts the trend to the other point.
+        """
+        times = [np.asarray(x.times.values, dtype=np.int64) for x in (self.tops, self.bottoms)]
+        prices = [np.asarray(x.values.values, dtype=np.float64) for x in (self.tops, self.bottoms)]
+        lags = [np.asarray(x.values.values, dtype=np.float64) for x in (self.tops_detection_lag, self.bottoms_detection_lag)]
         _t, _d = self.get_current_trend_end()
-        tps, bts = self.tops.pd(), self.bottoms.pd()
-        tpl, btl = self.tops_detection_lag.pd(), self.bottoms_detection_lag.pd()
         if _t is not None:
-            if bts.index[-1] < tps.index[-1]:
-                bts = srows(bts, pd.Series({_t: _d}))
-                btl = srows(btl, pd.Series({_t: 0}))  # last lag is 0
-            else:
-                tps = srows(tps, pd.Series({_t: _d}))
-                tpl = srows(tpl, pd.Series({_t: 0})) # last lag is 0
+            k = 1 if np.isfinite(self._min_l) else 0
+            times[k] = np.append(times[k], _t.value)
+            prices[k] = np.append(prices[k], _d)
+            lags[k] = np.append(lags[k], 0.0)
 
-        # - convert tpl / btl to timedeltas
-        tpl, btl = tpl.apply(lambda x: pd.Timedelta(x, unit='ns')), btl.apply(lambda x: pd.Timedelta(x, unit='ns'))
+        is_top = np.concatenate([np.ones(len(times[0]), dtype=bool), np.zeros(len(times[1]), dtype=bool)])
+        t, price = np.concatenate(times), np.concatenate(prices)
+        spotted = t + np.concatenate(lags).astype(np.int64)
+        order = np.lexsort((spotted, t))
+        t, price, spotted, is_top = t[order], price[order], spotted[order], is_top[order]
 
-        eid = pd.Series(tps.index, tps.index)
-        mx = scols(bts, tps, eid, names=["start_price", "end_price", "end"])
-        dt = scols(mx["start_price"], mx["end_price"].shift(-1), mx["end"].shift(-1))  # .dropna()
-        dt = dt.assign(
-            delta = dt["end_price"] - dt["start_price"], 
-            spotted = pd.Series(bts.index + btl, bts.index)
-        )
+        # - each point's trend ends at the next point, when that point is of the other kind
+        ends = np.append(is_top[1:] != is_top[:-1], False) if len(t) else np.zeros(0, dtype=bool)
+        end_price = np.where(ends, np.append(price[1:], np.nan), np.nan)
+        end_time = np.where(ends, np.append(t[1:], 0), np.iinfo(np.int64).min)
 
-        eid = pd.Series(bts.index, bts.index)
-        mx = scols(tps, bts, eid, names=["start_price", "end_price", "end"])
-        ut = scols(mx["start_price"], mx["end_price"].shift(-1), mx["end"].shift(-1))  # .dropna()
-        ut = ut.assign(
-            delta = ut["end_price"] - ut["start_price"], 
-            spotted = pd.Series(tps.index + tpl, tps.index)
-        )
+        def trends(mask):
+            return pd.DataFrame(
+                {
+                    "start_price": price[mask],
+                    "end_price": end_price[mask],
+                    "end": end_time[mask].view("datetime64[ns]"),
+                    "delta": end_price[mask] - price[mask],
+                    "spotted": spotted[mask].view("datetime64[ns]"),
+                },
+                index=pd.DatetimeIndex(t[mask].view("datetime64[ns]")),
+            )
 
-        return scols(ut, dt, keys=["DownTrends", "UpTrends"])
+        return scols(trends(is_top), trends(~is_top), keys=["DownTrends", "UpTrends"])
 
 
 def swings(series: OHLCV, trend_indicator, **indicator_args):
@@ -1027,6 +1105,7 @@ cdef class Pivots(IndicatorOHLC):
         self.bottoms = TimeSeries("bottoms", series.timeframe, series.max_series_length)
         self.tops_detection_lag = TimeSeries("tops_lag", series.timeframe, series.max_series_length)
         self.bottoms_detection_lag = TimeSeries("bottoms_lag", series.timeframe, series.max_series_length)
+        self._value = NAN
         
         super().__init__(name, series)
     
@@ -1048,6 +1127,7 @@ cdef class Pivots(IndicatorOHLC):
             # Check if we have enough completed bars to detect a pivot
             # We need exactly before + after + 1 bars in the buffer
             if len(self.bars_buffer) < self.before + self.after + 1:
+                self._value = NAN
                 return NAN
             
             # The pivot candidate is at index 'before'
@@ -1087,18 +1167,22 @@ cdef class Pivots(IndicatorOHLC):
             
             # Return 1 for pivot high, -1 for pivot low, 0 for both, nan for neither
             if is_pivot_high and is_pivot_low:
-                return 0
+                self._value = 0
             elif is_pivot_high:
-                return 1
+                self._value = 1
             elif is_pivot_low:
-                return -1
+                self._value = -1
             else:
-                return NAN
+                self._value = NAN
+            return self._value
         else:
             # Just update the current unfinished bar
             self.current_bar = bar
-            # Note: current_bar_time stays the same since we're updating the same bar
-            return NAN
+            # - a series' first bar arrives as an update, not a new bar: it starts the bar being tracked
+            if self.current_bar_time == 0:
+                self.current_bar_time = time
+            # - the pivot is decided from completed bars only: the value given at the bar's start stays
+            return self._value
 
     def pd(self) -> pd.DataFrame:
         """

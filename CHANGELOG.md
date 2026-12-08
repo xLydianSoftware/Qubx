@@ -14,6 +14,8 @@ All notable changes to Qubx will be documented in this file.
 
 ### Bug Fixes
 
+- **ta:** `pivots` and `swings` give the same values on ready bars as on the updates that build them. `pivots` keeps the value given at a bar's start during the bar's updates (it was NaN after them) and tracks a series' first bar. `swings` processes each update of a bar from the state the bar started with, and **the bar a trend turns on now counts for the top (bottom) of the move that ends**, in the streaming `swings` and in `qubx.pandaz.ta.swings` alike: its high (low) can be that move's extreme. A bar can then be both a top and a bottom: `Swings.pd()` and the pandas trends give it a trend of each kind, the point spotted first ending at the other; the pandas `swings` table keeps the swing leaving the bar. `Swings.pd()` is built with numpy (35.8 -> 4.6 ms on 50,000 bars).
+
 - **data:** A process forked from one that reads the Iceberg lake, as parallel simulation runs are, reads through its own catalog, S3 client and file handles instead of its parent's. A fork waits for the lake requests in flight, so the child never hangs building its S3 client.
 
 ## [1.0.1.dev2] - 2026-03-16

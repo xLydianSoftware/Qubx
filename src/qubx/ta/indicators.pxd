@@ -158,6 +158,12 @@ cdef class Swings(IndicatorOHLC):
     cdef long long _min_t
     cdef double _max_h
     cdef long long _max_t
+    # - the state the bar started with, and whether the bar has put an item in tops, bottoms and middles
+    cdef double _s_min_l
+    cdef long long _s_min_t
+    cdef double _s_max_h
+    cdef long long _s_max_t
+    cdef short _top_written, _bottom_written, _middle_written
     cdef OHLCV base
     cdef Indicator trend
 
@@ -169,6 +175,9 @@ cdef class Swings(IndicatorOHLC):
     cdef public TimeSeries bottoms, bottoms_detection_lag
     cdef public TimeSeries middles, deltas
 
+    cdef void _store(self)
+    cdef void _restore(self)
+    cdef short _write(self, TimeSeries series, short written, short wanted, long long time, double value)
     cpdef double calculate(self, long long time, Bar bar, short new_item_started)
 
 cdef class Pivots(IndicatorOHLC):
@@ -176,6 +185,7 @@ cdef class Pivots(IndicatorOHLC):
     cdef object bars_buffer
     cdef Bar current_bar
     cdef long long current_bar_time
+    cdef double _value
     cdef public TimeSeries tops, bottoms, tops_detection_lag, bottoms_detection_lag
     
     cpdef double calculate(self, long long time, Bar bar, short new_item_started)

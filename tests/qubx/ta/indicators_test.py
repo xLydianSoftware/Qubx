@@ -39,7 +39,12 @@ from qubx.ta.indicators import (
     wma,
     zscore,
 )
-from tests.qubx.ta import check_indicator_intrabar  # noqa: F401
+from tests.qubx.ta import (  # noqa: F401
+    check_indicator_intrabar,
+    check_ready_bars_equal_updates,
+    generate_ohlc_bars,
+    series_from_bars,
+)
 
 
 def pandas_vwma(df: pd.DataFrame, period: int, price_source: str = "close") -> pd.Series:
@@ -1468,10 +1473,45 @@ class TestIndicators:
     def test_pivots_streaming(self):
         check_indicator_intrabar(lambda xs: pivots(xs, before=2, after=2).tops, 4 * 15 * 1000, "15Min", "1h")  # type: ignore
         check_indicator_intrabar(lambda xs: pivots(xs, before=2, after=2).bottoms, 4 * 15 * 1000, "15Min", "1h")  # type: ignore
+        check_ready_bars_equal_updates(lambda xs: pivots(xs, 5, 5), [None, "tops", "bottoms"], 4 * 15 * 1000)  # type: ignore
 
     def test_swings_streaming(self):
         check_indicator_intrabar(lambda xs: swings(xs, psar, iaf=0.1, maxaf=1).tops, 4 * 15 * 500, "15Min", "1h")  # type: ignore
         check_indicator_intrabar(lambda xs: swings(xs, psar, iaf=0.1, maxaf=1).bottoms, 4 * 15 * 500, "15Min", "1h")  # type: ignore
+        outputs = [None, "tops", "bottoms", "tops_detection_lag", "bottoms_detection_lag", "middles", "deltas"]
+        check_ready_bars_equal_updates(lambda xs: swings(xs, psar, iaf=0.1, maxaf=1), outputs, 4 * 15 * 500)  # type: ignore
+        check_ready_bars_equal_updates(lambda xs: swings(xs, psar), outputs, 4 * 15 * 1000)  # type: ignore
+
+    def test_swings_turning_bar_counts(self):
+        # - the bar a trend turns on can hold the move's extreme: a top is at least the high of the bar it is spotted
+        # - on, a bottom at most its low
+        ohlc = series_from_bars(generate_ohlc_bars("1h", 5000), "1h")
+        s = swings(ohlc, psar)
+        bars = ohlc.pd()
+        for points, lags, column, holds in (
+            (s.tops, s.tops_detection_lag, "high", np.greater_equal),
+            (s.bottoms, s.bottoms_detection_lag, "low", np.less_equal),
+        ):
+            p = points.pd()
+            spotted = p.index + pd.to_timedelta(lags.pd().values, unit="ns")
+            assert holds(p.values, bars[column].reindex(spotted).values).all()
+
+    def test_swings_bar_both_top_and_bottom(self):
+        # - a bar that is both a top and a bottom starts a trend of each kind: the point spotted first ends at the
+        # - other point, in the same bar
+        ohlc = series_from_bars(generate_ohlc_bars("1h", 5000), "1h")
+        s = swings(ohlc, psar)
+        trends = s.pd()
+        tops, bottoms = s.tops.pd(), s.bottoms.pd()
+        top_lag, bottom_lag = s.tops_detection_lag.pd(), s.bottoms_detection_lag.pd()
+        shared = tops.index.intersection(bottoms.index)
+        assert len(shared) > 0
+        for t in shared:
+            first, other, price = (
+                ("DownTrends", "UpTrends", bottoms[t]) if top_lag[t] < bottom_lag[t] else ("UpTrends", "DownTrends", tops[t])
+            )
+            assert trends.loc[t, (first, "end")] == t and trends.loc[t, (first, "end_price")] == price
+            assert trends.loc[t, (other, "end")] > t
 
     def test_bollinger_bands_streaming(self):
         check_indicator_intrabar(
