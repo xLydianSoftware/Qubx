@@ -11,8 +11,9 @@ readers by. "All data columns" is every column of the table; a raw table's
 (receive time) is kept as a column.
 
 A read fetches each data file's Parquet footer and then only the column
-chunks of the row groups whose statistics admit it. A storage keeps those
-bytes, and the manifests, in memory and on local disk (`disk_cache_mb`).
+chunks of the row groups whose statistics admit it, and filters each row group
+as it decodes it. A storage keeps those bytes, and the manifests, in memory and
+on local disk (`disk_cache_mb`).
 
 A resample to a timeframe that a rollup (`_1h`) divides takes the rollup's
 whole intervals and the base table's rows for the rest, when every column it
@@ -781,6 +782,12 @@ class _Plan:
             return False
         return self.start is None or high is None or high >= self.start
 
+    def covers_times(self, low: int | None, high: int | None) -> bool:
+        """Whether all of [low, high] (ticks) lies in [start, stop); a missing bound does not."""
+        if self.start is not None and (low is None or low < self.start):
+            return False
+        return self.stop is None or (high is not None and high < self.stop)
+
 
 @dataclass(frozen=True)
 class _FileEntry:
@@ -858,16 +865,22 @@ def _file_columns(metadata: pq.FileMetaData, plan: _Plan) -> _FileColumns:
     return _FileColumns(names, leaves, time if scale else None, scale, symbol)
 
 
+def _group_times(group: pq.RowGroupMetaData, columns: _FileColumns, plan: _Plan) -> tuple[int | None, int | None]:
+    """A row group's [min, max] on the time column in ticks of the plan's unit, rounded outwards, from its
+    statistics; (None, None) without them."""
+    if columns.time is None or columns.time_scale is None:
+        return None, None
+    stats = group.column(columns.time).statistics
+    if stats is None or not stats.has_min_max:
+        return None, None
+    unit = _UNIT_NS[plan.unit]
+    return stats.min_raw * columns.time_scale // unit, -(-stats.max_raw * columns.time_scale // unit)
+
+
 def _group_admits(group: pq.RowGroupMetaData, columns: _FileColumns, plan: _Plan) -> bool:
     """Whether a row group's min/max statistics allow a row of the read; a column without them admits."""
-    if columns.time is not None and columns.time_scale is not None:
-        stats = group.column(columns.time).statistics
-        if stats is not None and stats.has_min_max:
-            unit = _UNIT_NS[plan.unit]
-            low = stats.min_raw * columns.time_scale // unit
-            high = -(-stats.max_raw * columns.time_scale // unit)
-            if not plan.admits_times(low, high):
-                return False
+    if not plan.admits_times(*_group_times(group, columns, plan)):
+        return False
     if plan.symbols and columns.symbol is not None:
         stats = group.column(columns.symbol).statistics
         if stats is not None and stats.has_min_max and isinstance(stats.min, str) and isinstance(stats.max, str):
@@ -943,19 +956,26 @@ class _SparseFile:
 def _conform(data: pa.Table, columns: _FileColumns, plan: _Plan) -> pa.Table:
     """A file's columns under the table's current names and types; a column the file predates is null."""
     arrays = [
-        data.column(columns.names[i]).cast(f.type) if i in columns.names else pa.nulls(data.num_rows, f.type)
+        _typed(data.column(columns.names[i]), f.type) if i in columns.names else pa.nulls(data.num_rows, f.type)
         for f, i in zip(plan.schema, plan.field_ids)
     ]
     return pa.Table.from_arrays(arrays, schema=plan.schema)
 
 
-def _row_mask(data: pa.Table, plan: _Plan) -> pa.ChunkedArray | None:
-    times = data.column(plan.time_column)
+def _typed(column: pa.ChunkedArray, type_: pa.DataType) -> pa.ChunkedArray:
+    """`column` as `type_`; a cast to its own type is skipped, since every compute call releases and retakes the
+    GIL once per row group."""
+    return column if column.type == type_ else column.cast(type_)
+
+
+def _row_mask(data: pa.Table, plan: _Plan, times: bool = True) -> pa.ChunkedArray | None:
+    """`times=False` leaves out the time bounds, for rows known to lie inside them."""
+    stamps = data.column(plan.time_column)
     masks = []
-    if plan.start is not None:
-        masks.append(pc.greater_equal(times, pa.scalar(plan.start, times.type)))
-    if plan.stop is not None:
-        masks.append(pc.less(times, pa.scalar(plan.stop, times.type)))
+    if times and plan.start is not None:
+        masks.append(pc.greater_equal(stamps, pa.scalar(plan.start, stamps.type)))
+    if times and plan.stop is not None:
+        masks.append(pc.less(stamps, pa.scalar(plan.stop, stamps.type)))
     if plan.symbols:
         symbols = data.column(SYMBOL_COLUMN)
         masks.append(pc.is_in(symbols, value_set=pa.array(plan.symbols, symbols.type)))
@@ -1167,18 +1187,22 @@ class LakeFiles:
         columns: _FileColumns,
         groups: list[int],
     ) -> pa.Table:
-        """The plan's rows of some row groups of a data file: only their column chunks are fetched."""
+        """The plan's rows of some row groups of a data file: only their column chunks are fetched, and each group is
+        filtered as soon as it is decoded, so a file read holds one decoded group at a time."""
         if not groups:
             return plan.schema.empty_table()
         location, size = entry.data_file.file_path, entry.data_file.file_size_in_bytes
         wanted = [_chunk_range(metadata.row_group(g).column(c)) for g in groups for c in columns.leaves]
         sparse = _SparseFile(location, size, self.chunks(io, location, size, wanted, last))
-        data = pq.ParquetFile(sparse, metadata=metadata, pre_buffer=False).read_row_groups(
-            groups, columns=list(columns.names.values()), use_threads=False
-        )
-        data = _conform(data, columns, plan)
-        mask = _row_mask(data, plan)
-        return data if mask is None else data.filter(mask)
+        parquet = pq.ParquetFile(sparse, metadata=metadata, pre_buffer=False)
+        names = list(columns.names.values())
+        parts = []
+        for g in groups:
+            data = _conform(parquet.read_row_group(g, columns=names, use_threads=False), columns, plan)
+            inside = plan.covers_times(*_group_times(metadata.row_group(g), columns, plan))
+            mask = _row_mask(data, plan, times=not inside)
+            parts.append(data if mask is None else data.filter(mask))
+        return pa.concat_tables(parts)
 
     def read_file(self, io: _LakeIO, entry: _FileEntry, plan: _Plan) -> pa.Table:
         """The plan's rows of one data file."""

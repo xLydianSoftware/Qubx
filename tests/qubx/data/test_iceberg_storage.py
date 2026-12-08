@@ -1260,6 +1260,63 @@ def test_range_reads_return_what_a_whole_table_scan_returns(
     assert got.schema.equals(expected.schema)
 
 
+def _whole_files_filtered(reader, identifier, symbols, start, stop) -> pa.Table:
+    """Each admitted file read whole and filtered, in the reader's file order: what a block read returned when it
+    decoded a file's row groups together."""
+    _, plan, entries = reader._plan(identifier, "timestamp", symbols, start, stop)
+    parts = []
+    for entry in entries:
+        data = pq.read_table(entry.data_file.file_path.removeprefix("file://"), columns=plan.schema.names)
+        stamps = data.column("timestamp")
+        mask = pc.is_in(data.column("symbol"), value_set=pa.array(symbols)) if symbols else None
+        for bound, op in ((start, pc.greater_equal), (stop, pc.less)):
+            if bound is not None:
+                m = op(stamps, pa.scalar(bound, stamps.type))
+                mask = m if mask is None else pc.and_(mask, m)
+        parts.append(data if mask is None else data.filter(mask))
+    return _shape(pa.concat_tables(parts).cast(plan.schema), "timestamp")
+
+
+@pytest.mark.parametrize(
+    "symbols, start, stop",
+    [
+        pytest.param(["S03USDT", "S11USDT", "S17USDT"], "2026-08-10T00:17", "2026-08-11T01:03", id="cut groups"),
+        pytest.param(WIDE_SYMBOLS[2:22], "2026-08-10", "2026-08-12", id="groups inside the range"),
+        pytest.param(WIDE_SYMBOLS[::3], "2026-08-10T00:30", "2026-08-12", id="first day cut, second inside"),
+        pytest.param(None, "2026-08-10T01:00", None, id="every symbol, open stop"),
+        pytest.param(["S24USDT"], None, None, id="one symbol, no bounds"),
+    ],
+)
+def test_a_block_read_returns_the_rows_of_whole_files_filtered_in_their_order(wide_lake, symbols, start, stop):
+    reader = wide_lake["BINANCE.UM", "SWAP"]
+    identifier = ("binance_perp", "bar_stats_1m")
+    start, stop = (pd.Timestamp(t) if t else None for t in (start, stop))
+    got = reader._read(identifier, "timestamp", symbols, start, stop)
+    expected = _whole_files_filtered(reader, identifier, symbols, start, stop)
+    assert got.num_rows > 0
+    assert got.equals(expected) and got.schema.equals(expected.schema)
+
+
+def test_a_block_read_decodes_one_row_group_at_a_time(wide_lake, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a block read must not decode several row groups at once")
+
+    decoded: list[int] = []
+    read_row_group = pq.ParquetFile.read_row_group
+
+    def spy(self, i, *args, **kwargs):
+        decoded.append(i)
+        return read_row_group(self, i, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_groups", refuse)
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", spy)
+    df = wide_lake["BINANCE.UM", "SWAP"].read(WIDE_SYMBOLS[:10], "bar_stats", "2026-08-10", "2026-08-12")
+    # - 10 of 25 symbols in 500-row groups of a 3000-row day file: the first 3 of 6 groups of each of the 2 files,
+    # - which are read concurrently
+    assert sum(len(r) for r in df) == 10 * 240
+    assert sorted(decoded) == [0, 0, 1, 1, 2, 2]
+
+
 def test_a_one_symbol_read_fetches_only_its_row_groups_and_caches_chunks(wide_lake, monkeypatch):
     admitted = []
     group_admits = iceberg._group_admits
