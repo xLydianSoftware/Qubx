@@ -2165,12 +2165,16 @@ def swings(ohlc: pd.DataFrame, trend_indicator: Callable = psar, **indicator_arg
     check_frame_columns(ohlc, "high", "low", "close")
 
     def _find_reversal_pts(highs, lows, indicator, is_lows):
-        pts = {}
+        # - each trend's extreme over its bars and the bar it turns on (its high or low can be the top or bottom of
+        # - the move), with the time of the bar it turns on: when the point is seen
+        pts, seen = {}, {}
         cdp = continuous_periods(indicator, ~np.isnan(indicator))
         for b in cdp.blocks:
-            ex_t = highs[b].idxmax() if is_lows else lows[b].idxmin()
+            i0, i1 = highs.index.get_loc(b[0]), highs.index.get_loc(b[-1]) + 1
+            ex_t = highs.iloc[i0 : i1 + 1].idxmax() if is_lows else lows.iloc[i0 : i1 + 1].idxmin()
             pts[ex_t] = highs.loc[ex_t] if is_lows else lows.loc[ex_t]
-        return pts
+            seen[ex_t] = highs.index[i1] if i1 < len(highs) else pd.Timestamp.max
+        return pts, seen
 
     trend_detector = trend_indicator(ohlc, **indicator_args)
     down, up = None, None
@@ -2180,28 +2184,29 @@ def swings(ohlc: pd.DataFrame, trend_indicator: Callable = psar, **indicator_arg
         down = trend_detector[_d]
         up = trend_detector[_u]
 
-    hp = pd.Series(_find_reversal_pts(ohlc.high, ohlc.low, down, True), name="H")
-    lp = pd.Series(_find_reversal_pts(ohlc.high, ohlc.low, up, False), name="L")
+    hp, h_seen = _find_reversal_pts(ohlc.high, ohlc.low, down, True)
+    lp, l_seen = _find_reversal_pts(ohlc.high, ohlc.low, up, False)
 
+    # - the swing points in time order. A bar that is both a top and a bottom: the point seen first ends the move before
+    # - it, and the move from it to the other point is a swing inside the bar. The swings table keeps one swing per
+    # - start, the one leaving the bar.
+    points = sorted([(t, h_seen[t], +1, p) for t, p in hp.items()] + [(t, l_seen[t], -1, p) for t, p in lp.items()])
     u_tr, d_tr = {}, {}
     prev_t, prev_pt = None, None
     swings = {}
-    for t, (h, l) in scols(hp, lp).iterrows():
-        if np.isnan(h):
-            if prev_pt:
-                length = abs(prev_pt - l)
-                u_tr[prev_t] = {"start_price": prev_pt, "end_price": l, "delta": length, "end": t}
-                swings[prev_t] = {"p0": prev_pt, "p1": l, "direction": -1, "duration": t - prev_t, "length": length}
-            prev_pt = l
-            prev_t = t
+    for t, _, kind, pt in points:
+        if prev_pt is not None:
+            length = abs(prev_pt - pt)
+            if kind < 0:
+                u_tr[prev_t] = {"start_price": prev_pt, "end_price": pt, "delta": length, "end": t}
+                swings[prev_t] = {"p0": prev_pt, "p1": pt, "direction": -1, "duration": t - prev_t, "length": length}
+            else:
+                d_tr[prev_t] = {"start_price": prev_pt, "end_price": pt, "delta": length, "end": t}
+                swings[prev_t] = {"p0": prev_pt, "p1": pt, "direction": +1, "duration": t - prev_t, "length": length}
+        prev_pt = pt
+        prev_t = t
 
-        elif np.isnan(l):
-            if prev_pt:
-                length = abs(prev_pt - h)
-                d_tr[prev_t] = {"start_price": prev_pt, "end_price": h, "delta": length, "end": t}
-                swings[prev_t] = {"p0": prev_pt, "p1": h, "direction": +1, "duration": t - prev_t, "length": length}
-            prev_pt = h
-            prev_t = t
+    hp, lp = pd.Series(hp, name="H"), pd.Series(lp, name="L")
 
     trends_splits = scols(
         pd.DataFrame.from_dict(u_tr, orient="index"),

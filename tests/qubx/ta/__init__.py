@@ -143,3 +143,34 @@ def check_indicator_intrabar(
     if s_diff.abs().max() >= tolerance:
         print(scols(i_batch.pd(), i_dyn.pd()).dropna())
         assert False, f"Difference is too big: {sum(s_diff)} vs tolerance {tolerance} !"
+
+
+def check_ready_bars_equal_updates(
+    indicator: Callable[[OHLCV], Indicator],
+    outputs: list[str | None],
+    n_bars: int,
+    small_timeframe: str = "15Min",
+    working_timeframe: str = "1h",
+) -> None:
+    """
+    Assert that an indicator's outputs are equal on ready bars and on the updates that build them.
+
+      1. Ready bars: `n_bars` bars of `small_timeframe` aggregated to `working_timeframe`, the indicator made on them.
+      2. Updates: the same bars fed one by one into an empty series the indicator was made on.
+      3. Every time on either side is compared, and a value against NaN counts as a difference.
+
+    `outputs` names the outputs compared, None for the main one.
+    """
+    bars = generate_ohlc_bars(small_timeframe, n_bars)
+    ready = indicator(series_from_bars(bars, working_timeframe))
+    fed = series_from_bars([], working_timeframe)
+    streamed = indicator(fed)
+    for b in bars:
+        fed.update_by_bars([b])
+    for name in outputs:
+        x = (ready if name is None else getattr(ready, name)).to_series()
+        y = (streamed if name is None else getattr(streamed, name)).to_series()
+        times = x.index.union(y.index)
+        x, y = x.reindex(times), y.reindex(times)
+        differ = ~((x == y) | (x.isna() & y.isna()))
+        assert not differ.any(), f"{name or 'main output'}: {int(differ.sum())} of {len(times)} values differ"
