@@ -2,7 +2,10 @@ import os
 import shutil
 import sys
 import tempfile
+import zipfile
+from datetime import datetime
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,11 +17,15 @@ from qubx.cli.misc import PyClassInfo, find_pyproject_root
 from qubx.cli.release import (
     ReleaseInfo,
     StrategyInfo,
+    _build_strategy_wheel,
     _bundle_source_overrides,
+    _check_compiled_imports,
+    _compiled_modules,
     _find_uv_workspace_root,
     _find_workspace_member_for_package,
     _generate_release_pyproject,
     _get_plugin_deps,
+    _lock_build_constraints,
     _lock_constraint_dependencies,
     _resolve_source_lockfile,
     create_released_pack,
@@ -1006,3 +1013,289 @@ class TestGenerateReleasePyprojectDeployTarget:
             data = toml.load(f)
 
         assert data["tool"]["uv"]["environments"] == ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+
+def _uv_build_calls(mock_run: MagicMock) -> list[list[str]]:
+    return [c.args[0] for c in mock_run.call_args_list if c.args and c.args[0][:2] == ["uv", "build"]]
+
+
+def _constraint_of(cmd: list[str]) -> str | None:
+    return cmd[cmd.index("--build-constraint") + 1] if "--build-constraint" in cmd else None
+
+
+class TestBuildConstraints:
+    """Every `uv build` of a release takes the strategy's lock pins as build constraints."""
+
+    @patch("subprocess.run")
+    def test_strategy_wheel_build_takes_the_constraints(self, mock_run, tmp_path: Path):
+        def fake_run(cmd, cwd=None, **kwargs):
+            out = cmd[cmd.index("--out-dir") + 1]
+            Path(out, "stg-0.1.0-py3-none-any.whl").write_text("")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        mock_run.side_effect = fake_run
+        _build_strategy_wheel(str(tmp_path), str(tmp_path / "release"), "/c/build-constraints.txt")
+        assert _constraint_of(_uv_build_calls(mock_run)[0]) == "/c/build-constraints.txt"
+
+    @patch("qubx.cli.release._version_exists_on_pypi", return_value=False)
+    @patch("subprocess.run")
+    def test_path_source_build_takes_the_constraints(self, mock_run, _pypi, tmp_path: Path):
+        (tmp_path / "kit").mkdir()
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _bundle_source_overrides(
+            pyproject_data={"tool": {"uv": {"sources": {"kit": {"path": "kit"}}}}},
+            pyproject_root=str(tmp_path),
+            release_dir=str(tmp_path / "release"),
+            required_packages={"kit"},
+            lock_versions={"kit": "0.1.0"},
+            build_constraints="/c/build-constraints.txt",
+        )
+        assert _constraint_of(_uv_build_calls(mock_run)[0]) == "/c/build-constraints.txt"
+
+    @patch("qubx.cli.release._find_uv_git_checkout")
+    @patch("subprocess.run")
+    def test_git_source_build_takes_the_constraints(self, mock_run, mock_checkout, tmp_path: Path):
+        checkout = tmp_path / "cache" / "deadbee"
+        checkout.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_text('[project]\nname = "kit"\n')
+        mock_checkout.return_value = str(checkout)
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _bundle_source_overrides(
+            pyproject_data={"tool": {"uv": {"sources": {"kit": {"git": "https://github.com/example/kit.git"}}}}},
+            pyproject_root=str(tmp_path),
+            release_dir=str(tmp_path / "release"),
+            required_packages={"kit"},
+            lock_versions={"kit": "0.1.0"},
+            git_commits={"kit": "deadbeefcafe"},
+            build_constraints="/c/build-constraints.txt",
+        )
+        assert _constraint_of(_uv_build_calls(mock_run)[0]) == "/c/build-constraints.txt"
+
+    @patch("qubx.cli.release._version_exists_on_pypi", return_value=False)
+    @patch("subprocess.run")
+    def test_workspace_member_build_takes_the_constraints(self, mock_run, _pypi, tmp_path: Path):
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["kit", "stg"]\n'
+        )
+        for member in ("kit", "stg"):
+            (tmp_path / member).mkdir()
+            (tmp_path / member / "pyproject.toml").write_text(f'[project]\nname = "{member}"\nversion = "0.1.0"\n')
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _bundle_source_overrides(
+            pyproject_data={"tool": {"uv": {"sources": {"kit": {"workspace": True}}}}},
+            pyproject_root=str(tmp_path / "stg"),
+            release_dir=str(tmp_path / "release"),
+            required_packages={"kit"},
+            lock_versions={"kit": "0.1.0"},
+            build_constraints="/c/build-constraints.txt",
+        )
+        assert _constraint_of(_uv_build_calls(mock_run)[0]) == "/c/build-constraints.txt"
+
+    @patch("qubx.cli.release._version_exists_on_pypi", return_value=False)
+    @patch("subprocess.run")
+    def test_no_constraints_builds_as_before(self, mock_run, _pypi, tmp_path: Path):
+        (tmp_path / "kit").mkdir()
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        _bundle_source_overrides(
+            pyproject_data={"tool": {"uv": {"sources": {"kit": {"path": "kit"}}}}},
+            pyproject_root=str(tmp_path),
+            release_dir=str(tmp_path / "release"),
+            required_packages={"kit"},
+            lock_versions={"kit": "0.1.0"},
+        )
+        assert _uv_build_calls(mock_run)[0] == ["uv", "build", "--wheel", ".", "--out-dir", mock.ANY]
+
+    def test_constraints_file_holds_the_pins_and_is_removed(self):
+        with _lock_build_constraints(["numpy==2.4.4", "qubx==5.8.0"]) as path:
+            assert path is not None
+            assert Path(path).read_text().split() == ["numpy==2.4.4", "qubx==5.8.0"]
+        assert not os.path.exists(path)
+
+    def test_no_pins_means_no_constraints_file(self):
+        with _lock_build_constraints([]) as path:
+            assert path is None
+
+
+class TestCreateReleasedPackLockPins:
+    """`create_released_pack` hands the lock's pins to every build and checks compiled wheels import."""
+
+    def _project(self, tmp_path: Path, lock: str | None) -> Path:
+        root = tmp_path / "stg"
+        root.mkdir()
+        (root / "pyproject.toml").write_text(
+            '[project]\nname = "stg"\nversion = "0.1.0"\ndependencies = ["qubx", "kit"]\n\n'
+            '[tool.uv.sources]\nkit = { path = "../kit" }\n'
+        )
+        if lock is not None:
+            (root / "uv.lock").write_text(lock)
+        (root / "config.yml").write_text("strategy: stg.Strategy\n")
+        return root
+
+    def _run(self, root: Path, tmp_path: Path) -> dict:
+        seen: dict = {}
+
+        def build_strategy(pyproject_root, release_dir, build_constraints=None):
+            seen["strategy"] = Path(build_constraints).read_text() if build_constraints else None
+            return "stg-0.1.0-py3-none-any.whl"
+
+        def bundle(*args, **kwargs):
+            constraints = args[6] if len(args) > 6 else kwargs.get("build_constraints")
+            seen["bundle"] = Path(constraints).read_text() if constraints else None
+            return []
+
+        stg = StrategyInfo(
+            name="stg",
+            classes=[
+                PyClassInfo(path=str(root / "stg.py"), name="Strategy", docstring="", parameters={}, is_strategy=True)
+            ],
+            config=StrategyConfig(strategy="stg.Strategy"),
+        )
+        git_info = ReleaseInfo(tag="stg_release", commit="none", user="u", time=datetime.now(), commited_files=[])
+        with (
+            patch("qubx.cli.release._build_strategy_wheel", side_effect=build_strategy),
+            patch("qubx.cli.release._bundle_source_overrides", side_effect=bundle),
+            patch("qubx.cli.release._generate_lock_file"),
+            patch("qubx.cli.release._check_compiled_imports") as check,
+            patch("qubx.cli.release._create_zip_archive"),
+        ):
+            create_released_pack(
+                stg_info=stg,
+                git_info=git_info,
+                pyproject_root=str(root),
+                output_dir=str(tmp_path / "out"),
+                config_file=str(root / "config.yml"),
+            )
+        seen["checked"] = check.call_args_list
+        return seen
+
+    def test_builds_take_the_lock_pins_and_compiled_wheels_are_checked(self, tmp_path: Path):
+        lock = (
+            '[[package]]\nname = "qubx"\nversion = "5.8.0"\nsource = { registry = "https://pypi.org/simple" }\n\n'
+            '[[package]]\nname = "numpy"\nversion = "2.4.4"\nsource = { registry = "https://pypi.org/simple" }\n\n'
+            '[[package]]\nname = "stg"\nversion = "0.1.0"\nsource = { editable = "." }\n'
+        )
+        seen = self._run(self._project(tmp_path, lock), tmp_path)
+
+        assert seen["strategy"] == "numpy==2.4.4\nqubx==5.8.0\n"
+        assert seen["bundle"] == "numpy==2.4.4\nqubx==5.8.0\n"
+        assert [c.args[0] for c in seen["checked"]] == [os.path.join(str(tmp_path / "out"), "stg_release")]
+
+    def test_missing_lock_builds_unconstrained_and_skips_the_check(self, tmp_path: Path):
+        seen = self._run(self._project(tmp_path, lock=None), tmp_path)
+
+        assert seen["strategy"] is None
+        assert seen["bundle"] is None
+        assert seen["checked"] == []
+
+
+def _wheel(path: Path, *entries: str) -> Path:
+    with zipfile.ZipFile(path, "w") as z:
+        for e in entries:
+            z.writestr(e, "")
+    return path
+
+
+class TestCompiledImportCheck:
+    """A bundled compiled wheel that does not import with the locked Qubx fails the release."""
+
+    def test_compiled_modules_lists_extension_modules_only(self, tmp_path: Path):
+        whl = _wheel(
+            tmp_path / "kit-0.1.0-cp312-cp312-linux_x86_64.whl",
+            "kit/__init__.py",
+            "kit/fast.cpython-312-x86_64-linux-gnu.so",
+            "kit/metals/indicators/skew.cpython-312-x86_64-linux-gnu.so",
+            "kit/stable.abi3.so",
+            "kit.libs/libgomp-a34b3233.so.1.0.0",
+            "kit.libs/libquadmath-96973f99.so",
+            "kit-0.1.0.data/platlib/toplevel.cpython-312-x86_64-linux-gnu.so",
+            "kit-0.1.0.data/data/share/plugin.so",
+            "kit-0.1.0.dist-info/RECORD",
+        )
+        assert _compiled_modules(str(whl)) == ["kit.fast", "kit.metals.indicators.skew", "kit.stable", "toplevel"]
+
+    def _release_dir(self, tmp_path: Path, *wheels: tuple[str, tuple[str, ...]]) -> Path:
+        release = tmp_path / "release"
+        (release / "wheels").mkdir(parents=True)
+        for name, entries in wheels:
+            _wheel(release / "wheels" / name, *entries)
+        return release
+
+    @patch("subprocess.run")
+    def test_pure_python_wheels_need_no_check(self, mock_run, tmp_path: Path):
+        release = self._release_dir(tmp_path, ("stg-0.1.0-py3-none-any.whl", ("stg/__init__.py",)))
+        _check_compiled_imports(str(release))
+        assert not mock_run.called
+
+    @patch("subprocess.run")
+    def test_check_imports_every_compiled_module_in_the_release_environment(self, mock_run, tmp_path: Path):
+        release = self._release_dir(
+            tmp_path,
+            ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/a.cpython-312-x86_64-linux-gnu.so", "kit/b.abi3.so")),
+            ("stg-0.1.0-py3-none-any.whl", ("stg/__init__.py",)),
+        )
+        mock_run.return_value = MagicMock(returncode=0, stdout="5.8.0\n", stderr="")
+
+        _check_compiled_imports(str(release))
+
+        sync, check = mock_run.call_args_list
+        assert sync.args[0] == ["uv", "sync", "--frozen"]
+        assert sync.kwargs["cwd"] == str(release)
+        assert "VIRTUAL_ENV" not in sync.kwargs["env"]
+        # - the check venv lives outside the release dir, which is zipped
+        assert not sync.kwargs["env"]["UV_PROJECT_ENVIRONMENT"].startswith(str(release))
+        assert check.args[0][0].startswith(sync.kwargs["env"]["UV_PROJECT_ENVIRONMENT"])
+        assert check.args[0][-2:] == ["kit.a", "kit.b"]
+
+    @patch("subprocess.run")
+    def test_failed_import_names_the_package_and_the_qubx_version(self, mock_run, tmp_path: Path):
+        release = self._release_dir(
+            tmp_path,
+            ("quantkit-5.2.1-cp312-cp312-linux_x86_64.whl", ("quantkit/fast.cpython-312-x86_64-linux-gnu.so",)),
+        )
+        size_error = (
+            "quantkit.fast: ValueError: qubx.core.series.Indexed size changed, may indicate binary incompatibility. "
+            "Expected 40 from C header, got 32 from PyObject"
+        )
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(returncode=1, stdout="5.8.0\n", stderr=size_error),
+        ]
+
+        with pytest.raises(RuntimeError) as err:
+            _check_compiled_imports(str(release))
+
+        assert "qubx 5.8.0" in str(err.value)
+        assert "quantkit 5.2.1" in str(err.value)
+        assert "Indexed size changed" in str(err.value)
+
+    @patch("subprocess.run")
+    def test_release_environment_that_does_not_install_fails(self, mock_run, tmp_path: Path):
+        release = self._release_dir(
+            tmp_path, ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/a.cpython-312-x86_64-linux-gnu.so",))
+        )
+        mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="no solution")
+        with pytest.raises(RuntimeError, match="no solution"):
+            _check_compiled_imports(str(release))
+
+    @patch("qubx.cli.release._generate_lock_file")
+    @patch("qubx.cli.release._create_zip_archive")
+    @patch("qubx.cli.release._check_compiled_imports", side_effect=RuntimeError("kit does not import"))
+    @patch("qubx.cli.release._bundle_source_overrides", return_value=[])
+    def test_failed_check_leaves_no_zip(self, _bundle, _check, mock_zip, _lock, tmp_path: Path):
+        root = tmp_path / "stg"
+        root.mkdir()
+        (root / "pyproject.toml").write_text('[project]\nname = "stg"\nversion = "0.1.0"\ndependencies = ["kit"]\n')
+        (root / "uv.lock").write_text(
+            '[[package]]\nname = "qubx"\nversion = "5.8.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+        )
+        (root / "config.yml").write_text("strategy: kit.Strategy\n")
+
+        with pytest.raises(RuntimeError, match="kit does not import"):
+            create_released_pack(
+                stg_info=StrategyInfo(name="stg", classes=[], config=StrategyConfig(strategy="kit.Strategy")),
+                git_info=ReleaseInfo(tag="t", commit="none", user="u", time=datetime.now(), commited_files=[]),
+                pyproject_root=str(root),
+                output_dir=str(tmp_path / "out"),
+                config_file=str(root / "config.yml"),
+            )
+        assert not mock_zip.called
