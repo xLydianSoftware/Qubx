@@ -25,11 +25,14 @@ FUNDING_TABLE = "binance.umswap.funding_payment"
 
 
 class _StreamsRows:
-    """``execute_chunked`` over the fake's ``execute``: its rows handed over ``size`` at a time."""
+    """
+    ``execute_chunked`` over the fake's ``execute``: its rows handed over ``size`` at a time, no column names for an
+    empty result, as a streamed query gives.
+    """
 
     def execute_chunked(self, query: str, size: int, consume):
         names, rows = self.execute(query)
-        return consume(names, (rows[i : i + size] for i in range(0, len(rows), size)))
+        return consume(names if rows else None, (rows[i : i + size] for i in range(0, len(rows), size)))
 
 
 class FakePGC(_StreamsRows):
@@ -562,6 +565,42 @@ class TestChunkedReadReturnsWhatOneConversionDid:
                 assert got[k].equals(want[k]), (kind, ids, k)
 
 
+class TestEmptyRead:
+    def _read(self, ids):
+        reader, dtype, columns, _, _ = TestChunkedReadReturnsWhatOneConversionDid()._setup("ohlc", 7)
+        res = reader.read(ids, dtype, "2025-11-01", "2025-11-02")
+        data_queries = [q for q in reader.pgc.queries if "limit 0" not in q.lower()]  # type: ignore[attr-defined]
+        return res, data_queries, columns
+
+    def test_single_symbol_runs_the_query_again_for_its_columns(self):
+        res, queries, columns = self._read("ADAUSDT")
+        assert isinstance(res, RawData) and len(res) == 0
+        assert res.data.schema.names == columns
+        assert len(queries) == 2 and queries[0] == queries[1]
+
+    def test_list_of_symbols_runs_the_query_once(self):
+        res, queries, _ = self._read(["ADAUSDT", "DOGEUSDT"])
+        assert res.raws == {}
+        assert len(queries) == 1
+
+
+class TestSymbolBatchHoldsItsOwnRows:
+    @staticmethod
+    def _spans(batch: pa.RecordBatch) -> list[tuple[int, int]]:
+        return [(b.address, b.address + b.size) for c in batch.columns for b in c.buffers() if b is not None and b.size]
+
+    @pytest.mark.parametrize("kind", list(_DATA_TYPES))
+    def test_batch_of_rows_from_several_chunks_shares_no_memory_with_another_symbol(self, kind):
+        reader, dtype, _, rows, _ = TestChunkedReadReturnsWhatOneConversionDid()._setup(kind, 7)
+        res = reader.read([], dtype, "2025-11-01", "2025-11-02")
+        assert sum(len(r) for r in res.raws.values()) == len(rows)
+        spans = {k: self._spans(r.data) for k, r in res.raws.items()}
+        for a in spans:
+            for b in spans:
+                if a < b:
+                    assert not any(s0 < e1 and s1 < e0 for s0, e0 in spans[a] for s1, e1 in spans[b]), (kind, a, b)
+
+
 class _Rows(list):
     """A chunk of rows whose release a test can watch."""
 
@@ -587,7 +626,7 @@ class _WatchedPGC(_TablePGC):
                 yield chunk
                 del chunk
 
-        return consume(names, _chunks())
+        return consume(names if rows else None, _chunks())
 
 
 class TestReadHoldsOneChunkOfRows:
@@ -619,6 +658,15 @@ class _Col:
         self.name = name
 
 
+class _Row:
+    """A streamed row whose release a test can watch."""
+
+    __slots__ = ("values", "__weakref__")
+
+    def __init__(self, values: tuple):
+        self.values = values
+
+
 class _FakeConnection:
     """psycopg connection serving one result. ``drops``: per query run, the row at which the connection is lost."""
 
@@ -626,6 +674,7 @@ class _FakeConnection:
         self.names, self.rows, self.drops = names, rows, list(drops or [])
         self.streams = self.closed_streams = self.executes = 0
         self.stream_sizes: list[int] = []
+        self.make_row = lambda r: r
 
     def cursor(self):
         return _FakeCursor(self)
@@ -655,7 +704,7 @@ class _FakeCursor:
                 if i == drop:
                     raise pg.OperationalError("server closed the connection unexpectedly")
                 self.description = [_Col(n) for n in conn.names]
-                yield r
+                yield conn.make_row(r)
         finally:
             conn.closed_streams += 1
 
@@ -710,12 +759,26 @@ class TestExecuteChunked:
         assert [len(c) for c in chunks] == [4, 4, 2]
         assert [r for c in chunks for r in c] == self._ROWS
 
-    def test_empty_result_still_gives_the_column_names(self):
+    def test_empty_result_runs_once_and_has_no_column_names(self):
         conn = _FakeConnection(self._NAMES, [])
         names, chunks = _helper(conn).execute_chunked("q", 4, self._collect)
-        assert names == self._NAMES
-        assert [r for c in chunks for r in c] == []
-        assert conn.executes == 1
+        assert names is None and chunks == []
+        assert conn.streams == 1 and conn.executes == 0
+
+    def test_a_chunk_is_freed_once_handed_over(self, monkeypatch):
+        monkeypatch.setattr(pg.capabilities, "has_stream_chunked", lambda check=False: True)
+        conn = _FakeConnection(self._NAMES, self._ROWS)
+        conn.make_row = _Row
+
+        def _consume(names, chunks):
+            alive, refs = [], []
+            for chunk in chunks:
+                alive.append(sum(r() is not None for r in refs))
+                refs = [weakref.ref(r) for r in chunk]
+            return alive
+
+        # - the first chunk too: nothing but the reader holds a chunk once it is handed over
+        assert _helper(conn).execute_chunked("q", 4, _consume) == [0, 0, 0]
 
     def test_lost_connection_reruns_the_query_and_consume(self):
         conn = _FakeConnection(self._NAMES, self._ROWS, drops=[6])

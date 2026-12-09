@@ -52,8 +52,14 @@ def _make_reader(
 
 
 def _answer(mock_pgc: Mock, columns: list[str], rows: list[tuple]) -> None:
-    """Make the mocked connection stream ``rows`` as one chunk to whatever query the reader runs."""
-    mock_pgc.execute_chunked.side_effect = lambda query, size, consume: consume(columns, iter([rows]))
+    """
+    Make the mocked connection stream ``rows`` as one chunk to whatever query the reader runs: no column names and no
+    chunk when there are no rows, as a streamed query gives, the names for a query run again for them.
+    """
+    mock_pgc.execute_chunked.side_effect = lambda query, size, consume: (
+        consume(columns, iter([rows])) if rows else consume(None, iter(()))
+    )
+    mock_pgc.execute.return_value = (columns, rows)
 
 
 # ---------------------------------------------------------------------------

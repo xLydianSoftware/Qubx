@@ -5,7 +5,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial, wraps
-from itertools import chain, islice
+from itertools import islice
 
 import numpy as np
 import pandas as pd
@@ -35,6 +35,15 @@ def _retry(fn):
                 cls._connect()
 
     return wrapper
+
+
+def _first_then_rest(first: list[tuple], rows: Iterator[tuple], size: int) -> Iterator[list[tuple]]:
+    """``first``, then the rest of ``rows`` ``size`` at a time, holding no chunk it has handed over."""
+    yield first
+    del first
+    while chunk := list(islice(rows, size)):
+        yield chunk
+        del chunk
 
 
 class PGConnectionHelper:
@@ -89,11 +98,13 @@ class PGConnectionHelper:
             records = _cursor.fetchall()
             return names, records
 
-    def execute_chunked[T](self, query: str, size: int, consume: Callable[[list[str], Iterator[list[tuple]]], T]) -> T:
+    def execute_chunked[T](
+        self, query: str, size: int, consume: Callable[[list[str] | None, Iterator[list[tuple]]], T]
+    ) -> T:
         """
         Run ``query`` and pass ``consume`` its column names and its rows, ``size`` rows at a time as the server sends
-        them, so the whole result is never held as Python rows. A lost connection reconnects and starts the query and
-        ``consume`` over.
+        them, so the whole result is never held as Python rows. For an empty result the names are None: psycopg's
+        stream() keeps none. A lost connection reconnects and starts the query and ``consume`` over.
         """
         # - a libpq before 17 (psycopg-binary's Windows wheels bundle 16) has no chunked rows: it streams row by row
         stream_size = size if pg.capabilities.has_stream_chunked() else 1
@@ -105,12 +116,10 @@ class PGConnectionHelper:
                 with self._connection.cursor() as _cursor, closing(_cursor.stream(query, size=stream_size)) as rows:  # type: ignore
                     first = list(islice(rows, size))
                     if not first:
-                        # - stream() keeps no column names for an empty result
-                        _cursor.execute(query)  # type: ignore
-                        first = _cursor.fetchall()
+                        return consume(None, iter(()))
                     names = [d.name for d in _cursor.description]  # type: ignore
-                    chunks = chain([first], iter(lambda: list(islice(rows, size)), []))
-                    del first  # - only ``chunks`` holds the first chunk, so it is freed once consumed
+                    chunks = _first_then_rest(first, rows, size)
+                    del first
                     return consume(names, chunks)
             except (pg.InterfaceError, pg.OperationalError):
                 logger.debug("Database Connection [InterfaceError or OperationalError]")
@@ -397,88 +406,97 @@ _ext_frames = pd.to_timedelta(
 # fmt: on
 
 
-def _inferred_from_values(col: pa.Array) -> pa.Array:
+def _typed_by_own_values(batch: pa.RecordBatch) -> pa.RecordBatch:
     """
-    ``col`` with the type Arrow infers from its values alone: ``null`` when they all are, a decimal's or a nested
-    type's parameters from these values only.
+    ``batch`` with the column types Arrow infers from its values alone: ``null`` for a column of nulls only, a
+    decimal's or a nested type's parameters from these values.
     """
-    if col.null_count == len(col):
-        return col if col.type == pa.null() else pa.nulls(len(col))
-    if pa.types.is_decimal(col.type) or pa.types.is_nested(col.type):
-        return pa.array(col.to_pylist())
-    return col
+    cols, changed = batch.columns, False
+    for i, c in enumerate(cols):
+        if c.null_count == len(c) and c.type != pa.null():
+            cols[i], changed = pa.nulls(len(c)), True
+        elif pa.types.is_decimal(c.type) or pa.types.is_nested(c.type):
+            cols[i], changed = pa.array(c.to_pylist()), True
+    return pa.RecordBatch.from_arrays(cols, names=batch.schema.names) if changed else batch
+
+
+def _one_batch(symbol: str, pieces: list[pa.RecordBatch]) -> pa.RecordBatch:
+    """A symbol's pieces as one record batch, in its own memory when there are several."""
+    if len(pieces) == 1:
+        return pieces[0]
+    schema = pieces[0].schema
+    if any(p.schema != schema for p in pieces):
+        # - a chunk infers null for a column it has no value in; the other chunks give its type
+        schema = pa.unify_schemas([p.schema for p in pieces], promote_options="permissive")
+        pieces = [
+            p
+            if p.schema == schema
+            else pa.RecordBatch.from_arrays(
+                [c if c.type == f.type else c.cast(f.type) for c, f in zip(p.columns, schema)], schema=schema
+            )
+            for p in pieces
+        ]
+    batches = pa.Table.from_batches(pieces, schema).combine_chunks().to_batches()
+    if len(batches) != 1:
+        raise ValueError(f"{symbol}: its rows do not fit one Arrow record batch, a column holds over 2 GB")
+    return batches[0]
 
 
 def _rows_by_symbol(
-    columns: list[str], chunks: Iterator[list[tuple]], symbols: set[str]
-) -> tuple[list[str], dict[str, pa.RecordBatch]]:
+    columns: list[str] | None, chunks: Iterator[list[tuple]], symbols: set[str]
+) -> tuple[list[str] | None, dict[str, pa.RecordBatch]]:
     """
-    Record batch of each symbol's rows, converting ``chunks`` to Arrow one at a time: symbols in the order they first
-    appear, each one's rows in the order received, only ``symbols`` when given. Every column has the type Arrow infers
-    from that symbol's values, as one conversion of the symbol's rows would give.
+    Record batch of each symbol's rows, converting and grouping ``chunks`` one at a time: symbols in the order they
+    first appear, each one's rows in the order received, only ``symbols`` when given. Every column has the type Arrow
+    infers from that symbol's values, as one conversion of the symbol's rows would give. A symbol's batch shares
+    memory with one chunk at most.
     """
+    if columns is None:
+        return None, {}
     symbol_column = columns[find_column_index_in_list(columns, "symbol", "asset")]
-    batches = [pa.RecordBatch.from_pydict(dict(zip(columns, zip(*rows)))) for rows in chunks if rows]
-    if not batches:
-        return columns, {}
+    # - each symbol's (chunk, offset, rows), not a slice per piece: 600 symbols' slices of a 12M-row read hold 0.4 GB
+    spans: dict[str, list[tuple[int, int, int]]] = {}
+    held: dict[int, pa.RecordBatch] = {}
+    users: list[int] = []  # - per chunk: its symbols not built yet, so it is dropped once they are
+    mixed = False
+    for rows in chunks:
+        batch = pa.RecordBatch.from_pydict(dict(zip(columns, zip(*rows))))
+        encoded = batch.column(symbol_column).dictionary_encode(null_encoding="encode")
+        found = encoded.dictionary.to_pylist()
+        wanted = [not symbols or s in symbols for s in found]
+        counts = [batch.num_rows]
+        if len(found) > 1:
+            mixed = True
+            # - a stable sort on the order of first appearance groups the chunk's rows by symbol
+            codes = encoded.indices.to_numpy(zero_copy_only=False)
+            counts = np.bincount(codes, minlength=len(found)).tolist()
+            if not all(wanted):
+                kept = np.flatnonzero(np.array(wanted)[codes])
+                batch = batch.take(kept[np.argsort(codes[kept], kind="stable")])
+            elif (np.diff(codes) < 0).any():
+                batch = batch.take(np.argsort(codes, kind="stable"))
+        chunk, offset = len(users), 0
+        for symbol, keep, n in zip(found, wanted, counts):
+            if keep:
+                spans.setdefault(symbol, []).append((chunk, offset, n))
+                offset += n
+        if offset:
+            held[chunk] = batch
+            users.append(sum(wanted))
+        del batch, encoded
 
-    schema = batches[0].schema
-    if len(batches) > 1:
-        # - a chunk infers null for a column it has no value in; the other chunks give its type
-        schema = pa.unify_schemas([b.schema for b in batches], promote_options="permissive")
-        for i, b in enumerate(batches):
-            if b.schema != schema:
-                cols = [c if c.type == f.type else c.cast(f.type) for c, f in zip(b.columns, schema)]
-                batches[i] = pa.RecordBatch.from_arrays(cols, schema=schema)
-    table = pa.Table.from_batches(batches, schema)
-
-    # - a chunked array's dictionary encoding shares one dictionary, in order of first appearance, across its chunks
-    encoded = table.column(symbol_column).dictionary_encode(null_encoding="encode")
-    found = encoded.chunk(0).dictionary.to_pylist()
-    if len(found) == 1:
-        # - one symbol: its rows are grouped and Arrow inferred the types from its values only
-        if symbols and found[0] not in symbols:
-            return columns, {}
-        whole = batches[0] if len(batches) == 1 else table.combine_chunks().to_batches()[0]
-        del table, batches
-        pa.default_memory_pool().release_unused()
-        return columns, {found[0]: whole}
-    codes = np.concatenate([c.indices.to_numpy(zero_copy_only=False) for c in encoded.chunks])
-    del encoded, batches
-
-    wanted = np.array([not symbols or s in symbols for s in found])
-    counts = np.bincount(codes, minlength=len(found)) * wanted
-    if not counts.any():
-        return columns, {}
-    if not wanted.all():
-        kept = np.flatnonzero(wanted[codes])
-        table = table.take(kept[np.argsort(codes[kept], kind="stable")])
-    elif (np.diff(codes) < 0).any():
-        table = table.take(np.argsort(codes, kind="stable"))
-    whole = table.combine_chunks().to_batches()[0]
-    del table
+    by_symbol = {}
+    for symbol in list(spans):
+        where = spans.pop(symbol)
+        batch = _one_batch(symbol, [held[c].slice(o, n) for c, o, n in where])
+        for c, _, _ in where:
+            users[c] -= 1
+            if not users[c]:
+                del held[c]
+        # - Arrow inferred a chunk's types from all its symbols: each symbol's batch gets those of its own values
+        by_symbol[symbol] = _typed_by_own_values(batch) if mixed else batch
     # - the allocator keeps the chunks' memory unless asked to return it
     pa.default_memory_pool().release_unused()
-
-    # - with several symbols in a chunk Arrow inferred the types from all of them: a symbol's column of nulls only,
-    # - of decimals or of nested values gets the type its own values give
-    redo = [
-        i
-        for i, c in enumerate(whole.columns)
-        if c.null_count or pa.types.is_decimal(c.type) or pa.types.is_nested(c.type)
-    ]
-
-    by_symbol, offset = {}, 0
-    for symbol, n in zip(found, counts.tolist()):
-        if n:
-            part = whole.slice(offset, n)
-            offset += n
-            if redo:
-                cols = part.columns
-                for i in redo:
-                    cols[i] = _inferred_from_values(cols[i])
-                part = pa.RecordBatch.from_arrays(cols, names=whole.schema.names)
-            by_symbol[symbol] = part
     return columns, by_symbol
 
 
@@ -816,6 +834,9 @@ class QuestDBReader(IReader):
         if isinstance(data_id, str):
             batch = by_symbol.get(data_id)
             if batch is None:
+                if columns is None:
+                    # - an empty result streams no column names: the query runs again for them
+                    columns = self.pgc.execute(_query)[0]
                 batch = pa.RecordBatch.from_pydict({c: [] for c in columns})
             return RawData.from_record_batch(data_id, dtype, batch)
 
