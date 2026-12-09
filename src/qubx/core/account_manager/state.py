@@ -201,10 +201,11 @@ class AccountState:
         cid = self._venue_id_index.get(venue_order_id)
         return self._active_orders.get(cid) if cid is not None else None
 
-    def get_evicted_order_by_venue_id(self, venue_order_id: str) -> Order | None:
+    def get_evicted_order_by_venue_id(self, venue_order_id: str, instrument: Instrument | None = None) -> Order | None:
         # Slow path over recently-evicted terminals (most-recent first); the index holds active only.
+        # - instrument, when known: a venue may number orders per symbol, and history is long
         for o in reversed(self._terminal_history):
-            if o.venue_order_id == venue_order_id:
+            if o.venue_order_id == venue_order_id and (instrument is None or o.instrument == instrument):
                 return o
         return None
 

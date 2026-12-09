@@ -1233,3 +1233,22 @@ def test_a_fill_on_a_retained_terminal_order_leaves_its_clock_at_its_verdict():
 
     assert _present(r.deal).trade_id == "t1"
     assert order.last_update_time == _REJECTED_AT
+
+
+def test_a_venue_id_alone_does_not_resolve_an_evicted_order_of_another_instrument():
+    # - a venue may number orders per symbol: an ETH deal with the venue id of an evicted BTC order
+    eth = _present(lookup.find_symbol("BINANCE.UM", "ETHUSDT"))
+    state = _state()
+    btc_order = _canceled_then_evicted(state)
+    deal = Deal(trade_id="e1", order_id="V1", time=_LATE_AT, amount=0.5, price=2_000.0, aggressive=True)
+
+    r = apply(
+        state,
+        DealEvent(instrument=eth, client_order_id=None, venue_order_id="V1", deal=deal, historical=True),
+        _LATE_AT,
+    )
+
+    assert _present(r.deal).trade_id == "e1"
+    assert _present(state.get_position(eth)).quantity == 0.5
+    assert btc_order.filled_quantity == 0.0
+    assert state.get_position(BTC) is None or _present(state.get_position(BTC)).quantity == 0.0

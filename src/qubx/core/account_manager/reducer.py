@@ -120,7 +120,7 @@ def _resolve(state: AccountState, event: OrderEvent) -> Order | None:
 
     if event.venue_order_id is not None:
         return state.get_order_by_venue_id(event.venue_order_id) or state.get_evicted_order_by_venue_id(
-            event.venue_order_id
+            event.venue_order_id, event.instrument
         )
 
     return None

@@ -381,9 +381,9 @@ class Differ:
     @staticmethod
     def _evicted_own_order(local: AccountState, so: Order) -> Order | None:
         # - only the framework's own: an evicted external or recovered order the venue lists is recovered
-        ev = (local.get_evicted_order_by_venue_id(so.venue_order_id) if so.venue_order_id else None) or (
-            local.get_order(so.client_order_id)
-        )
+        ev = (
+            local.get_evicted_order_by_venue_id(so.venue_order_id, so.instrument) if so.venue_order_id else None
+        ) or local.get_order(so.client_order_id)
         return ev if ev is not None and ev.origin is OrderOrigin.FRAMEWORK else None
 
     def _compare_orders(self, lo: Order, so: Order, diffs: list[Diff]) -> None:

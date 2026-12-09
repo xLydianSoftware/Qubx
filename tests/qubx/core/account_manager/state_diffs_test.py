@@ -290,6 +290,13 @@ def test_evicted_own_terminal_order_listed_open_inside_grace_emits_nothing():
     assert _differ().diff(local, origin) == []
 
 
+def test_evicted_own_terminal_order_does_not_match_another_instruments_venue_id():
+    # A venue may number orders per symbol: an ETH order sharing an evicted BTC order's venue id.
+    local = _evicted(_order(cid="X1", venue_id="V1", status=OrderStatus.REJECTED))
+    origin = _snap(open_orders=[_order(cid="unknown-cid", instrument=_inst("ETHUSDT"), venue_id="V1")])
+    assert [type(d) for d in _differ().diff(local, origin)] == [OriginalOrderMissing]
+
+
 def test_evicted_external_terminal_order_listed_open_is_original_missing():
     local = _evicted(_order(cid="ext:V1", venue_id="V1", status=OrderStatus.FILLED, origin=OrderOrigin.EXTERNAL))
     origin = _snap(open_orders=[_order(cid="ext:V1", venue_id="V1", origin=OrderOrigin.EXTERNAL)])
