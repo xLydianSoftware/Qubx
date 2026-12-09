@@ -5,6 +5,7 @@ order the venue still lists open after we terminalized it. Each fill reaches the
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from qubx.core.account_manager import AccountManager
 from qubx.core.basics import (
@@ -196,6 +197,23 @@ def test_a_rejected_order_evicted_before_the_snapshot_listing_it_open_is_cancell
     connector.cancel_order.assert_called_once_with(venue_view)
     assert not am.get_state(EX).has_active_order("c1")  # not brought back as a recovered order
     assert am.get_order("c1").status is OrderStatus.REJECTED
+
+
+@pytest.mark.parametrize("fill_at, evicted", [(58, True), (4, False)], ids=["evicted", "retained"])
+def test_a_late_fill_just_before_the_snapshot_does_not_defer_the_cancel(fill_at, evicted):
+    # - the order is filling at the venue: grace runs from our verdict, not from its latest fill
+    am, pm, clock, connector = _setup()
+    _reject_unacked(am, pm, "c1")
+    if evicted:
+        _evict(am, clock)
+    pm.process_event(_deal("c1", "V1", clock.at(fill_at)))
+    pm._strategy.on_execution.assert_called_once()
+
+    venue_view = _order("c1", status=OrderStatus.ACCEPTED, vid="V1")
+    venue_view.last_update_time = clock.t
+    pm.process_event(_full_snapshot_listing(venue_view, clock.at(fill_at + 2)))
+
+    connector.cancel_order.assert_called_once_with(venue_view)
 
 
 def test_a_read_only_manager_never_cancels_an_order_the_venue_lists_open():

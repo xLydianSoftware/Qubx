@@ -464,7 +464,9 @@ class AccountState:
             return False
         seen.add(fill.trade_id)
         order.record_fill(fill.amount, fill.price)  # filled_quantity + avg-price math lives on Order
-        order.last_update_time = update_time if update_time is not None else now
+        if not order.status.is_terminal:
+            # - a terminal order's clock stays at its verdict: the Differ's grace runs from it
+            order.last_update_time = update_time if update_time is not None else now
         if order.instrument is not None and self.is_trade_booked(order.instrument, fill.trade_id):
             # - e.g. a recovered deal booked under an order materialized from its venue id alone
             logger.debug(f"fill {fill.trade_id} on {cid} already booked under another order; not booking")
@@ -472,27 +474,19 @@ class AccountState:
         self._mark_trade_booked(order.instrument, fill.trade_id)
         return True
 
-    def apply_late_fill(
-        self,
-        order: Order,
-        fill: Deal,
-        venue_order_id: str | None,
-        now: np.datetime64,
-        *,
-        update_time: np.datetime64 | None = None,
-    ) -> bool:
+    def apply_late_fill(self, order: Order, fill: Deal, venue_order_id: str | None) -> bool:
         """Apply a fill of an order already evicted to history, deduped by the booked-trade table
         (which outlives eviction). Returns True if newly applied, False if duplicate.
 
         The deal's venue id is adopted, as the active path does, so a lookup by the deal's venue
-        id finds the order (an order rejected before its ack never had one)."""
+        id finds the order (an order rejected before its ack never had one). ``last_update_time``
+        stays at the terminal verdict, as in ``apply_fill``."""
         if order.instrument is None or self.is_trade_booked(order.instrument, fill.trade_id):
             return False
         self._mark_trade_booked(order.instrument, fill.trade_id)
         order.record_fill(fill.amount, fill.price)
         if venue_order_id is not None:
             order.venue_order_id = venue_order_id
-        order.last_update_time = update_time if update_time is not None else now
         return True
 
     def is_trade_seen(self, cid: str, trade_id: str) -> bool:

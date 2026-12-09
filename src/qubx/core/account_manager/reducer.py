@@ -521,11 +521,7 @@ def _book_late_fill(
     #   that was live): its fill, as a deal or embedded in a fill report, is still real. The
     #   booked-trade table outlives eviction, so a re-delivered trade stays a no-op; the watermark
     #   keeps a snapshot-covered one off the size. No status change.
-    if (
-        deal is None
-        or order.instrument is None
-        or not state.apply_late_fill(order, deal, event.venue_order_id, now, update_time=event.last_update_time)
-    ):
+    if deal is None or order.instrument is None or not state.apply_late_fill(order, deal, event.venue_order_id):
         return ApplyResult()
     logger.warning(
         f"late deal on terminal order {order.client_order_id} ({order.status.value}): "

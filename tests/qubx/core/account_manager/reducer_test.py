@@ -1209,3 +1209,27 @@ def test_a_trade_booked_under_another_order_is_not_booked_again_by_its_fill_repo
     assert r.order_change is OrderChange.FILLED
     assert order.filled_quantity == 1.0  # the order's own fill still counts, so no fill-gap is booked
     assert _present(state.get_position(BTC)).quantity == 1.0
+
+
+def test_a_late_fill_leaves_the_evicted_orders_clock_at_its_verdict():
+    # - the Differ's grace for a terminal order the venue lists open runs from this clock
+    state = _state()
+    order = _rejected_then_evicted(state)
+    verdict_at = order.last_update_time
+
+    apply(state, _late_deal(), _LATE_AT)
+
+    assert order.filled_quantity == 0.5
+    assert order.last_update_time == verdict_at
+
+
+def test_a_fill_on_a_retained_terminal_order_leaves_its_clock_at_its_verdict():
+    state = _state()
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    apply(state, OrderRejectedEvent(instrument=BTC, client_order_id="c1", reason="not present"), _REJECTED_AT)
+    assert state.has_active_order("c1")
+
+    r = apply(state, _late_deal(), _REJECTED_AT + np.timedelta64(4, "s"))
+
+    assert _present(r.deal).trade_id == "t1"
+    assert order.last_update_time == _REJECTED_AT
