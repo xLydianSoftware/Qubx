@@ -15,7 +15,7 @@ from typing import ClassVar, dataclass_transform
 import numpy as np
 
 from qubx.core.account_manager.state import AccountState, VenueAccountFigures
-from qubx.core.basics import Balance, Order, Position
+from qubx.core.basics import Balance, Order, OrderOrigin, Position
 from qubx.core.events import AccountSnapshot
 from qubx.utils.time import to_timedelta
 
@@ -369,8 +369,22 @@ class Differ:
         # origin side: snapshot orders we do not hold locally (no grace)
         for so in snap_orders:
             matched = (so.venue_order_id in present_vids) or (so.client_order_id in present_cids)
-            if not matched:
-                diffs.append(OriginalOrderMissing(order=so))
+            if matched:
+                continue
+            if (ev := self._evicted_own_order(local, so)) is not None:
+                # - ours, terminal and already evicted: never recovered, same verdict as a retained one
+                if not so.status.is_terminal and self._past_grace(ev, origin.as_of):
+                    diffs.append(TerminalOrderOpen(local=ev, origin=so))
+                continue
+            diffs.append(OriginalOrderMissing(order=so))
+
+    @staticmethod
+    def _evicted_own_order(local: AccountState, so: Order) -> Order | None:
+        # - only the framework's own: an evicted external or recovered order the venue lists is recovered
+        ev = (local.get_evicted_order_by_venue_id(so.venue_order_id) if so.venue_order_id else None) or (
+            local.get_order(so.client_order_id)
+        )
+        return ev if ev is not None and ev.origin is OrderOrigin.FRAMEWORK else None
 
     def _compare_orders(self, lo: Order, so: Order, diffs: list[Diff]) -> None:
         inst = lo.instrument

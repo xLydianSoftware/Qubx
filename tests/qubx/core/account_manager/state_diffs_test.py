@@ -8,6 +8,7 @@ See docs/account-management/reconciliator-redesign.md.
 """
 
 import numpy as np
+import pytest
 
 from qubx.core.account_manager.diffs import (
     BalanceMismatch,
@@ -259,6 +260,40 @@ def test_terminal_local_order_listed_open_past_grace_emits_terminal_order_open()
     assert [type(d) for d in diffs] == [TerminalOrderOpen]
     assert diffs[0].local.client_order_id == "X1"
     assert diffs[0].origin.venue_order_id == "V1"
+
+
+def _evicted(order: Order) -> AccountState:
+    local = _state(orders=[order])
+    local.prune_terminal_orders(AS_OF, np.timedelta64(0, "s"))
+    assert not local.has_active_order(order.client_order_id)
+    return local
+
+
+@pytest.mark.parametrize(
+    "local_vid, snap_cid",
+    [(None, "X1"), ("V1", "unknown-cid")],
+    ids=["matched-by-cid", "matched-by-venue-id"],
+)
+def test_evicted_own_terminal_order_listed_open_emits_terminal_order_open(local_vid, snap_cid):
+    # Evicted before the first snapshot that lists it: still ours and terminal, never recovered.
+    local = _evicted(_order(cid="X1", venue_id=local_vid, status=OrderStatus.REJECTED))
+    origin = _snap(open_orders=[_order(cid=snap_cid, venue_id="V1", status=OrderStatus.ACCEPTED)])
+    diffs = _differ().diff(local, origin)
+    assert [type(d) for d in diffs] == [TerminalOrderOpen]
+    assert diffs[0].local.client_order_id == "X1"
+
+
+def test_evicted_own_terminal_order_listed_open_inside_grace_emits_nothing():
+    # A late fill just moved it: no verdict yet, and still never recovered as a new order.
+    local = _evicted(_order(cid="X1", venue_id="V1", status=OrderStatus.REJECTED, last_update_time=FRESH))
+    origin = _snap(open_orders=[_order(cid="X1", venue_id="V1", status=OrderStatus.ACCEPTED)])
+    assert _differ().diff(local, origin) == []
+
+
+def test_evicted_external_terminal_order_listed_open_is_original_missing():
+    local = _evicted(_order(cid="ext:V1", venue_id="V1", status=OrderStatus.FILLED, origin=OrderOrigin.EXTERNAL))
+    origin = _snap(open_orders=[_order(cid="ext:V1", venue_id="V1", origin=OrderOrigin.EXTERNAL)])
+    assert [type(d) for d in _differ().diff(local, origin)] == [OriginalOrderMissing]
 
 
 def test_cid_match_with_new_venue_id_emits_venue_id_mismatch():

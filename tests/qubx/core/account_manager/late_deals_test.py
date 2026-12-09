@@ -177,6 +177,27 @@ def _evict(am: AccountManager, clock: _Clock) -> None:
     am.get_state(EX).prune_terminal_orders(clock.t, np.timedelta64(30, "s"))
 
 
+def _full_snapshot_listing(venue_view: Order, at: np.datetime64) -> AccountSnapshotEvent:
+    return AccountSnapshotEvent(
+        instrument=None,
+        snapshot=AccountSnapshot(exchange=EX, as_of=at, open_orders=[venue_view], positions=[], balances=[]),
+    )
+
+
+def test_a_rejected_order_evicted_before_the_snapshot_listing_it_open_is_cancelled_not_recovered():
+    am, pm, clock, connector = _setup()
+    _reject_unacked(am, pm, "c1")
+    _evict(am, clock)
+
+    venue_view = _order("c1", status=OrderStatus.ACCEPTED, vid="V1")
+    venue_view.last_update_time = T0
+    pm.process_event(_full_snapshot_listing(venue_view, clock.at(60)))
+
+    connector.cancel_order.assert_called_once_with(venue_view)
+    assert not am.get_state(EX).has_active_order("c1")  # not brought back as a recovered order
+    assert am.get_order("c1").status is OrderStatus.REJECTED
+
+
 def test_a_recovered_deal_by_venue_id_alone_is_attributed_to_the_evicted_order():
     # Recovered deals on some venues carry only the venue order id.
     am, pm, clock, _ = _setup()
