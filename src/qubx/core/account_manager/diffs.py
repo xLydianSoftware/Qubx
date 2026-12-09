@@ -136,6 +136,22 @@ class OriginalOrderMissing(Diff):
 
 
 @diffatom
+class TerminalOrderOpen(Diff):
+    """Order terminal locally but still open in the snapshot (grace-gated): the venue
+    contradicts our terminal verdict (e.g. a reject for an order that was live)."""
+
+    local: Order
+    origin: Order
+
+    def describe(self) -> str:
+        lo, so = self.local, self.origin
+        return (
+            f"TerminalOrderOpen[{lo.instrument} cid={lo.client_order_id} vid={so.venue_order_id}] "
+            f"{lo.status} locally, {so.status} in snapshot"
+        )
+
+
+@diffatom
 class OrderFieldMismatch(Diff):
     """Base for per-field order MODIFY atoms. Leaves set ``FIELD`` (the Order attribute
     to compare) and optionally ``LABEL`` (the human name to render)."""
@@ -327,7 +343,7 @@ class Differ:
         # active AND terminal: a snapshot taken before a fill can still list a since-completed
         # order as open, arriving after we already terminalized it. Matching only active orders
         # would flag it missing -> recover -> re-add an existing cid (crash) / resurrect a
-        # terminal order. Our terminal view wins; the stale open copy is ignored.
+        # terminal order. Our terminal view wins: never re-added (past grace, TerminalOrderOpen below).
         present_vids = {o.venue_order_id for o in local_orders if o.venue_order_id}
         present_cids = {o.client_order_id for o in local_orders}
 
@@ -340,6 +356,15 @@ class Differ:
                 diffs.append(LocalOrderMissing(order=lo))
             else:
                 self._compare_orders(lo, so, diffs)
+
+        # terminal local orders the venue still lists open, past grace: a snapshot taken before the
+        # order completed can list it open, so the grace gate keeps the race out
+        for lo in local_orders:
+            if not lo.status.is_terminal or not self._past_grace(lo, origin.as_of):
+                continue
+            so = (by_vid.get(lo.venue_order_id) if lo.venue_order_id else None) or by_cid.get(lo.client_order_id)
+            if so is not None and not so.status.is_terminal:
+                diffs.append(TerminalOrderOpen(local=lo, origin=so))
 
         # origin side: snapshot orders we do not hold locally (no grace)
         for so in snap_orders:

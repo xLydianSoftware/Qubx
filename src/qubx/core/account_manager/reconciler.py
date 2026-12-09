@@ -30,6 +30,7 @@ from qubx.core.account_manager.diffs import (
     OriginalPositionMissing,
     PositionFieldMismatch,
     PositionSizeMismatch,
+    TerminalOrderOpen,
 )
 from qubx.core.account_manager.state import AccountState, VenueAccountFigures
 from qubx.core.account_manager.state_machine import can_transition
@@ -97,13 +98,20 @@ class RequestHistDeals:
 
 
 @dataclass(frozen=True)
+class RequestCancel:
+    # - cancel at the venue an order we hold terminal; `order` is the venue's view of it (the ids
+    #   the venue answers to), local state is left as it is
+    order: Order
+
+
+@dataclass(frozen=True)
 class RouteEvent:
     # - a synthesized event AM feeds to pm.process_event (reducer applies + strategy notified +
     #   later WS dup deduped). For decisions with no venue event of their own, e.g. give-up LOST.
     event: object
 
 
-Action = RequestStatus | RequestSnapshot | RequestHistDeals | RouteEvent | OrderPartiallyFilledEvent
+Action = RequestStatus | RequestSnapshot | RequestHistDeals | RequestCancel | RouteEvent | OrderPartiallyFilledEvent
 
 
 class Tick:
@@ -496,6 +504,11 @@ class Reconciler:
                         if (ev := self._reconcile_order(state, snap_order, now)) is not None:
                             actions.append(RouteEvent(ev))
 
+                    # - venue still lists an order we hold terminal -> cancel it (our verdict wins)
+                    case TerminalOrderOpen(local=local, origin=snap_order):
+                        if (cancel := self._cancel_terminal_open(state, local, snap_order)) is not None:
+                            actions.append(cancel)
+
                     # - size diff = missed deals
                     case PositionSizeMismatch(origin=snap_pos) | OriginalPositionMissing(position=snap_pos):
                         changed.append(self._reconcile_missed_position(state, snap, now, snap_pos, spawn_confirm))
@@ -756,6 +769,18 @@ class Reconciler:
                 )
             )
         return state.get_position(instrument)
+
+    @staticmethod
+    def _cancel_terminal_open(state: AccountState, local: Order, snap_order: Order) -> RequestCancel | None:
+        # - a framework order we gave up on (a reject or LOST the venue contradicts) must not keep
+        #   trading unseen; its fills still book as late deals. Never cancel an external order.
+        if local.origin is OrderOrigin.EXTERNAL:
+            return None
+        _log.warning(
+            f"[{state.exchange}] reconcile: <y>{local.client_order_id}</y> is {local.status.value} locally "
+            f"but open at the venue (vid={snap_order.venue_order_id}) -> cancelling it"
+        )
+        return RequestCancel(snap_order)
 
     def _reconcile_order(self, state: AccountState, snap_order: Order, now: np.datetime64) -> Action | None:
         """Apply a snapshot order's status/filled to local state; return the fill event to route.

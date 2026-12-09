@@ -18,6 +18,7 @@ from qubx.core.account_manager.config import AccountManagerConfig
 from qubx.core.account_manager.diffs import Differ
 from qubx.core.account_manager.reconciler import (
     Reconciler,
+    RequestCancel,
     RequestHistDeals,
     RequestSnapshot,
     RequestStatus,
@@ -354,6 +355,10 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
                     case RequestSnapshot(include_orders=include_orders):
                         if connector is not None:
                             connector.request_snapshot(include_orders=include_orders)
+
+                    case RequestCancel(order=order):
+                        if connector is not None:
+                            connector.cancel_order(order)
 
                     case RouteEvent(event=routed):
                         # - HACK, do NOT copy: process_event is SYNCHRONOUS, and _execute runs

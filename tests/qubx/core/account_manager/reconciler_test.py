@@ -18,6 +18,7 @@ from qubx.core.account_manager.diffs import Differ
 from qubx.core.account_manager.reconciler import (
     HIST_DEALS_LOOKBACK,
     Reconciler,
+    RequestCancel,
     RequestHistDeals,
     RequestSnapshot,
     RequestStatus,
@@ -515,6 +516,51 @@ def test_a_locally_terminal_order_is_never_reopened_by_a_snapshot():
     )
     assert st.get_order("order1").status == OrderStatus.CANCELED  # type: ignore
     D_OFF()
+
+
+def _venue_open(cid: str, vid: str) -> Order:
+    return _order(cid, venue_id=vid, status=OrderStatus.ACCEPTED, last_update_time=_passed_seconds(T0, 4))
+
+
+def test_a_rejected_order_the_venue_lists_open_is_cancelled_at_that_snapshot():
+    # - rejected before its ack (no venue id), still open at the venue past grace
+    rec = _reconciler()
+    st = _local(_order("order1", venue_id=None, status=OrderStatus.REJECTED))
+    venue_view = _venue_open("order1", "V9")
+    actions = rec.on_snapshot(
+        st, _origin(as_of=_passed_seconds(T0, 5), open_orders=[venue_view]), _passed_seconds(T0, 5)
+    )
+    assert actions == [RequestCancel(venue_view)]  # addressed by the venue's ids
+    assert st.get_order("order1").status == OrderStatus.REJECTED  # type: ignore
+
+
+def test_a_terminal_order_listed_open_inside_grace_is_left_alone():
+    # - a snapshot fetched just before the verdict can still list it open
+    rec = _reconciler()
+    st = _local(_order("order1", status=OrderStatus.REJECTED, last_update_time=_passed_seconds(T0, 2)))
+    actions = rec.on_snapshot(
+        st,
+        _origin(as_of=_passed_seconds(T0, 5), open_orders=[_venue_open("order1", "v_order1")]),
+        _passed_seconds(T0, 5),
+    )
+    assert actions == []
+
+
+def test_a_light_snapshot_lists_no_orders_so_cancels_nothing():
+    rec = _reconciler()
+    st = _local(_order("order1", status=OrderStatus.REJECTED))
+    assert rec.on_snapshot(st, _origin(as_of=_passed_seconds(T0, 5), open_orders=None), _passed_seconds(T0, 5)) == []
+
+
+def test_an_external_terminal_order_listed_open_is_never_cancelled():
+    rec = _reconciler()
+    external = _order("ext:V7", venue_id="V7", status=OrderStatus.FILLED)
+    external.origin = OrderOrigin.EXTERNAL
+    st = _local(external)
+    actions = rec.on_snapshot(
+        st, _origin(as_of=_passed_seconds(T0, 5), open_orders=[_venue_open("ext:V7", "V7")]), _passed_seconds(T0, 5)
+    )
+    assert actions == []
 
 
 # --------------------------------------------------------------------------- #
