@@ -181,7 +181,9 @@ cancel/update the venue refused, does not advance it (prod 2026-09-19: a refused
    `LocalOrderMissing`.
 3. For each **terminal** local order: matched in origin (still open there) & past grace →
    `TerminalOrderOpen`.
-4. Each origin order not held locally → `OriginalOrderMissing`.
+4. Each origin order not held locally → `OriginalOrderMissing`, unless it matches a
+   `FRAMEWORK` order already evicted to history (by venue id, else cid): that one is
+   `TerminalOrderOpen` past grace and nothing inside it, never recovered.
 
 **"Present locally" spans terminal-retained orders, not just active ones.** A snapshot taken
 *before* a fill can still list a since-completed order as open and arrive *after* we
@@ -191,7 +193,7 @@ recover → re-add an existing cid (crash) / resurrect a terminal order. So the
 view wins; the stale open copy is never re-added. (This was a live-caught race — see the change in
 `_diff_orders`.) Inside the grace window that copy is ignored; past it the venue really holds an
 order we gave up on (e.g. one rejected by a status probe while it was live), so it is
-`TerminalOrderOpen` and gets cancelled.
+`TerminalOrderOpen` and, if this instance placed it, cancelled.
 
 ### Position / balance presence
 
@@ -276,7 +278,7 @@ before it fetches anything, and the order stays ACCEPTED forever.
 | `LocalOrderMissing` | spawn `ResolveMissingOrder` |
 | `OriginalOrderMissing` | `_recover_order` (RECOVERED/EXTERNAL) inline |
 | `OrderFieldMismatch` | `_reconcile_order` inline → `RouteEvent(OrderPartiallyFilledEvent)` if changed |
-| `TerminalOrderOpen` | `RequestCancel` with the venue's ids (never for an `EXTERNAL` order); local status unchanged |
+| `TerminalOrderOpen` | `RequestCancel` with the venue's ids, only for a `FRAMEWORK` order and not when read-only; local status unchanged |
 | `PositionSizeMismatch` / `OriginalPositionMissing` | `_reconcile_missed_position` + spawn `ConfirmPositionBySnapshot` |
 | `PositionFieldMismatch` | `reconcile_position_from_snapshot` inline (figure refresh) |
 | `LocalPositionMissing` | `_flatten_missed_close` + spawn `ConfirmPositionBySnapshot` |

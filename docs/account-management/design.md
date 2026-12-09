@@ -199,13 +199,17 @@ Order **status** events drive the lifecycle; a **`DealEvent`** drives the ledger
   and an accept racing an outstanding cancel **never wipes `PENDING_CANCEL`** — the sweep
   keeps polling and a later cancel-rejected still reverts.
 - A deal for a **terminal-but-retained** order (inside the eviction grace window) still
-  books — the split-stream FILLED status can beat its final trade. A deal for an order
-  already **evicted** books too (a *late deal*, logged as a warning): the venue can fill an
-  order we held terminal, e.g. one rejected by a status probe while it was live. The
-  per-instrument booked-trade table outlives eviction, so a re-delivered trade stays a
-  no-op; the deal's venue id is adopted onto the evicted order, so
-  `find_order_by_id(deal.order_id)` finds it (it searches evicted orders after every
-  exchange's active ones).
+  books — the split-stream FILLED status can beat its final trade. A fill for an order
+  already **evicted** books too, as a `DealEvent` or embedded in a fill report (a *late
+  deal*, logged as a warning, no status change): the venue can fill an order we held
+  terminal, e.g. one rejected by a status probe while it was live. An event resolves an
+  evicted order by its cid or by its venue id. The deal's venue id is adopted onto the
+  evicted order, so `find_order_by_id(deal.order_id)` finds it (it searches evicted orders
+  after every exchange's active ones).
+- Every booking path dedups on the per-instrument **booked-trade table**, which outlives
+  eviction: a re-delivered trade is a no-op, and a trade already booked under another order
+  (a recovered deal that resolved by venue id alone to a materialized external order) still
+  counts toward this order's fill but is not booked or reported again.
 - `FundingPaymentEvent` is an AccountMessage: the reducer values the payment at the
   position's mark price and dedups per `(instrument, funding-interval bucket)` (bounded
   set), so venue + simulated re-deliveries apply once. No mark yet → skip *without*
@@ -324,9 +328,11 @@ and executes its actions (every connector call). `reconcile.py` keeps only the s
    *not* re-recovered. `LocalOrderMissing → ResolveMissingOrder` task (wait → fetch status ≤ n →
    resolve via the real event, or give up by routing `OrderLostEvent`). `OrderFieldMismatch →
    _reconcile_order` (fix status/filled in-mem, route `OrderPartiallyFilledEvent`).
-   `TerminalOrderOpen` (an order we hold terminal that the venue lists open past the grace
-   window) → `RequestCancel` with the venue's ids; our terminal status stands and the order's
-   fills book as late deals. Never for an `EXTERNAL` order. Only full snapshots list orders.
+   `TerminalOrderOpen` (an order we hold terminal, retained or evicted, that the venue lists
+   open past the grace window) → `RequestCancel` with the venue's ids; our terminal status
+   stands and the order's fills book as late deals. Only for a `FRAMEWORK` order (a recovered
+   or external one may be another instance's), and never when the manager is read-only
+   (`AccountManager(read_only=...)`, from `live.read_only`). Only full snapshots list orders.
 4. **Positions — surgical** (`reconcile_position_from_snapshot`): snapshot is authoritative for
    size/avg-price/margin/mark **only**; `r_pnl`/commissions/funding always survive. A size diff
    spawns `ConfirmPositionBySnapshot` and stamps a per-instrument **venue-clock watermark**: a
