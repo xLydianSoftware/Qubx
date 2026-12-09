@@ -201,6 +201,13 @@ class AccountState:
         cid = self._venue_id_index.get(venue_order_id)
         return self._active_orders.get(cid) if cid is not None else None
 
+    def get_evicted_order_by_venue_id(self, venue_order_id: str) -> Order | None:
+        # Slow path over recently-evicted terminals (most-recent first); the index holds active only.
+        for o in reversed(self._terminal_history):
+            if o.venue_order_id == venue_order_id:
+                return o
+        return None
+
     def get_inflight_orders(self) -> list[Order]:
         return [self._active_orders[cid] for cid in self._inflight_index]
 
@@ -457,6 +464,29 @@ class AccountState:
         seen.add(fill.trade_id)
         self._mark_trade_booked(order.instrument, fill.trade_id)
         order.record_fill(fill.amount, fill.price)  # filled_quantity + avg-price math lives on Order
+        order.last_update_time = update_time if update_time is not None else now
+        return True
+
+    def apply_late_fill(
+        self,
+        order: Order,
+        fill: Deal,
+        venue_order_id: str | None,
+        now: np.datetime64,
+        *,
+        update_time: np.datetime64 | None = None,
+    ) -> bool:
+        """Apply a fill of an order already evicted to history, deduped by the booked-trade table
+        (which outlives eviction). Returns True if newly applied, False if duplicate.
+
+        The deal's venue id is adopted, as the active path does, so a lookup by the deal's venue
+        id finds the order (an order rejected before its ack never had one)."""
+        if order.instrument is None or self.is_trade_booked(order.instrument, fill.trade_id):
+            return False
+        self._mark_trade_booked(order.instrument, fill.trade_id)
+        order.record_fill(fill.amount, fill.price)
+        if venue_order_id is not None:
+            order.venue_order_id = venue_order_id
         order.last_update_time = update_time if update_time is not None else now
         return True
 

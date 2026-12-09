@@ -532,9 +532,12 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         return self._tcc.get(self.account_of(exchange), ZERO_COSTS)
 
     def find_order_by_id(self, order_id: str) -> Order | None:
-        for state in self._states.values():
-            if (o := state.get_order_by_venue_id(order_id)) is not None:
-                return o
+        # - evicted terminals too, as find_order_by_client_id (a late deal's order is evicted), but
+        #   only after every exchange's active orders: venue ids are not unique across exchanges
+        for find in (AccountState.get_order_by_venue_id, AccountState.get_evicted_order_by_venue_id):
+            for state in self._states.values():
+                if (o := find(state, order_id)) is not None:
+                    return o
         return None
 
     def find_order_by_client_id(self, client_id: str) -> Order | None:

@@ -1079,3 +1079,63 @@ def test_snapshot_size_is_the_exact_spot_holding():
     snap = Position(_TRX, quantity=36.2637, pos_average_price=0.33)
     assert state.reconcile_position_from_snapshot(snap) is False  # same size: no change reported
     assert _present(state.get_position(_TRX)).quantity == pytest.approx(36.2637)
+
+
+# - late deals: the venue filled an order after we held it terminal and evicted it (a reject for
+#   an order that was live); the fill still books once
+_REJECTED_AT = T0
+_EVICTED_AT = T0 + np.timedelta64(31, "s")
+_LATE_AT = T0 + np.timedelta64(35, "s")
+
+
+def _rejected_then_evicted(state: AccountState) -> Order:
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)  # rejected before its ack: no venue id
+    apply(state, OrderRejectedEvent(instrument=BTC, client_order_id="c1", reason="not present"), _REJECTED_AT)
+    state.prune_terminal_orders(_EVICTED_AT, np.timedelta64(30, "s"))
+    assert not state.has_active_order("c1")
+    return order
+
+
+def _late_deal(trade_id: str = "t1", amount: float = 0.5) -> DealEvent:
+    deal = Deal(trade_id=trade_id, order_id="V1", time=_LATE_AT, amount=amount, price=100.0, aggressive=True)
+    return DealEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", deal=deal)
+
+
+def test_late_deal_on_an_evicted_rejected_order_books_once():
+    state = _state()
+    order = _rejected_then_evicted(state)
+
+    r = apply(state, _late_deal(), _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"
+    assert _present(r.position).quantity == 0.5
+    assert r.order is None  # status stays REJECTED
+    assert order.status is OrderStatus.REJECTED
+    assert order.filled_quantity == 0.5
+    assert order.venue_order_id == "V1"  # adopted from the deal
+    assert state.get_order("ext:V1") is None  # booked under its own order, no phantom
+
+
+def test_redelivered_late_deal_fires_nothing():
+    state = _state()
+    _rejected_then_evicted(state)
+    apply(state, _late_deal(), _LATE_AT)
+
+    assert apply(state, _late_deal(), _LATE_AT).is_empty()
+    # - an event without an instrument skips the early dedup and is caught on the order's instrument
+    no_instrument = _late_deal()
+    no_instrument = DealEvent(instrument=None, client_order_id="c1", venue_order_id="V1", deal=no_instrument.deal)
+    assert apply(state, no_instrument, _LATE_AT).is_empty()
+    assert _present(state.get_position(BTC)).quantity == 0.5
+
+
+def test_late_deal_after_a_snapshot_correction_moves_the_position_by_zero():
+    state = _state()
+    _rejected_then_evicted(state)
+    state.set_position(BTC, Position(BTC, quantity=0.5, pos_average_price=100.0))  # the snapshot counted it
+    state.mark_position_reconcile(BTC, _LATE_AT)
+
+    r = apply(state, _late_deal(), _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"  # still reported
+    assert _present(state.get_position(BTC)).quantity == 0.5  # not booked twice

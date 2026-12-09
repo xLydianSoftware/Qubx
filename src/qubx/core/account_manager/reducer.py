@@ -3,9 +3,10 @@
 Pure state mutation: no connectors, no strategy callbacks, no clock reads (``now`` is a
 parameter). The ProcessingManager fires callbacks from the returned ApplyResult; routing
 the event to the right state is the AccountManager's job. Every status change goes
-through ``reconcile.transition`` (the legality chokepoint), and every handler short-circuits on a
-terminal order so late venue events are no-ops. None fields on ApplyResult are the
-suppress signal — deduped duplicate fills, late events on terminal orders, and
+through ``reconcile.transition`` (the legality chokepoint), and every status handler
+short-circuits on a terminal order so late status events are no-ops; a late deal still books
+(a fill is real whatever status we hold). None fields on ApplyResult are the
+suppress signal — deduped duplicate fills, late status events on terminal orders, and
 rejects/lifecycle events for unknown orders all return empty results, so no callback
 fires.
 """
@@ -491,18 +492,31 @@ def _handle_deal(state: AccountState, event: DealEvent, now: np.datetime64) -> A
     order = _resolve_or_materialize(state, event, now, materialize_status=materialize_status)
     if order is None:
         return ApplyResult()
-    if order.status.is_terminal and not state.has_active_order(order.client_order_id):
-        # Evicted past the terminal grace window: the seen-trade dedup table is gone,
-        # so booking here could double-count a re-delivered trade. A terminal order
-        # still INSIDE the grace window falls through — the split-stream FILLED status
-        # (fill=None) can beat the final trade, and that trade must still book; the
-        # trade-id dedup below keeps an already-seen one a no-op.
-        return ApplyResult()
+    if not state.has_active_order(order.client_order_id):
+        return _book_late_deal(state, order, event, now)
+    # - a terminal order still INSIDE the grace window falls through: the split-stream FILLED
+    #   status (fill=None) can beat the final trade; the trade-id dedup keeps a seen one a no-op
     if event.venue_order_id is not None:
         state.set_venue_id(order.client_order_id, event.venue_order_id)
     deal = _apply_execution(state, order, event.deal, now, update_time=event.last_update_time)
     if deal is None or order.instrument is None:
         return ApplyResult(deal=deal)
+    return ApplyResult(deal=deal, position=_book_unless_reconciled(state, order.instrument, deal, now))
+
+
+def _book_late_deal(state: AccountState, order: Order, event: DealEvent, now: np.datetime64) -> ApplyResult:
+    # - the order was evicted terminal (a verdict the venue contradicted, e.g. a reject for an order
+    #   that was live): its fill is still real. The booked-trade table outlives eviction, so a
+    #   re-delivered trade stays a no-op; the watermark keeps a snapshot-covered one off the size.
+    deal = event.deal
+    if order.instrument is None or not state.apply_late_fill(
+        order, deal, event.venue_order_id, now, update_time=event.last_update_time
+    ):
+        return ApplyResult()
+    logger.warning(
+        f"late deal on terminal order {order.client_order_id} ({order.status.value}): "
+        f"{order.instrument.symbol} {deal.amount} @ {deal.price} tid={deal.trade_id}"
+    )
     return ApplyResult(deal=deal, position=_book_unless_reconciled(state, order.instrument, deal, now))
 
 
