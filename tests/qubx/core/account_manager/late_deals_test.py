@@ -23,6 +23,7 @@ from qubx.core.events import (
     AccountSnapshotEvent,
     DealEvent,
     OrderCanceledEvent,
+    OrderFilledEvent,
     OrderRejectedEvent,
 )
 from qubx.core.lookups import lookup
@@ -168,3 +169,29 @@ def test_a_snapshot_listing_a_rejected_order_open_cancels_it_and_its_fill_still_
     pm.process_event(_deal("c1", "V1", clock.at(40)))
     pm._strategy.on_execution.assert_called_once()
     assert am.get_position(BTC).quantity == 0.5
+
+
+def test_a_recovered_deal_and_the_live_fill_report_of_the_same_trade_reach_the_strategy_once():
+    # The ack is late, so the recovered deal (venue id only) books under an external order; the live
+    # report then carries the same trade under our cid.
+    am, pm, clock, _ = _setup()
+    am.add_order(_order("c1"))
+    deal = Deal(trade_id="V1-1", order_id="V1", time=clock.at(1), amount=1.0, price=100.0, aggressive=False)
+    pm.process_event(DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=deal, historical=True))
+    pm._strategy.on_execution.assert_called_once()
+
+    pm.process_event(
+        OrderFilledEvent(
+            instrument=BTC,
+            client_order_id="c1",
+            venue_order_id="V1",
+            fill=deal,
+            venue_filled_quantity=1.0,
+            venue_avg_price=100.0,
+        )
+    )
+
+    pm._strategy.on_execution.assert_called_once()
+    pm._position_gathering.on_execution_report.assert_called_once()
+    assert am.get_position(BTC).quantity == 1.0
+    assert am.get_order("c1").status is OrderStatus.FILLED

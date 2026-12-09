@@ -455,16 +455,21 @@ class AccountState:
         self._venue_id_index[venue_order_id] = cid
 
     def apply_fill(self, cid: str, fill: Deal, now: np.datetime64, *, update_time: np.datetime64 | None = None) -> bool:
-        """Apply a fill, deduped by trade id. Returns True if newly applied, False if duplicate."""
+        """Apply a fill, deduped by trade id. Returns True if it is to be booked, False if this order
+        saw it already or the trade was booked under another order (the order's fill still counts)."""
         order = self._active_orders[cid]
         seen = self._seen_trade_ids.setdefault(cid, set())
         if fill.trade_id in seen:
             logger.debug(f"duplicate fill {fill.trade_id} on {cid}; skipping")
             return False
         seen.add(fill.trade_id)
-        self._mark_trade_booked(order.instrument, fill.trade_id)
         order.record_fill(fill.amount, fill.price)  # filled_quantity + avg-price math lives on Order
         order.last_update_time = update_time if update_time is not None else now
+        if order.instrument is not None and self.is_trade_booked(order.instrument, fill.trade_id):
+            # - e.g. a recovered deal booked under an order materialized from its venue id alone
+            logger.debug(f"fill {fill.trade_id} on {cid} already booked under another order; not booking")
+            return False
+        self._mark_trade_booked(order.instrument, fill.trade_id)
         return True
 
     def apply_late_fill(

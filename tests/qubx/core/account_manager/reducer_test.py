@@ -1139,3 +1139,31 @@ def test_late_deal_after_a_snapshot_correction_moves_the_position_by_zero():
 
     assert _present(r.deal).trade_id == "t1"  # still reported
     assert _present(state.get_position(BTC)).quantity == 0.5  # not booked twice
+
+
+def test_a_trade_booked_under_another_order_is_not_booked_again_by_its_fill_report():
+    # - a recovered deal carrying only a venue id we did not know yet (late ack) books under a
+    #   materialized external order; the live fill report then carries the same trade under our cid
+    state = _state()
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    deal = _fill(trade_id="t1", amount=1.0)
+    apply(state, DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=deal, historical=True), T0)
+    assert _present(state.get_position(BTC)).quantity == 1.0
+
+    r = apply(
+        state,
+        OrderFilledEvent(
+            instrument=BTC,
+            client_order_id="c1",
+            venue_order_id="V1",
+            fill=deal,
+            venue_filled_quantity=1.0,
+            venue_avg_price=100.0,
+        ),
+        T1,
+    )
+
+    assert r.deal is None and r.position is None
+    assert r.order_change is OrderChange.FILLED
+    assert order.filled_quantity == 1.0  # the order's own fill still counts, so no fill-gap is booked
+    assert _present(state.get_position(BTC)).quantity == 1.0
