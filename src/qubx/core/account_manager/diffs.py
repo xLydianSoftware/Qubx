@@ -15,7 +15,7 @@ from typing import ClassVar, dataclass_transform
 import numpy as np
 
 from qubx.core.account_manager.state import AccountState, VenueAccountFigures
-from qubx.core.basics import Balance, Order, Position
+from qubx.core.basics import Balance, Order, OrderOrigin, Position
 from qubx.core.events import AccountSnapshot
 from qubx.utils.time import to_timedelta
 
@@ -132,6 +132,22 @@ class OriginalOrderMissing(Diff):
         return (
             f"OriginalOrderMissing[{o.instrument} vid={o.venue_order_id} "
             f"status={o.status} qty={o.quantity}]  present in snapshot, absent locally"
+        )
+
+
+@diffatom
+class TerminalOrderOpen(Diff):
+    """Order terminal locally but still open in the snapshot (grace-gated): the venue
+    contradicts our terminal verdict (e.g. a reject for an order that was live)."""
+
+    local: Order
+    origin: Order
+
+    def describe(self) -> str:
+        lo, so = self.local, self.origin
+        return (
+            f"TerminalOrderOpen[{lo.instrument} cid={lo.client_order_id} vid={so.venue_order_id}] "
+            f"{lo.status} locally, {so.status} in snapshot"
         )
 
 
@@ -327,7 +343,7 @@ class Differ:
         # active AND terminal: a snapshot taken before a fill can still list a since-completed
         # order as open, arriving after we already terminalized it. Matching only active orders
         # would flag it missing -> recover -> re-add an existing cid (crash) / resurrect a
-        # terminal order. Our terminal view wins; the stale open copy is ignored.
+        # terminal order. Our terminal view wins: never re-added (past grace, TerminalOrderOpen below).
         present_vids = {o.venue_order_id for o in local_orders if o.venue_order_id}
         present_cids = {o.client_order_id for o in local_orders}
 
@@ -341,11 +357,34 @@ class Differ:
             else:
                 self._compare_orders(lo, so, diffs)
 
+        # terminal local orders the venue still lists open, past grace: a snapshot taken before the
+        # order completed can list it open, so the grace gate keeps the race out
+        for lo in local_orders:
+            if not lo.status.is_terminal or not self._past_grace(lo, origin.as_of):
+                continue
+            so = (by_vid.get(lo.venue_order_id) if lo.venue_order_id else None) or by_cid.get(lo.client_order_id)
+            if so is not None and not so.status.is_terminal:
+                diffs.append(TerminalOrderOpen(local=lo, origin=so))
+
         # origin side: snapshot orders we do not hold locally (no grace)
         for so in snap_orders:
             matched = (so.venue_order_id in present_vids) or (so.client_order_id in present_cids)
-            if not matched:
-                diffs.append(OriginalOrderMissing(order=so))
+            if matched:
+                continue
+            if (ev := self._evicted_own_order(local, so)) is not None:
+                # - ours, terminal and already evicted: never recovered, same verdict as a retained one
+                if not so.status.is_terminal and self._past_grace(ev, origin.as_of):
+                    diffs.append(TerminalOrderOpen(local=ev, origin=so))
+                continue
+            diffs.append(OriginalOrderMissing(order=so))
+
+    @staticmethod
+    def _evicted_own_order(local: AccountState, so: Order) -> Order | None:
+        # - only the framework's own: an evicted external or recovered order the venue lists is recovered
+        ev = (
+            local.get_evicted_order_by_venue_id(so.venue_order_id, so.instrument) if so.venue_order_id else None
+        ) or local.get_order(so.client_order_id)
+        return ev if ev is not None and ev.origin is OrderOrigin.FRAMEWORK else None
 
     def _compare_orders(self, lo: Order, so: Order, diffs: list[Diff]) -> None:
         inst = lo.instrument

@@ -199,9 +199,19 @@ Order **status** events drive the lifecycle; a **`DealEvent`** drives the ledger
   and an accept racing an outstanding cancel **never wipes `PENDING_CANCEL`** — the sweep
   keeps polling and a later cancel-rejected still reverts.
 - A deal for a **terminal-but-retained** order (inside the eviction grace window) still
-  books — the split-stream FILLED status can beat its final trade. Past eviction the
-  dedup table is gone, so post-eviction deals are suppressed instead of risking a
-  double-count.
+  books — the split-stream FILLED status can beat its final trade. A fill for an order
+  already **evicted** books too, as a `DealEvent` or embedded in a fill report (a *late
+  deal*, logged as a warning, no status change): the venue can fill an order we held
+  terminal, e.g. one rejected by a status probe while it was live. An event resolves an
+  evicted order by its cid, or by its venue id on the event's instrument. A fill on a
+  terminal order leaves its `last_update_time` at the verdict, so the Differ's grace for
+  `TerminalOrderOpen` runs from the verdict. The deal's venue id is adopted onto the
+  evicted order, so `find_order_by_id(deal.order_id)` finds it (it searches evicted orders
+  after every exchange's active ones).
+- Every booking path dedups on the per-instrument **booked-trade table**, which outlives
+  eviction: a re-delivered trade is a no-op, and a trade already booked under another order
+  (a recovered deal that resolved by venue id alone to a materialized external order) still
+  counts toward this order's fill but is not booked or reported again.
 - `FundingPaymentEvent` is an AccountMessage: the reducer values the payment at the
   position's mark price and dedups per `(instrument, funding-interval bucket)` (bounded
   set), so venue + simulated re-deliveries apply once. No mark yet → skip *without*
@@ -265,10 +275,11 @@ construction** fails loudly on incompatible overrides and on the removed pre-col
 names, and the `qubx init` templates ship the current signatures. Cancel/update reject
 reasons stay PM-log-only (the STILL-ALIVE warnings), not stored on the order.
 Framework-internal fill consumers (trackers, gatherers, logging, export) are fed off
-`result.deal` — the deduped truth — independent of the strategy callback. Exception: a
-**historical recovery deal** (`DealEvent.historical`, from `RequestHistDeals`) is ledger-only —
-it reaches `save_deals` but neither the strategy nor the trackers/gatherers (it's a
-reconciliation artifact, not a live execution).
+`result.deal` — the deduped truth — independent of the strategy callback. A **historical
+recovery deal** (`DealEvent.historical`, from `RequestHistDeals`) fires exactly as a live one:
+trade-id dedup books it once, and a snapshot correction books no deal, so a strategy that
+books from fills sees it only this way. A hist-deals fetch may also return another
+instrument's fills, of orders the snapshot never covered.
 
 ## `apply` contract
 
@@ -293,8 +304,8 @@ class ApplyResult:
 - **None-as-suppress:** an empty result means the AM suppressed the event (late/
   duplicate/terminal/unknown/deduped funding/stale snapshot — already logged) and nothing
   fires. Each set field fires its callback: `order` + `order_change` → `on_order`,
-  `deal` → `on_execution` (plus downstream fill consumers — **except** a historical recovery
-  deal, which is ledger-only), `position` / each of `positions` → `on_position_change`.
+  `deal` → `on_execution` (plus downstream fill consumers, historical recovery deals
+  included), `position` / each of `positions` → `on_position_change`.
   `BalanceUpdateEvent` fires nothing strategy-side either way (see Strategy callbacks).
 
 ## Reconciler
@@ -319,14 +330,19 @@ and executes its actions (every connector call). `reconcile.py` keeps only the s
    *not* re-recovered. `LocalOrderMissing → ResolveMissingOrder` task (wait → fetch status ≤ n →
    resolve via the real event, or give up by routing `OrderLostEvent`). `OrderFieldMismatch →
    _reconcile_order` (fix status/filled in-mem, route `OrderPartiallyFilledEvent`).
+   `TerminalOrderOpen` (an order we hold terminal, retained or evicted, that the venue lists
+   open past the grace window) → `RequestCancel` with the venue's ids; our terminal status
+   stands and the order's fills book as late deals. Only for a `FRAMEWORK` order (a recovered
+   or external one may be another instance's), and never when the manager is read-only
+   (`AccountManager(read_only=...)`, from `live.read_only`). Only full snapshots list orders.
 4. **Positions — surgical** (`reconcile_position_from_snapshot`): snapshot is authoritative for
    size/avg-price/margin/mark **only**; `r_pnl`/commissions/funding always survive. A size diff
    spawns `ConfirmPositionBySnapshot` and stamps a per-instrument **venue-clock watermark**: a
    later deal at/under it books **realize-only** (r_pnl, no size/balance move) — this replaces the
    old covered-quantity *deficit*. Missed deals are recovered via `RequestHistDeals`
-   (`since = watermark − 2s`), pushed back as `DealEvent(historical=True)` → recorded in the ledger
-   but **ledger-only** (no strategy `on_execution`/`on_position_change`), materialized as a terminal
-   audit order (never an `ACCEPTED` phantom). A local position absent from an observed snapshot →
+   (`since = watermark − 2s`), pushed back as `DealEvent(historical=True)` → booked once and fired
+   like a live deal (`on_execution`, downstream consumers, `on_position_change`), materialized as a
+   terminal audit order when unknown (never an `ACCEPTED` phantom). A local position absent from an observed snapshot →
    flatten (keeps accounting).
 5. **Balances** — overwrite (identity-preserving) under a **1-cent absolute tolerance** (sub-cent
    margin/PnL drift doesn't reconcile), except a currency whose WS-push `as_of` ≥ the snapshot's
@@ -447,7 +463,7 @@ Sanctioned departures, detailed in the sections above:
 4. Flat `AccountSnapshot` (`as_of` + flat venue figures on the event).
 5. `get_position` materializes an empty Position for known instruments (consumers expect
    an object, not None) — a mutating read, which is what forced D3 (fit/warmup inline).
-6. Terminal-but-retained deal booking + post-eviction suppression.
+6. Terminal-but-retained and post-eviction (late) deal booking, deduped by the booked-trade table.
 7. Unprefixed (public) `AccountState` mutators, framework-internal by contract.
 8. Events in `core/events.py`, not in the `account_manager` package.
 9. Snapshots owned by a pure `Reconciler` (Differ + task engine), not the reducer.

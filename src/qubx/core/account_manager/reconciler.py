@@ -30,6 +30,7 @@ from qubx.core.account_manager.diffs import (
     OriginalPositionMissing,
     PositionFieldMismatch,
     PositionSizeMismatch,
+    TerminalOrderOpen,
 )
 from qubx.core.account_manager.state import AccountState, VenueAccountFigures
 from qubx.core.account_manager.state_machine import can_transition
@@ -97,13 +98,20 @@ class RequestHistDeals:
 
 
 @dataclass(frozen=True)
+class RequestCancel:
+    # - cancel at the venue an order we hold terminal; `order` is the venue's view of it (the ids
+    #   the venue answers to), local state is left as it is
+    order: Order
+
+
+@dataclass(frozen=True)
 class RouteEvent:
     # - a synthesized event AM feeds to pm.process_event (reducer applies + strategy notified +
     #   later WS dup deduped). For decisions with no venue event of their own, e.g. give-up LOST.
     event: object
 
 
-Action = RequestStatus | RequestSnapshot | RequestHistDeals | RouteEvent | OrderPartiallyFilledEvent
+Action = RequestStatus | RequestSnapshot | RequestHistDeals | RequestCancel | RouteEvent | OrderPartiallyFilledEvent
 
 
 class Tick:
@@ -370,6 +378,7 @@ class Reconciler:
     _position_confirm_wait: np.timedelta64  # - ConfirmPositionBySnapshot window
     _order_confirm_wait: np.timedelta64  # - AwaitOrderConfirm window
     _order_confirm_max_retries: int
+    _read_only: bool  # - never write to the venue (no RequestCancel)
     _tasks: dict[Hashable, Task]  # - opaque key -> task, one per key
     _last_snapshot: dict[str, np.datetime64]  # - per-exchange last snapshot time
     _last_full_snapshot: dict[str, np.datetime64]  # - per-exchange last FULL snapshot request time
@@ -385,8 +394,10 @@ class Reconciler:
         position_confirm_wait: str | np.timedelta64 = "2s",
         order_confirm_wait: str | np.timedelta64 = "5s",
         order_confirm_max_retries: int = 5,
+        read_only: bool = False,
     ):
         self._differ = differ
+        self._read_only = read_only
         self._snapshot_interval = _td(snapshot_interval)
         self._full_snapshot_interval = _td(full_snapshot_interval)
         self._missing_wait = _td(missing_wait)
@@ -495,6 +506,11 @@ class Reconciler:
                     case OrderFieldMismatch(origin=snap_order):
                         if (ev := self._reconcile_order(state, snap_order, now)) is not None:
                             actions.append(RouteEvent(ev))
+
+                    # - venue still lists an order we hold terminal -> cancel it (our verdict wins)
+                    case TerminalOrderOpen(local=local, origin=snap_order):
+                        if (cancel := self._cancel_terminal_open(state, local, snap_order)) is not None:
+                            actions.append(cancel)
 
                     # - size diff = missed deals
                     case PositionSizeMismatch(origin=snap_pos) | OriginalPositionMissing(position=snap_pos):
@@ -756,6 +772,24 @@ class Reconciler:
                 )
             )
         return state.get_position(instrument)
+
+    def _cancel_terminal_open(self, state: AccountState, local: Order, snap_order: Order) -> RequestCancel | None:
+        # - an order this instance placed and gave up on (a reject or LOST the venue contradicts) must
+        #   not keep trading unseen; its fills still book as late deals. A recovered or external order
+        #   may be another instance's, and its terminal status a missed modify: never cancelled.
+        if local.origin is not OrderOrigin.FRAMEWORK:
+            return None
+        if self._read_only:
+            _log.warning(
+                f"[{state.exchange}] reconcile: <y>{local.client_order_id}</y> is {local.status.value} locally "
+                f"but open at the venue (vid={snap_order.venue_order_id}); read-only, not cancelling it"
+            )
+            return None
+        _log.warning(
+            f"[{state.exchange}] reconcile: <y>{local.client_order_id}</y> is {local.status.value} locally "
+            f"but open at the venue (vid={snap_order.venue_order_id}) -> cancelling it"
+        )
+        return RequestCancel(snap_order)
 
     def _reconcile_order(self, state: AccountState, snap_order: Order, now: np.datetime64) -> Action | None:
         """Apply a snapshot order's status/filled to local state; return the fill event to route.

@@ -1079,3 +1079,176 @@ def test_snapshot_size_is_the_exact_spot_holding():
     snap = Position(_TRX, quantity=36.2637, pos_average_price=0.33)
     assert state.reconcile_position_from_snapshot(snap) is False  # same size: no change reported
     assert _present(state.get_position(_TRX)).quantity == pytest.approx(36.2637)
+
+
+# - late deals: the venue filled an order after we held it terminal and evicted it (a reject for
+#   an order that was live); the fill still books once
+_REJECTED_AT = T0
+_EVICTED_AT = T0 + np.timedelta64(31, "s")
+_LATE_AT = T0 + np.timedelta64(35, "s")
+
+
+def _rejected_then_evicted(state: AccountState) -> Order:
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)  # rejected before its ack: no venue id
+    apply(state, OrderRejectedEvent(instrument=BTC, client_order_id="c1", reason="not present"), _REJECTED_AT)
+    state.prune_terminal_orders(_EVICTED_AT, np.timedelta64(30, "s"))
+    assert not state.has_active_order("c1")
+    return order
+
+
+def _late_deal(trade_id: str = "t1", amount: float = 0.5) -> DealEvent:
+    deal = Deal(trade_id=trade_id, order_id="V1", time=_LATE_AT, amount=amount, price=100.0, aggressive=True)
+    return DealEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", deal=deal)
+
+
+def test_late_deal_on_an_evicted_rejected_order_books_once():
+    state = _state()
+    order = _rejected_then_evicted(state)
+
+    r = apply(state, _late_deal(), _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"
+    assert _present(r.position).quantity == 0.5
+    assert r.order is None  # status stays REJECTED
+    assert order.status is OrderStatus.REJECTED
+    assert order.filled_quantity == 0.5
+    assert order.venue_order_id == "V1"  # adopted from the deal
+    assert state.get_order("ext:V1") is None  # booked under its own order, no phantom
+
+
+def test_redelivered_late_deal_fires_nothing():
+    state = _state()
+    _rejected_then_evicted(state)
+    apply(state, _late_deal(), _LATE_AT)
+
+    assert apply(state, _late_deal(), _LATE_AT).is_empty()
+    # - an event without an instrument skips the early dedup and is caught on the order's instrument
+    no_instrument = _late_deal()
+    no_instrument = DealEvent(instrument=None, client_order_id="c1", venue_order_id="V1", deal=no_instrument.deal)
+    assert apply(state, no_instrument, _LATE_AT).is_empty()
+    assert _present(state.get_position(BTC)).quantity == 0.5
+
+
+def test_late_deal_after_a_snapshot_correction_moves_the_position_by_zero():
+    state = _state()
+    _rejected_then_evicted(state)
+    state.set_position(BTC, Position(BTC, quantity=0.5, pos_average_price=100.0))  # the snapshot counted it
+    state.mark_position_reconcile(BTC, _LATE_AT)
+
+    r = apply(state, _late_deal(), _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"  # still reported
+    assert _present(state.get_position(BTC)).quantity == 0.5  # not booked twice
+
+
+def _canceled_then_evicted(state: AccountState) -> Order:
+    # - acked as V1, then canceled; a fill that raced the cancel arrives after eviction
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    apply(state, OrderAcceptedEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", accepted_at=T0), T0)
+    apply(state, OrderCanceledEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1"), _REJECTED_AT)
+    state.prune_terminal_orders(_EVICTED_AT, np.timedelta64(30, "s"))
+    assert not state.has_active_order("c1")
+    return order
+
+
+def test_a_recovered_deal_by_venue_id_alone_books_on_the_evicted_order():
+    state = _state()
+    order = _canceled_then_evicted(state)
+    deal = _late_deal().deal
+
+    r = apply(
+        state,
+        DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=deal, historical=True),
+        _LATE_AT,
+    )
+
+    assert _present(r.deal).trade_id == "t1"
+    assert _present(r.position).quantity == 0.5
+    assert order.filled_quantity == 0.5 and order.status is OrderStatus.CANCELED
+    assert state.get_order("ext:V1") is None
+
+
+def test_an_embedded_fill_by_venue_id_alone_books_on_the_evicted_order_once():
+    state = _state()
+    order = _canceled_then_evicted(state)
+    fill = OrderPartiallyFilledEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", fill=_late_deal().deal)
+
+    r = apply(state, fill, _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"
+    assert r.order is None  # no status change on a terminal order
+    assert order.filled_quantity == 0.5 and order.status is OrderStatus.CANCELED
+    assert state.get_order("ext:V1") is None
+    assert apply(state, fill, _LATE_AT).is_empty()
+    assert _present(state.get_position(BTC)).quantity == 0.5
+
+
+def test_a_trade_booked_under_another_order_is_not_booked_again_by_its_fill_report():
+    # - a recovered deal carrying only a venue id we did not know yet (late ack) books under a
+    #   materialized external order; the live fill report then carries the same trade under our cid
+    state = _state()
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    deal = _fill(trade_id="t1", amount=1.0)
+    apply(state, DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=deal, historical=True), T0)
+    assert _present(state.get_position(BTC)).quantity == 1.0
+
+    r = apply(
+        state,
+        OrderFilledEvent(
+            instrument=BTC,
+            client_order_id="c1",
+            venue_order_id="V1",
+            fill=deal,
+            venue_filled_quantity=1.0,
+            venue_avg_price=100.0,
+        ),
+        T1,
+    )
+
+    assert r.deal is None and r.position is None
+    assert r.order_change is OrderChange.FILLED
+    assert order.filled_quantity == 1.0  # the order's own fill still counts, so no fill-gap is booked
+    assert _present(state.get_position(BTC)).quantity == 1.0
+
+
+def test_a_late_fill_leaves_the_evicted_orders_clock_at_its_verdict():
+    # - the Differ's grace for a terminal order the venue lists open runs from this clock
+    state = _state()
+    order = _rejected_then_evicted(state)
+    verdict_at = order.last_update_time
+
+    apply(state, _late_deal(), _LATE_AT)
+
+    assert order.filled_quantity == 0.5
+    assert order.last_update_time == verdict_at
+
+
+def test_a_fill_on_a_retained_terminal_order_leaves_its_clock_at_its_verdict():
+    state = _state()
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    apply(state, OrderRejectedEvent(instrument=BTC, client_order_id="c1", reason="not present"), _REJECTED_AT)
+    assert state.has_active_order("c1")
+
+    r = apply(state, _late_deal(), _REJECTED_AT + np.timedelta64(4, "s"))
+
+    assert _present(r.deal).trade_id == "t1"
+    assert order.last_update_time == _REJECTED_AT
+
+
+def test_a_venue_id_alone_does_not_resolve_an_evicted_order_of_another_instrument():
+    # - a venue may number orders per symbol: an ETH deal with the venue id of an evicted BTC order
+    eth = _present(lookup.find_symbol("BINANCE.UM", "ETHUSDT"))
+    state = _state()
+    btc_order = _canceled_then_evicted(state)
+    deal = Deal(trade_id="e1", order_id="V1", time=_LATE_AT, amount=0.5, price=2_000.0, aggressive=True)
+
+    r = apply(
+        state,
+        DealEvent(instrument=eth, client_order_id=None, venue_order_id="V1", deal=deal, historical=True),
+        _LATE_AT,
+    )
+
+    assert _present(r.deal).trade_id == "e1"
+    assert _present(state.get_position(eth)).quantity == 0.5
+    assert btc_order.filled_quantity == 0.0
+    assert state.get_position(BTC) is None or _present(state.get_position(BTC)).quantity == 0.0

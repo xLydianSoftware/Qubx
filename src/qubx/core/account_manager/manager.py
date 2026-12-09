@@ -18,6 +18,7 @@ from qubx.core.account_manager.config import AccountManagerConfig
 from qubx.core.account_manager.diffs import Differ
 from qubx.core.account_manager.reconciler import (
     Reconciler,
+    RequestCancel,
     RequestHistDeals,
     RequestSnapshot,
     RequestStatus,
@@ -108,6 +109,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         default_instrument_leverage: float | None = None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ):
         self._pm = pm
         self._pinned_leverage = {}
@@ -121,6 +123,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
             default_instrument_leverage=default_instrument_leverage,
             account_markets=account_markets,
             ignore_assets=ignore_assets,
+            read_only=read_only,
         )
         # Live passes pm=None and registers the ticks later — see set_processing_manager.
         if self._pm is not None:
@@ -149,6 +152,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         default_instrument_leverage: float | None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ) -> None:
         # Shared field init for both the live and simulation managers, so the
         # subclass can't silently drift from the parent's field set.
@@ -204,6 +208,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
                 position_confirm_wait=np.timedelta64(self._cfg.position_confirm_wait_ms, "ms"),
                 order_confirm_wait=np.timedelta64(self._cfg.order_confirm_wait_ms, "ms"),
                 order_confirm_max_retries=self._cfg.order_confirm_retries,
+                read_only=read_only,
             )
             for ex in managed
         }
@@ -354,6 +359,10 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
                     case RequestSnapshot(include_orders=include_orders):
                         if connector is not None:
                             connector.request_snapshot(include_orders=include_orders)
+
+                    case RequestCancel(order=order):
+                        if connector is not None:
+                            connector.cancel_order(order)
 
                     case RouteEvent(event=routed):
                         # - HACK, do NOT copy: process_event is SYNCHRONOUS, and _execute runs
@@ -532,9 +541,12 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         return self._tcc.get(self.account_of(exchange), ZERO_COSTS)
 
     def find_order_by_id(self, order_id: str) -> Order | None:
-        for state in self._states.values():
-            if (o := state.get_order_by_venue_id(order_id)) is not None:
-                return o
+        # - evicted terminals too, as find_order_by_client_id (a late deal's order is evicted), but
+        #   only after every exchange's active orders: venue ids are not unique across exchanges
+        for find in (AccountState.get_order_by_venue_id, AccountState.get_evicted_order_by_venue_id):
+            for state in self._states.values():
+                if (o := find(state, order_id)) is not None:
+                    return o
         return None
 
     def find_order_by_client_id(self, client_id: str) -> Order | None:
@@ -855,6 +867,7 @@ class SimulatedAccountManager(AccountManager):
         default_instrument_leverage: float | None = None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ):
         super().__init__(
             connectors=connectors,
@@ -866,6 +879,7 @@ class SimulatedAccountManager(AccountManager):
             default_instrument_leverage=default_instrument_leverage,
             account_markets=account_markets,
             ignore_assets=ignore_assets,
+            read_only=read_only,
         )
 
     def set_processing_manager(self, pm: IProcessingManager) -> None:

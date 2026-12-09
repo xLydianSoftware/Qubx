@@ -60,7 +60,7 @@ flowchart TD
     onsent --> acts
 
     acts --> exec["AccountManager._execute"]
-    exec -->|"RequestStatus / RequestSnapshot / RequestHistDeals"| conn["IConnector (the only I/O)"]
+    exec -->|"RequestStatus / RequestSnapshot / RequestHistDeals / RequestCancel"| conn["IConnector (the only I/O)"]
     exec -->|"RouteEvent"| pmproc["pm.process_event"]
     conn -->|"emits events / snapshots"| chan
     pmproc --> chan
@@ -136,6 +136,7 @@ exchange mismatch.
 Diff                                     # base: __repr__ → describe()
 ├─ LocalOrderMissing(order)              # order local-only        (DELETE; grace-gated)
 ├─ OriginalOrderMissing(order)           # order snapshot-only      (ADD; no gate)
+├─ TerminalOrderOpen(local, origin)      # terminal locally, open in snapshot (grace-gated)
 ├─ OrderFieldMismatch(local, origin)     # base for order MODIFY atoms (FIELD marker)
 │   ├─ OrderStatusMismatch        FIELD="status"
 │   ├─ OrderFilledQtyMismatch     FIELD="filled_quantity"
@@ -178,15 +179,22 @@ cancel/update the venue refused, does not advance it (prod 2026-09-19: a refused
 2. For each **non-terminal** local order: match in origin by venue id, else cid; apply the
    grace gate; matched & past grace → per-field MODIFY atoms; unmatched & past grace →
    `LocalOrderMissing`.
-3. Each origin order not held locally → `OriginalOrderMissing`.
+3. For each **terminal** local order: matched in origin (still open there) & past grace →
+   `TerminalOrderOpen`.
+4. Each origin order not held locally → `OriginalOrderMissing`, unless it matches a
+   `FRAMEWORK` order already evicted to history (by venue id on the same instrument, else
+   cid): that one is `TerminalOrderOpen` past grace and nothing inside it, never recovered.
+   The grace runs from the terminal verdict: a later fill does not move the order's clock.
 
 **"Present locally" spans terminal-retained orders, not just active ones.** A snapshot taken
 *before* a fill can still list a since-completed order as open and arrive *after* we
 terminalized it locally; matching only active orders would flag it `OriginalOrderMissing` →
 recover → re-add an existing cid (crash) / resurrect a terminal order. So the
 `OriginalOrderMissing` check uses **all** retained orders (active + terminal). Our terminal
-view wins; the stale open copy is ignored. (This was a live-caught race — see the change in
-`_diff_orders`.)
+view wins; the stale open copy is never re-added. (This was a live-caught race — see the change in
+`_diff_orders`.) Inside the grace window that copy is ignored; past it the venue really holds an
+order we gave up on (e.g. one rejected by a status probe while it was live), so it is
+`TerminalOrderOpen` and, if this instance placed it, cancelled.
 
 ### Position / balance presence
 
@@ -235,11 +243,12 @@ either mutate inline or spawn a task. Reconciled positions are collected into
 ### Actions
 
 ```python
-Action = RequestStatus | RequestSnapshot | RequestHistDeals | RouteEvent | OrderPartiallyFilledEvent
+Action = RequestStatus | RequestSnapshot | RequestHistDeals | RequestCancel | RouteEvent | OrderPartiallyFilledEvent
 
 RequestStatus(cid, venue_id, instrument)   # AM → connector.request_order_status
 RequestSnapshot(exchange)                  # AM → connector.request_snapshot
 RequestHistDeals(instrument, since)        # AM → connector.request_hist_deals (fetch_my_trades)
+RequestCancel(order)                       # AM → connector.cancel_order (the venue's view of an order we hold terminal)
 RouteEvent(event)                          # AM → pm.process_event (synthesized event)
 ```
 
@@ -270,6 +279,7 @@ before it fetches anything, and the order stays ACCEPTED forever.
 | `LocalOrderMissing` | spawn `ResolveMissingOrder` |
 | `OriginalOrderMissing` | `_recover_order` (RECOVERED/EXTERNAL) inline |
 | `OrderFieldMismatch` | `_reconcile_order` inline → `RouteEvent(OrderPartiallyFilledEvent)` if changed |
+| `TerminalOrderOpen` | `RequestCancel` with the venue's ids, only for a `FRAMEWORK` order and not when read-only; local status unchanged |
 | `PositionSizeMismatch` / `OriginalPositionMissing` | `_reconcile_missed_position` + spawn `ConfirmPositionBySnapshot` |
 | `PositionFieldMismatch` | `reconcile_position_from_snapshot` inline (figure refresh) |
 | `LocalPositionMissing` | `_flatten_missed_close` + spawn `ConfirmPositionBySnapshot` |
@@ -336,7 +346,9 @@ each as a **`DealEvent(historical=True)`**. The reducer materializes a recovery 
 **untracked** order as a **terminal FILLED** external order (audit record) — *not* an
 `ACCEPTED` phantom (which the next snapshot would chase as a missing open order → a
 `ResolveMissingOrder` status-fetch loop + warning spam; this was a live-caught bug). It still
-books realize-only against the snapshot-owned position.
+books realize-only against the snapshot-owned position, and fires like a live deal
+(`on_execution` and every downstream fill consumer): the fetch can return fills of other
+instruments, or of orders whose live delta has not arrived yet, that no snapshot covered.
 
 A flip (missed deals crossed zero) is logged warn-only: recovered r_pnl may be partial since
 the close leg is attributed against the already-flipped average.
@@ -384,7 +396,7 @@ Replaces the old `_on_inflight_tick` — same engine, as a task.
   `rec.on_event`.
 - `add_order` → `rec.on_order_sent` (spawns `AwaitOrderConfirm`).
 - `_execute(state, actions)`: the action executor — `RequestStatus`/`RequestSnapshot`/
-  `RequestHistDeals` → connector, `RouteEvent` → `pm.process_event`. Error-isolated per
+  `RequestHistDeals`/`RequestCancel` → connector, `RouteEvent` → `pm.process_event`. Error-isolated per
   action.
 - **One reconcile heartbeat** (`_on_reconcile_tick`, at `reconcile_tick_interval_ms`) drives
   `rec.on_tick` (snapshot due-timer + task nudges) and the terminal-eviction sweep —
