@@ -1,9 +1,11 @@
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import wraps
+from functools import partial, wraps
+from itertools import chain, islice
 
 import numpy as np
 import pandas as pd
@@ -86,6 +88,34 @@ class PGConnectionHelper:
             names = [d.name for d in _cursor.description]  # type: ignore
             records = _cursor.fetchall()
             return names, records
+
+    def execute_chunked[T](self, query: str, size: int, consume: Callable[[list[str], Iterator[list[tuple]]], T]) -> T:
+        """
+        Run ``query`` and pass ``consume`` its column names and its rows, ``size`` rows at a time as the server sends
+        them, so the whole result is never held as Python rows. A lost connection reconnects and starts the query and
+        ``consume`` over.
+        """
+        # - a libpq before 17 (psycopg-binary's Windows wheels bundle 16) has no chunked rows: it streams row by row
+        stream_size = size if pg.capabilities.has_stream_chunked() else 1
+        for _ in range(self._reconnect_tries):
+            if self._connection is None:
+                self._connect()
+            try:
+                # - closing the stream ends the query and releases the connection even when ``consume`` raises
+                with self._connection.cursor() as _cursor, closing(_cursor.stream(query, size=stream_size)) as rows:  # type: ignore
+                    first = list(islice(rows, size))
+                    if not first:
+                        # - stream() keeps no column names for an empty result
+                        _cursor.execute(query)  # type: ignore
+                        first = _cursor.fetchall()
+                    names = [d.name for d in _cursor.description]  # type: ignore
+                    chunks = chain([first], iter(lambda: list(islice(rows, size)), []))
+                    del first  # - only ``chunks`` holds the first chunk, so it is freed once consumed
+                    return consume(names, chunks)
+            except (pg.InterfaceError, pg.OperationalError):
+                logger.debug("Database Connection [InterfaceError or OperationalError]")
+                self._connect()
+        raise pg.OperationalError(f"QuestDB query failed {self._reconnect_tries} times: {query}")
 
     @_retry
     def execute_no_result(self, query: str) -> None:
@@ -367,6 +397,91 @@ _ext_frames = pd.to_timedelta(
 # fmt: on
 
 
+def _inferred_from_values(col: pa.Array) -> pa.Array:
+    """
+    ``col`` with the type Arrow infers from its values alone: ``null`` when they all are, a decimal's or a nested
+    type's parameters from these values only.
+    """
+    if col.null_count == len(col):
+        return col if col.type == pa.null() else pa.nulls(len(col))
+    if pa.types.is_decimal(col.type) or pa.types.is_nested(col.type):
+        return pa.array(col.to_pylist())
+    return col
+
+
+def _rows_by_symbol(
+    columns: list[str], chunks: Iterator[list[tuple]], symbols: set[str]
+) -> tuple[list[str], dict[str, pa.RecordBatch]]:
+    """
+    Record batch of each symbol's rows, converting ``chunks`` to Arrow one at a time: symbols in the order they first
+    appear, each one's rows in the order received, only ``symbols`` when given. Every column has the type Arrow infers
+    from that symbol's values, as one conversion of the symbol's rows would give.
+    """
+    symbol_column = columns[find_column_index_in_list(columns, "symbol", "asset")]
+    batches = [pa.RecordBatch.from_pydict(dict(zip(columns, zip(*rows)))) for rows in chunks if rows]
+    if not batches:
+        return columns, {}
+
+    schema = batches[0].schema
+    if len(batches) > 1:
+        # - a chunk infers null for a column it has no value in; the other chunks give its type
+        schema = pa.unify_schemas([b.schema for b in batches], promote_options="permissive")
+        for i, b in enumerate(batches):
+            if b.schema != schema:
+                cols = [c if c.type == f.type else c.cast(f.type) for c, f in zip(b.columns, schema)]
+                batches[i] = pa.RecordBatch.from_arrays(cols, schema=schema)
+    table = pa.Table.from_batches(batches, schema)
+
+    # - a chunked array's dictionary encoding shares one dictionary, in order of first appearance, across its chunks
+    encoded = table.column(symbol_column).dictionary_encode(null_encoding="encode")
+    found = encoded.chunk(0).dictionary.to_pylist()
+    if len(found) == 1:
+        # - one symbol: its rows are grouped and Arrow inferred the types from its values only
+        if symbols and found[0] not in symbols:
+            return columns, {}
+        whole = batches[0] if len(batches) == 1 else table.combine_chunks().to_batches()[0]
+        del table, batches
+        pa.default_memory_pool().release_unused()
+        return columns, {found[0]: whole}
+    codes = np.concatenate([c.indices.to_numpy(zero_copy_only=False) for c in encoded.chunks])
+    del encoded, batches
+
+    wanted = np.array([not symbols or s in symbols for s in found])
+    counts = np.bincount(codes, minlength=len(found)) * wanted
+    if not counts.any():
+        return columns, {}
+    if not wanted.all():
+        kept = np.flatnonzero(wanted[codes])
+        table = table.take(kept[np.argsort(codes[kept], kind="stable")])
+    elif (np.diff(codes) < 0).any():
+        table = table.take(np.argsort(codes, kind="stable"))
+    whole = table.combine_chunks().to_batches()[0]
+    del table
+    # - the allocator keeps the chunks' memory unless asked to return it
+    pa.default_memory_pool().release_unused()
+
+    # - with several symbols in a chunk Arrow inferred the types from all of them: a symbol's column of nulls only,
+    # - of decimals or of nested values gets the type its own values give
+    redo = [
+        i
+        for i, c in enumerate(whole.columns)
+        if c.null_count or pa.types.is_decimal(c.type) or pa.types.is_nested(c.type)
+    ]
+
+    by_symbol, offset = {}, 0
+    for symbol, n in zip(found, counts.tolist()):
+        if n:
+            part = whole.slice(offset, n)
+            offset += n
+            if redo:
+                cols = part.columns
+                for i in redo:
+                    cols[i] = _inferred_from_values(cols[i])
+                part = pa.RecordBatch.from_arrays(cols, names=whole.schema.names)
+            by_symbol[symbol] = part
+    return columns, by_symbol
+
+
 def _auto_refresh(fn):
     """Decorator that triggers lookup refresh if the refresh interval has passed."""
 
@@ -390,6 +505,7 @@ class QuestDBReader(IReader):
         - Synthetic OHLC timeframe generation: if base timeframe is 1m, all higher
           timeframes (5m, 15m, 1h, ..., 1w) are made available via QuestDB SAMPLE BY
         - Chunked reading support for memory-efficient iteration over large date ranges
+        - Rows streamed from the server and converted to Arrow ``_fetch_chunk_rows`` at a time
         - Shared PGConnectionHelper with parent QuestDBStorage (single DB connection)
         - External SQL builder registration for custom data types
 
@@ -403,8 +519,8 @@ class QuestDBReader(IReader):
         available_data: List of xLTableMetaInfo for tables belonging to this (exchange, market)
         pgc: Shared PostgreSQL connection helper
         synthetic_ohlc_timeframes_types: If True, generate all standard timeframes from base OHLC
-        min_symbols_for_all_data_request: Threshold above which queries fetch all symbols at once
-            instead of filtering by symbol in WHERE clause
+        min_symbols_for_all_data_request: None filters a named symbol list in SQL whatever its length; a number
+            makes a read of that many symbols or more fetch every symbol of the table and drop the rest
         symbol_column_name: Column name for symbol filtering ("symbol" or "asset" for fundamentals)
     """
 
@@ -415,6 +531,9 @@ class QuestDBReader(IReader):
     _dtype_lookup: dict[str, tuple[set[str], xLTableMetaInfo]]
     _external_sql_builders: dict[str, Callable[[set[str], list[str], str], str]]
 
+    # - rows converted to Arrow at a time: bounds the Python rows a read holds
+    _fetch_chunk_rows: int = 50_000
+
     def __init__(
         self,
         exchange: str,
@@ -422,7 +541,7 @@ class QuestDBReader(IReader):
         available_data: list[xLTableMetaInfo],
         pgc: PGConnectionHelper,
         synthetic_ohlc_timeframes_types: bool,
-        min_symbols_for_all_data_request: int,
+        min_symbols_for_all_data_request: int | None,
         symbols_by_table: dict[str, set[str]],
         manifest_manager: "SymbolsManifestManager",
         lookup_refresh_interval: timedelta = timedelta(hours=1),
@@ -688,30 +807,19 @@ class QuestDBReader(IReader):
         # - get SQL query
         _query = self._prepare_sql_for_dtype(dtype, symbols, xtable, conditions, resample)
 
-        # - process retrieved data
-        columns, records = self.pgc.execute(_query)
-        data_id_col_idx = find_column_index_in_list(columns, "symbol", "asset")
-
-        # - split received data by symbol
-        # - when symbols is empty (all-symbols request) keep every row; otherwise filter
-        splitted_records = defaultdict(list)
-        for r in records:
-            symbol = r[data_id_col_idx]
-            if not symbols or symbol in symbols:
-                splitted_records[symbol].append(r)
-
-        def _to_raw_data(symbol: str, rows: list) -> RawData:
-            # - build columnar dict using zip transpose (fastest for mixed-type DB rows)
-            if not rows:
-                return RawData.from_record_batch(symbol, dtype, pa.RecordBatch.from_pydict({c: [] for c in columns}))
-            cols_data = dict(zip(columns, zip(*rows)))
-            return RawData.from_record_batch(symbol, dtype, pa.RecordBatch.from_pydict(cols_data))
+        # - rows of symbols not asked for (a read over the threshold fetches all) are dropped
+        columns, by_symbol = self.pgc.execute_chunked(
+            _query, self._fetch_chunk_rows, partial(_rows_by_symbol, symbols=symbols)
+        )
 
         # - single string data_id → single RawData; list/empty → RawMultiData
         if isinstance(data_id, str):
-            return _to_raw_data(data_id, splitted_records.get(data_id, []))
+            batch = by_symbol.get(data_id)
+            if batch is None:
+                batch = pa.RecordBatch.from_pydict({c: [] for c in columns})
+            return RawData.from_record_batch(data_id, dtype, batch)
 
-        return RawMultiData([_to_raw_data(k, sr) for k, sr in splitted_records.items()])
+        return RawMultiData([RawData.from_record_batch(k, dtype, b) for k, b in by_symbol.items()])
 
     def _name_in_set(self, name: str, symbols: set[str]) -> str:
         QUOTIFY = lambda ws: map(lambda x: f"'{x.upper()}'", ws)
@@ -720,11 +828,11 @@ class QuestDBReader(IReader):
         if not symbols:
             return ""
 
-        # - if requested not too many - just select only them
-        if len(symbols) < self.min_symbols_for_all_data_request:
-            return f"{name} in ({', '.join(QUOTIFY(symbols))})"
+        # - a caller's threshold: at or above it read every symbol, the reader drops the rest
+        if self.min_symbols_for_all_data_request is not None and len(symbols) >= self.min_symbols_for_all_data_request:
+            return ""
 
-        return ""
+        return f"{name} in ({', '.join(QUOTIFY(symbols))})"
 
     def add_external_builder(self, dtype: str, fn: Callable[[set[str], list[str], str], str]):
         self._external_sql_builders[dtype] = fn
@@ -939,8 +1047,9 @@ class QuestDBStorage(IStorage):
         user: Database user
         password: Database password
         port: PostgreSQL wire protocol port (default 8812)
-        min_symbols_for_all_data_request: Passed to QuestDBReader — threshold for
-            switching from per-symbol to bulk queries
+        min_symbols_for_all_data_request: Passed to QuestDBReader — None (default) filters a named
+            symbol list in SQL whatever its length; a number makes reads of that many symbols or more
+            fetch every symbol and drop the rest
         synthetic_ohlc_timeframes_types: Passed to QuestDBReader — if True, generate
             all standard timeframes from base OHLC data via SAMPLE BY
     """
@@ -954,7 +1063,7 @@ class QuestDBStorage(IStorage):
         user="admin",
         password="quest",
         port=8812,
-        min_symbols_for_all_data_request: int = 50,
+        min_symbols_for_all_data_request: int | None = None,
         synthetic_ohlc_timeframes_types: bool = True,
         symbols_cache_ttl: timedelta = timedelta(hours=24),
         lookup_refresh_interval: timedelta = timedelta(hours=1),

@@ -51,6 +51,11 @@ def _make_reader(
     return reader, mock_pgc
 
 
+def _answer(mock_pgc: Mock, columns: list[str], rows: list[tuple]) -> None:
+    """Make the mocked connection stream ``rows`` as one chunk to whatever query the reader runs."""
+    mock_pgc.execute_chunked.side_effect = lambda query, size, consume: consume(columns, iter([rows]))
+
+
 # ---------------------------------------------------------------------------
 # FundingPayment dataclass validation
 # ---------------------------------------------------------------------------
@@ -199,7 +204,8 @@ class TestQuestDBReaderFunding:
         reader, mock_pgc = _make_reader()
 
         # - mock DB returning two funding payment rows for BTCUSDT
-        mock_pgc.execute.return_value = (
+        _answer(
+            mock_pgc,
             ["timestamp", "symbol", "funding_rate", "funding_interval_hours"],
             [
                 (pd.Timestamp("2025-01-08 00:00:00"), "BTCUSDT", 0.0001, 8),
@@ -217,10 +223,7 @@ class TestQuestDBReaderFunding:
     def test_funding_payment_read_empty_result(self):
         """read() must handle empty DB result gracefully."""
         reader, mock_pgc = _make_reader()
-        mock_pgc.execute.return_value = (
-            ["timestamp", "symbol", "funding_rate", "funding_interval_hours"],
-            [],
-        )
+        _answer(mock_pgc, ["timestamp", "symbol", "funding_rate", "funding_interval_hours"], [])
 
         result = reader.read("BTCUSDT", "funding_payment", "2024-01-01", "2024-01-02")
 
