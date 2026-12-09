@@ -9,6 +9,7 @@ import re
 import signal
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -881,6 +882,51 @@ def test_discovery_loads_a_namespace_concurrently(lake, monkeypatch):
     assert {t.identifier[1] for t in tables} == {"bar_stats_1m", "quotes"}
 
 
+def test_loads_of_different_tables_overlap(lake, monkeypatch):
+    """A catalog whose load passes only once two are in flight: loads that wait for each other never finish."""
+    barrier = threading.Barrier(2, timeout=5)
+    original = SqlCatalog.load_table
+
+    def slow(self, identifier):
+        barrier.wait()
+        return original(self, identifier)
+
+    monkeypatch.setattr(SqlCatalog, "load_table", slow)
+    reader = lake["BINANCE.UM", "SWAP"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stats = pool.submit(reader.read, "BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11")
+        quotes = pool.submit(reader.read, "BTCUSDT", "quote", "2026-08-10", "2026-08-11")
+        assert (len(stats.result()), len(quotes.result())) == (120, 10)
+
+
+def test_a_table_two_threads_ask_for_first_is_loaded_and_decoded_once(lake, monkeypatch):
+    loaded, decoded = [], []
+    load, decode = SqlCatalog.load_table, iceberg.decode_table
+
+    def slow(self, identifier):
+        loaded.append(tuple(identifier))
+        time.sleep(0.3)
+        return load(self, identifier)
+
+    def counted(identifier, *args, **kwargs):
+        decoded.append(identifier)
+        return decode(identifier, *args, **kwargs)
+
+    monkeypatch.setattr(SqlCatalog, "load_table", slow)
+    monkeypatch.setattr(iceberg, "decode_table", counted)
+    reader, start = lake["BINANCE.UM", "SWAP"], threading.Barrier(2, timeout=5)
+
+    def read():
+        start.wait()
+        return reader.read("BTCUSDT", "bar_stats", "2026-08-10", "2026-08-11").to_pd()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [f.result() for f in [pool.submit(read), pool.submit(read)]]
+    pd.testing.assert_frame_equal(first, second)
+    assert len(first) == 120
+    assert loaded == decoded == [("binance_perp", "bar_stats_1m")]
+
+
 def test_a_namespace_without_lake_tables_raises(catalog):
     _create(catalog, ("okx_perp", "bar_stats_1m"), STATS_SCHEMA, {"dvault.agg.buy_volume": "sum"})
     reader = IcebergLakeStorage.from_catalog(catalog)["OKX.F", "SWAP"]
@@ -1650,6 +1696,31 @@ def test_a_child_forked_while_its_parent_holds_the_lake_locks_reads(lake):
         release.set()
         holder.join()
     assert got == ("ok", 120)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_forked_while_its_parent_loads_a_table_loads_it(lake, monkeypatch):
+    """The parent's load holds the table's lock across the fork; the child loads the table itself."""
+    parent, decoding, release = os.getpid(), threading.Event(), threading.Event()
+    decode = iceberg.decode_table
+
+    def gated(identifier, *args, **kwargs):
+        if os.getpid() == parent and identifier[-1] == "quotes":
+            decoding.set()
+            release.wait(60)
+        return decode(identifier, *args, **kwargs)
+
+    monkeypatch.setattr(iceberg, "decode_table", gated)
+    reader = lake["BINANCE.UM", "SWAP"]
+    loader = threading.Thread(target=lake._load_table, args=(("binance_perp", "quotes"),))
+    loader.start()
+    assert decoding.wait(5)
+    try:
+        got = _in_forked_child(lambda: len(reader.read("BTCUSDT", "quote", "2026-08-10", "2026-08-11")), 20.0)
+    finally:
+        release.set()
+        loader.join()
+    assert got == ("ok", 10)
 
 
 class _S3Handler(BaseHTTPRequestHandler):
