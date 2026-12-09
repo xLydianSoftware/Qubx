@@ -11,6 +11,7 @@ These tests define the intended API (names are proposed here, adjust at implemen
 """
 
 import numpy as np
+import pytest
 
 from qubx import QubxLogConfig
 from qubx.core.account_manager import reducer
@@ -154,7 +155,7 @@ def _deal(
     )
 
 
-def _reconciler() -> Reconciler:
+def _reconciler(*, read_only: bool = False) -> Reconciler:
     # short windows so scenarios are a few ticks; differ grace 5s
     return Reconciler(
         Differ(grace="5s"),
@@ -164,6 +165,7 @@ def _reconciler() -> Reconciler:
         position_confirm_wait="2s",
         order_confirm_wait="2s",
         order_confirm_max_retries=2,
+        read_only=read_only,
     )
 
 
@@ -552,13 +554,24 @@ def test_a_light_snapshot_lists_no_orders_so_cancels_nothing():
     assert rec.on_snapshot(st, _origin(as_of=_passed_seconds(T0, 5), open_orders=None), _passed_seconds(T0, 5)) == []
 
 
-def test_an_external_terminal_order_listed_open_is_never_cancelled():
+@pytest.mark.parametrize("origin", [OrderOrigin.EXTERNAL, OrderOrigin.RECOVERED])
+def test_a_terminal_order_this_instance_did_not_place_is_never_cancelled(origin):
+    # - it may be another instance's on the same account, terminal here through a modify we never saw
     rec = _reconciler()
-    external = _order("ext:V7", venue_id="V7", status=OrderStatus.FILLED)
-    external.origin = OrderOrigin.EXTERNAL
-    st = _local(external)
+    other = _order("o1", venue_id="V7", status=OrderStatus.CANCELED)
+    other.origin = origin
+    st = _local(other)
     actions = rec.on_snapshot(
-        st, _origin(as_of=_passed_seconds(T0, 5), open_orders=[_venue_open("ext:V7", "V7")]), _passed_seconds(T0, 5)
+        st, _origin(as_of=_passed_seconds(T0, 5), open_orders=[_venue_open("o1", "V8")]), _passed_seconds(T0, 5)
+    )
+    assert actions == []
+
+
+def test_a_read_only_reconciler_never_cancels():
+    rec = _reconciler(read_only=True)
+    st = _local(_order("order1", venue_id=None, status=OrderStatus.REJECTED))
+    actions = rec.on_snapshot(
+        st, _origin(as_of=_passed_seconds(T0, 5), open_orders=[_venue_open("order1", "V9")]), _passed_seconds(T0, 5)
     )
     assert actions == []
 

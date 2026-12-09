@@ -109,6 +109,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         default_instrument_leverage: float | None = None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ):
         self._pm = pm
         self._pinned_leverage = {}
@@ -122,6 +123,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
             default_instrument_leverage=default_instrument_leverage,
             account_markets=account_markets,
             ignore_assets=ignore_assets,
+            read_only=read_only,
         )
         # Live passes pm=None and registers the ticks later — see set_processing_manager.
         if self._pm is not None:
@@ -150,6 +152,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
         default_instrument_leverage: float | None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ) -> None:
         # Shared field init for both the live and simulation managers, so the
         # subclass can't silently drift from the parent's field set.
@@ -205,6 +208,7 @@ class AccountManager(IAccountViewer, IAccountConfigurator):
                 position_confirm_wait=np.timedelta64(self._cfg.position_confirm_wait_ms, "ms"),
                 order_confirm_wait=np.timedelta64(self._cfg.order_confirm_wait_ms, "ms"),
                 order_confirm_max_retries=self._cfg.order_confirm_retries,
+                read_only=read_only,
             )
             for ex in managed
         }
@@ -863,6 +867,7 @@ class SimulatedAccountManager(AccountManager):
         default_instrument_leverage: float | None = None,
         account_markets: dict[str, Sequence[str]] | None = None,
         ignore_assets: dict[str, Sequence[str]] | None = None,
+        read_only: bool = False,
     ):
         super().__init__(
             connectors=connectors,
@@ -874,6 +879,7 @@ class SimulatedAccountManager(AccountManager):
             default_instrument_leverage=default_instrument_leverage,
             account_markets=account_markets,
             ignore_assets=ignore_assets,
+            read_only=read_only,
         )
 
     def set_processing_manager(self, pm: IProcessingManager) -> None:

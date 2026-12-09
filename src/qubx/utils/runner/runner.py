@@ -643,6 +643,7 @@ def create_strategy_context(
         default_instrument_leverage=config.live.default_instrument_leverage,
         account_markets=_account_markets,
         ignore_assets=_ignore_assets,
+        read_only=config.live.read_only,
     )
     # Paper seeds the configured initial capital per exchange (no venue to query); live seeds
     # nothing here — balances/positions come from the venue snapshot. Restored state (positions

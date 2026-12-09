@@ -378,6 +378,7 @@ class Reconciler:
     _position_confirm_wait: np.timedelta64  # - ConfirmPositionBySnapshot window
     _order_confirm_wait: np.timedelta64  # - AwaitOrderConfirm window
     _order_confirm_max_retries: int
+    _read_only: bool  # - never write to the venue (no RequestCancel)
     _tasks: dict[Hashable, Task]  # - opaque key -> task, one per key
     _last_snapshot: dict[str, np.datetime64]  # - per-exchange last snapshot time
     _last_full_snapshot: dict[str, np.datetime64]  # - per-exchange last FULL snapshot request time
@@ -393,8 +394,10 @@ class Reconciler:
         position_confirm_wait: str | np.timedelta64 = "2s",
         order_confirm_wait: str | np.timedelta64 = "5s",
         order_confirm_max_retries: int = 5,
+        read_only: bool = False,
     ):
         self._differ = differ
+        self._read_only = read_only
         self._snapshot_interval = _td(snapshot_interval)
         self._full_snapshot_interval = _td(full_snapshot_interval)
         self._missing_wait = _td(missing_wait)
@@ -770,11 +773,17 @@ class Reconciler:
             )
         return state.get_position(instrument)
 
-    @staticmethod
-    def _cancel_terminal_open(state: AccountState, local: Order, snap_order: Order) -> RequestCancel | None:
-        # - a framework order we gave up on (a reject or LOST the venue contradicts) must not keep
-        #   trading unseen; its fills still book as late deals. Never cancel an external order.
-        if local.origin is OrderOrigin.EXTERNAL:
+    def _cancel_terminal_open(self, state: AccountState, local: Order, snap_order: Order) -> RequestCancel | None:
+        # - an order this instance placed and gave up on (a reject or LOST the venue contradicts) must
+        #   not keep trading unseen; its fills still book as late deals. A recovered or external order
+        #   may be another instance's, and its terminal status a missed modify: never cancelled.
+        if local.origin is not OrderOrigin.FRAMEWORK:
+            return None
+        if self._read_only:
+            _log.warning(
+                f"[{state.exchange}] reconcile: <y>{local.client_order_id}</y> is {local.status.value} locally "
+                f"but open at the venue (vid={snap_order.venue_order_id}); read-only, not cancelling it"
+            )
             return None
         _log.warning(
             f"[{state.exchange}] reconcile: <y>{local.client_order_id}</y> is {local.status.value} locally "
