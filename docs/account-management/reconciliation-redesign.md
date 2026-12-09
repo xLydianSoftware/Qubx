@@ -182,8 +182,9 @@ cancel/update the venue refused, does not advance it (prod 2026-09-19: a refused
 3. For each **terminal** local order: matched in origin (still open there) & past grace →
    `TerminalOrderOpen`.
 4. Each origin order not held locally → `OriginalOrderMissing`, unless it matches a
-   `FRAMEWORK` order already evicted to history (by venue id, else cid): that one is
-   `TerminalOrderOpen` past grace and nothing inside it, never recovered.
+   `FRAMEWORK` order already evicted to history (by venue id on the same instrument, else
+   cid): that one is `TerminalOrderOpen` past grace and nothing inside it, never recovered.
+   The grace runs from the terminal verdict: a later fill does not move the order's clock.
 
 **"Present locally" spans terminal-retained orders, not just active ones.** A snapshot taken
 *before* a fill can still list a since-completed order as open and arrive *after* we

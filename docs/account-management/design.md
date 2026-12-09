@@ -203,7 +203,9 @@ Order **status** events drive the lifecycle; a **`DealEvent`** drives the ledger
   already **evicted** books too, as a `DealEvent` or embedded in a fill report (a *late
   deal*, logged as a warning, no status change): the venue can fill an order we held
   terminal, e.g. one rejected by a status probe while it was live. An event resolves an
-  evicted order by its cid or by its venue id. The deal's venue id is adopted onto the
+  evicted order by its cid, or by its venue id on the event's instrument. A fill on a
+  terminal order leaves its `last_update_time` at the verdict, so the Differ's grace for
+  `TerminalOrderOpen` runs from the verdict. The deal's venue id is adopted onto the
   evicted order, so `find_order_by_id(deal.order_id)` finds it (it searches evicted orders
   after every exchange's active ones).
 - Every booking path dedups on the per-instrument **booked-trade table**, which outlives
