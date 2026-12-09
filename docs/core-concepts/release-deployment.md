@@ -61,13 +61,10 @@ Result: a precise set of internal files and external top-level import names.
 
 ### Step 3: Build strategy wheel
 
-- Create a temporary directory
-- **Selectively copy** only the resolved internal files (not the entire source package)
-- Generate a `pyproject.toml` with only the scanned deps + the source project's build system
-- Copy `build.py` for Cython compilation
-- Run `uv build --wheel . --build-constraint <pins>` — produces a compiled `.whl` with `.so` files, no `.py` source.
-  `<pins>` holds the source `uv.lock`'s `name==version` pins, so Cython code compiles against the locked Qubx and numpy
-- Move the wheel to `release_dir/wheels/`
+- Run `uv build --wheel . --build-constraint <pins> --out-dir release_dir/wheels/` from the project root, with the
+  project's own build backend (hatchling, setuptools, ...)
+- `<pins>` holds the source `uv.lock`'s `name==version` registry pins, so Cython code compiles against the locked
+  Qubx and numpy
 
 ### Step 4: Detect external strategy packages and plugins
 
@@ -96,6 +93,7 @@ For each dependency that is required by the strategy:
 Each of these builds takes the same `uv.lock` pins as build constraints. A package whose build requires
 `qubx` and cimports its `.pxd` files is then compiled against the Qubx the strategy locks, not the newest
 one on PyPI, whose Cython extension types may differ in size and fail to import at the strategy's start.
+A build that fails, for example because its build requirements exclude a locked version, stops the release.
 
 All versions come from `uv.lock` — no reliance on the current environment's installed packages.
 
@@ -119,9 +117,9 @@ prerelease = "allow"
 ### Step 7: Generate lock + zip
 
 - `uv lock` in the release directory to produce `uv.lock`
-- Import check: if any wheel in `wheels/` ships extension modules, `uv sync --frozen` installs the release's
-  lock into a temporary venv and imports every extension module. A failure stops the release, naming the
-  package and the Qubx version it was checked with
+- Import check: if any wheel in `wheels/` that the release's lock installs ships extension modules,
+  `uv sync --frozen` installs the lock into a temporary venv and imports every one of those modules. A failure
+  stops the release, naming the package and the Qubx version it was checked with
 - Zip everything and clean up the temp directory
 
 ## Deploy Flow

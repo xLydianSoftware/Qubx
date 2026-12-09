@@ -428,7 +428,7 @@ class TestBundleSourceOverrides:
     @patch("qubx.cli.release._find_uv_git_checkout")
     @patch("subprocess.run")
     def test_git_source_build_failure_still_cleans_up_temp_copy(self, mock_run, mock_find_checkout, tmp_path):
-        """A failed build must not leak the temp copy."""
+        """A failed build stops the release and must not leak the temp copy."""
         import subprocess as subprocess_mod
 
         checkout_root = tmp_path / "cache" / "deadbeef"
@@ -440,16 +440,16 @@ class TestBundleSourceOverrides:
         release_dir = tmp_path / "release"
         release_dir.mkdir()
 
-        bundled = _bundle_source_overrides(
-            pyproject_data=self._make_pyproject(subdirectory=None),
-            pyproject_root=str(tmp_path),
-            release_dir=str(release_dir),
-            required_packages={"sample-pkg"},
-            lock_versions={"sample_pkg": "0.2.0"},
-            git_commits={"sample_pkg": "deadbeefcafebabe"},
-        )
+        with pytest.raises(RuntimeError, match="Failed to build wheel for sample-pkg:\nboom"):
+            _bundle_source_overrides(
+                pyproject_data=self._make_pyproject(subdirectory=None),
+                pyproject_root=str(tmp_path),
+                release_dir=str(release_dir),
+                required_packages={"sample-pkg"},
+                lock_versions={"sample_pkg": "0.2.0"},
+                git_commits={"sample_pkg": "deadbeefcafebabe"},
+            )
 
-        assert bundled == []
         kwargs = mock_run.call_args.kwargs
         build_tmp_root = self._build_tmp_root(kwargs["cwd"])
         assert not build_tmp_root.exists()
@@ -1105,6 +1105,33 @@ class TestBuildConstraints:
         )
         assert _uv_build_calls(mock_run)[0] == ["uv", "build", "--wheel", ".", "--out-dir", mock.ANY]
 
+    @pytest.mark.parametrize("source", [{"path": "kit"}, {"workspace": True}])
+    @patch("qubx.cli.release._version_exists_on_pypi", return_value=False)
+    @patch("subprocess.run")
+    def test_failed_dependency_build_stops_the_release(self, mock_run, _pypi, source: dict, tmp_path: Path):
+        import subprocess as subprocess_mod
+
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "ws"\nversion = "0"\n\n[tool.uv.workspace]\nmembers = ["kit", "stg"]\n'
+        )
+        for member in ("kit", "stg"):
+            (tmp_path / member).mkdir()
+            (tmp_path / member / "pyproject.toml").write_text(f'[project]\nname = "{member}"\nversion = "0.1.0"\n')
+        mock_run.side_effect = subprocess_mod.CalledProcessError(
+            1, "uv build", stderr="No solution found when resolving build dependencies"
+        )
+        root = tmp_path if "path" in source else tmp_path / "stg"
+
+        with pytest.raises(RuntimeError, match="Failed to build wheel for kit:\nNo solution found"):
+            _bundle_source_overrides(
+                pyproject_data={"tool": {"uv": {"sources": {"kit": source}}}},
+                pyproject_root=str(root),
+                release_dir=str(tmp_path / "release"),
+                required_packages={"kit"},
+                lock_versions={"kit": "0.1.0"},
+                build_constraints="/c/build-constraints.txt",
+            )
+
     def test_constraints_file_holds_the_pins_and_is_removed(self):
         with _lock_build_constraints(["numpy==2.4.4", "qubx==5.8.0"]) as path:
             assert path is not None
@@ -1213,18 +1240,48 @@ class TestCompiledImportCheck:
         )
         assert _compiled_modules(str(whl)) == ["kit.fast", "kit.metals.indicators.skew", "kit.stable", "toplevel"]
 
-    def _release_dir(self, tmp_path: Path, *wheels: tuple[str, tuple[str, ...]]) -> Path:
+    def _release_dir(self, tmp_path: Path, *wheels: tuple[str, tuple[str, ...]], locked: dict[str, str]) -> Path:
         release = tmp_path / "release"
         (release / "wheels").mkdir(parents=True)
         for name, entries in wheels:
             _wheel(release / "wheels" / name, *entries)
+        (release / "uv.lock").write_text(
+            "".join(
+                f'[[package]]\nname = "{n}"\nversion = "{v}"\nsource = {{ registry = "wheels" }}\n\n'
+                for n, v in locked.items()
+            )
+        )
         return release
 
     @patch("subprocess.run")
     def test_pure_python_wheels_need_no_check(self, mock_run, tmp_path: Path):
-        release = self._release_dir(tmp_path, ("stg-0.1.0-py3-none-any.whl", ("stg/__init__.py",)))
+        release = self._release_dir(
+            tmp_path, ("stg-0.1.0-py3-none-any.whl", ("stg/__init__.py",)), locked={"stg": "0.1.0"}
+        )
         _check_compiled_imports(str(release))
         assert not mock_run.called
+
+    @patch("subprocess.run")
+    def test_compiled_wheel_the_lock_does_not_install_is_not_checked(self, mock_run, tmp_path: Path):
+        release = self._release_dir(
+            tmp_path,
+            ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/fast.cpython-312-x86_64-linux-gnu.so",)),
+            ("Other.Kit-2.0.0-cp312-cp312-linux_x86_64.whl", ("other_kit/fast.cpython-312-x86_64-linux-gnu.so",)),
+            locked={"qubx": "5.8.0", "kit": "0.2.0"},
+        )
+        _check_compiled_imports(str(release))
+        assert not mock_run.called
+
+    @patch("subprocess.run")
+    def test_locked_wheel_is_matched_by_normalized_name(self, mock_run, tmp_path: Path):
+        release = self._release_dir(
+            tmp_path,
+            ("Other.Kit-2.0.0-cp312-cp312-linux_x86_64.whl", ("other_kit/fast.cpython-312-x86_64-linux-gnu.so",)),
+            locked={"other-kit": "2.0.0"},
+        )
+        mock_run.return_value = MagicMock(returncode=0, stdout="5.8.0\n", stderr="")
+        _check_compiled_imports(str(release))
+        assert mock_run.call_args_list[-1].args[0][-1] == "other_kit.fast"
 
     @patch("subprocess.run")
     def test_check_imports_every_compiled_module_in_the_release_environment(self, mock_run, tmp_path: Path):
@@ -1232,6 +1289,7 @@ class TestCompiledImportCheck:
             tmp_path,
             ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/a.cpython-312-x86_64-linux-gnu.so", "kit/b.abi3.so")),
             ("stg-0.1.0-py3-none-any.whl", ("stg/__init__.py",)),
+            locked={"kit": "0.1.0", "stg": "0.1.0"},
         )
         mock_run.return_value = MagicMock(returncode=0, stdout="5.8.0\n", stderr="")
 
@@ -1251,6 +1309,7 @@ class TestCompiledImportCheck:
         release = self._release_dir(
             tmp_path,
             ("quantkit-5.2.1-cp312-cp312-linux_x86_64.whl", ("quantkit/fast.cpython-312-x86_64-linux-gnu.so",)),
+            locked={"quantkit": "5.2.1", "qubx": "5.8.0"},
         )
         size_error = (
             "quantkit.fast: ValueError: qubx.core.series.Indexed size changed, may indicate binary incompatibility. "
@@ -1271,7 +1330,9 @@ class TestCompiledImportCheck:
     @patch("subprocess.run")
     def test_release_environment_that_does_not_install_fails(self, mock_run, tmp_path: Path):
         release = self._release_dir(
-            tmp_path, ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/a.cpython-312-x86_64-linux-gnu.so",))
+            tmp_path,
+            ("kit-0.1.0-cp312-cp312-linux_x86_64.whl", ("kit/a.cpython-312-x86_64-linux-gnu.so",)),
+            locked={"kit": "0.1.0"},
         )
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="no solution")
         with pytest.raises(RuntimeError, match="no solution"):

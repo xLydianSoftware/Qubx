@@ -953,15 +953,22 @@ def _check_compiled_imports(release_dir: str) -> None:
     """Import every extension module of the release's wheels in the environment its uv.lock installs.
 
     A wheel compiled against another Qubx (or numpy) than the locked one fails here, not at the bot's start.
+    Wheels the lock does not install (a bundled dependency the release's packages do not need) are not checked.
     """
     import subprocess
 
     wheels_dir = os.path.join(release_dir, "wheels")
+    locked = _parse_uv_lock(os.path.join(release_dir, "uv.lock"))
     compiled: dict[str, list[str]] = {}
     if os.path.isdir(wheels_dir):
         for whl in sorted(os.listdir(wheels_dir)):
-            if whl.endswith(".whl") and (modules := _compiled_modules(os.path.join(wheels_dir, whl))):
-                compiled[whl] = modules
+            if not whl.endswith(".whl") or not (modules := _compiled_modules(os.path.join(wheels_dir, whl))):
+                continue
+            name, version = whl.split("-")[:2]
+            if locked.get(re.sub(r"[-_.]+", "_", name).lower()) != version:
+                logger.info(f"  {whl}: not installed by the release's uv.lock, import not checked")
+                continue
+            compiled[whl] = modules
     if not compiled:
         return
 
@@ -1662,7 +1669,8 @@ def _bundle_source_overrides(
     - git source → build wheel from uv's cached checkout and bundle in wheels/
 
     Uses uv.lock as the single source of truth for package versions. Every build takes
-    `build_constraints` (the lock's pins), so it compiles against the strategy's Qubx.
+    `build_constraints` (the lock's pins), so it compiles against the strategy's Qubx; a build
+    that fails raises, since the release would miss a package it needs.
 
     Returns list of bundled package names (lowercase).
     """
@@ -1717,7 +1725,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
 
         elif "index" in source:
             if not pkg_ver:
@@ -1816,7 +1824,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}=={pkg_ver} from git")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
             finally:
                 shutil.rmtree(build_tmp_root, ignore_errors=True)
                 if cloned_locally and os.path.isdir(checkout_dir):
@@ -1867,7 +1875,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
 
     return bundled
 

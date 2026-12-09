@@ -1,11 +1,12 @@
 """
 A release builds a compiled dependency against the strategy's locked Qubx, and refuses a bundle that does not import.
 
-Real `uv build`, `uv lock` and `uv sync` against PyPI: a probe package cimports `qubx.core.series.Indexed`,
-whose size grew in Qubx 5.8.1, and the strategy locks Qubx 5.8.0.
+Real `uv build`, `uv lock` and `uv sync` against PyPI: a probe package, taken from a path or a git source,
+cimports `qubx.core.series.Indexed`, whose size grew in Qubx 5.8.1, and the strategy locks Qubx 5.8.0.
 """
 
 import shutil
+import subprocess
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
@@ -19,7 +20,7 @@ from qubx.utils.runner.configs import StrategyConfig
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(shutil.which("uv") is None or shutil.which("cc") is None, reason="needs uv and a C compiler"),
+    pytest.mark.skipif(not all(shutil.which(t) for t in ("uv", "cc", "git")), reason="needs uv, git and a C compiler"),
 ]
 
 LOCKED_QUBX = "5.8.0"
@@ -59,26 +60,26 @@ def length(Indexed series):
     return len(series.values)
 """
 
-_STRATEGY_PYPROJECT = f"""
+_STRATEGY_PYPROJECT = """
 [project]
 name = "probe-strategy"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["qubx=={LOCKED_QUBX}", "probe-kit"]
+dependencies = ["qubx=={qubx}", "probe-kit"]
 
 [tool.uv.sources]
-probe-kit = {{ path = "../probe-kit" }}
+probe-kit = {source}
 """
 
 # - only what the release reads from a lock: names, versions, sources
-_STRATEGY_LOCK = f"""
+_STRATEGY_LOCK = """
 version = 1
 requires-python = ">=3.12"
 
 [[package]]
 name = "probe-kit"
 version = "0.1.0"
-source = {{ directory = "../probe-kit" }}
+source = {source}
 
 [[package]]
 name = "probe-strategy"
@@ -87,13 +88,23 @@ source = {{ editable = "." }}
 
 [[package]]
 name = "qubx"
-version = "{LOCKED_QUBX}"
+version = "{qubx}"
 source = {{ registry = "https://pypi.org/simple" }}
 """
 
 
-@pytest.fixture
-def strategy(tmp_path: Path) -> Path:
+def _git_commit(repo: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "probe")
+    return git("rev-parse", "HEAD")
+
+
+@pytest.fixture(params=["path", "git"])
+def strategy(request, tmp_path: Path) -> Path:
     kit = tmp_path / "probe-kit"
     (kit / "src" / "probe_kit").mkdir(parents=True)
     (kit / "pyproject.toml").write_text(_PROBE_PYPROJECT)
@@ -101,10 +112,18 @@ def strategy(tmp_path: Path) -> Path:
     (kit / "src" / "probe_kit" / "__init__.py").write_text("")
     (kit / "src" / "probe_kit" / "series_probe.pyx").write_text(_PROBE_PYX)
 
+    if request.param == "git":
+        sha = _git_commit(kit)
+        source = f'{{ git = "{kit.as_uri()}", rev = "{sha}" }}'
+        locked_source = f'{{ git = "{kit.as_uri()}?rev={sha}#{sha}" }}'
+    else:
+        source = '{ path = "../probe-kit" }'
+        locked_source = '{ directory = "../probe-kit" }'
+
     stg = tmp_path / "probe-strategy"
     stg.mkdir()
-    (stg / "pyproject.toml").write_text(_STRATEGY_PYPROJECT)
-    (stg / "uv.lock").write_text(_STRATEGY_LOCK)
+    (stg / "pyproject.toml").write_text(_STRATEGY_PYPROJECT.format(qubx=LOCKED_QUBX, source=source))
+    (stg / "uv.lock").write_text(_STRATEGY_LOCK.format(qubx=LOCKED_QUBX, source=locked_source))
     (stg / "config.yml").write_text("strategy: probe_kit.ProbeStrategy\n")
     return stg
 
