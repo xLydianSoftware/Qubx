@@ -22,6 +22,7 @@ from qubx.core.events import (
     AccountSnapshot,
     AccountSnapshotEvent,
     DealEvent,
+    OrderAcceptedEvent,
     OrderCanceledEvent,
     OrderFilledEvent,
     OrderRejectedEvent,
@@ -78,7 +79,7 @@ def _order(cid: str, instrument: Instrument = BTC, status: OrderStatus = OrderSt
     )
 
 
-def _deal(cid: str, vid: str, at: np.datetime64, *, instrument: Instrument = BTC, historical: bool = False):
+def _deal(cid: str | None, vid: str, at: np.datetime64, *, instrument: Instrument = BTC, historical: bool = False):
     deal = Deal(trade_id=f"{vid}-1", order_id=vid, time=at, amount=0.5, price=100.0, aggressive=False)
     return DealEvent(instrument=instrument, client_order_id=cid, venue_order_id=vid, deal=deal, historical=historical)
 
@@ -169,6 +170,28 @@ def test_a_snapshot_listing_a_rejected_order_open_cancels_it_and_its_fill_still_
     pm.process_event(_deal("c1", "V1", clock.at(40)))
     pm._strategy.on_execution.assert_called_once()
     assert am.get_position(BTC).quantity == 0.5
+
+
+def _evict(am: AccountManager, clock: _Clock) -> None:
+    clock.at(31)
+    am.get_state(EX).prune_terminal_orders(clock.t, np.timedelta64(30, "s"))
+
+
+def test_a_recovered_deal_by_venue_id_alone_is_attributed_to_the_evicted_order():
+    # Recovered deals on some venues carry only the venue order id.
+    am, pm, clock, _ = _setup()
+    am.add_order(_order("c1"))
+    pm.process_event(OrderAcceptedEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", accepted_at=T0))
+    pm.process_event(OrderCanceledEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1"))
+    _evict(am, clock)
+
+    pm.process_event(_deal(None, "V1", clock.at(35), historical=True))
+
+    pm._strategy.on_execution.assert_called_once()
+    assert am.get_position(BTC).quantity == 0.5
+    found = am.find_order_by_id("V1")
+    assert found is not None and found.client_order_id == "c1" and found.origin is OrderOrigin.FRAMEWORK
+    assert am.get_state(EX).get_orders() == {}  # no external order made up for it
 
 
 def test_a_recovered_deal_and_the_live_fill_report_of_the_same_trade_reach_the_strategy_once():

@@ -114,12 +114,14 @@ class ApplyResult:
 
 
 def _resolve(state: AccountState, event: OrderEvent) -> Order | None:
-    # Known by cid (active or terminal-history) or by the venue id it was assigned.
+    # Known by cid or by the venue id it was assigned, active or terminal-history.
     if (order := state.get_order(event.client_order_id)) is not None:
         return order
 
     if event.venue_order_id is not None:
-        return state.get_order_by_venue_id(event.venue_order_id)
+        return state.get_order_by_venue_id(event.venue_order_id) or state.get_evicted_order_by_venue_id(
+            event.venue_order_id
+        )
 
     return None
 
@@ -413,7 +415,11 @@ def _reconcile_fill_gap(state: AccountState, order: Order, event: OrderFilledEve
 
 def _handle_fill(state: AccountState, event: OrderFilledEvent, now: np.datetime64) -> ApplyResult:
     order = _resolve_or_materialize(state, event, now)
-    if order is None or order.status.is_terminal:
+    if order is None:
+        return ApplyResult()
+    if not state.has_active_order(order.client_order_id):
+        return _book_late_fill(state, order, event.fill, event, now)
+    if order.status.is_terminal:
         return ApplyResult()
     if event.venue_order_id is not None:
         state.set_venue_id(order.client_order_id, event.venue_order_id)
@@ -440,7 +446,11 @@ def _handle_fill(state: AccountState, event: OrderFilledEvent, now: np.datetime6
 
 def _handle_partial_fill(state: AccountState, event: OrderPartiallyFilledEvent, now: np.datetime64) -> ApplyResult:
     order = _resolve_or_materialize(state, event, now)
-    if order is None or order.status.is_terminal:
+    if order is None:
+        return ApplyResult()
+    if not state.has_active_order(order.client_order_id):
+        return _book_late_fill(state, order, event.fill, event, now)
+    if order.status.is_terminal:
         return ApplyResult()
     if event.venue_order_id is not None:
         state.set_venue_id(order.client_order_id, event.venue_order_id)
@@ -486,14 +496,14 @@ def _handle_deal(state: AccountState, event: DealEvent, now: np.datetime64) -> A
     # TERMINAL — the order already completed; an ACCEPTED phantom would be chased as missing.
     materialize_status = OrderStatus.FILLED if event.historical else OrderStatus.ACCEPTED
     if event.instrument is not None and state.is_trade_booked(event.instrument, event.deal.trade_id):
-        # - already booked under an order since evicted: a re-fetch addressed by venue id alone
-        #   would not resolve and would book again under a materialized external order
+        # - already booked under an order since evicted: a re-fetch addressed by venue id alone may
+        #   not resolve (rejected before its ack: no venue id) and would book again as external
         return ApplyResult()
     order = _resolve_or_materialize(state, event, now, materialize_status=materialize_status)
     if order is None:
         return ApplyResult()
     if not state.has_active_order(order.client_order_id):
-        return _book_late_deal(state, order, event, now)
+        return _book_late_fill(state, order, event.deal, event, now)
     # - a terminal order still INSIDE the grace window falls through: the split-stream FILLED
     #   status (fill=None) can beat the final trade; the trade-id dedup keeps a seen one a no-op
     if event.venue_order_id is not None:
@@ -504,13 +514,17 @@ def _handle_deal(state: AccountState, event: DealEvent, now: np.datetime64) -> A
     return ApplyResult(deal=deal, position=_book_unless_reconciled(state, order.instrument, deal, now))
 
 
-def _book_late_deal(state: AccountState, order: Order, event: DealEvent, now: np.datetime64) -> ApplyResult:
+def _book_late_fill(
+    state: AccountState, order: Order, deal: Deal | None, event: OrderEvent, now: np.datetime64
+) -> ApplyResult:
     # - the order was evicted terminal (a verdict the venue contradicted, e.g. a reject for an order
-    #   that was live): its fill is still real. The booked-trade table outlives eviction, so a
-    #   re-delivered trade stays a no-op; the watermark keeps a snapshot-covered one off the size.
-    deal = event.deal
-    if order.instrument is None or not state.apply_late_fill(
-        order, deal, event.venue_order_id, now, update_time=event.last_update_time
+    #   that was live): its fill, as a deal or embedded in a fill report, is still real. The
+    #   booked-trade table outlives eviction, so a re-delivered trade stays a no-op; the watermark
+    #   keeps a snapshot-covered one off the size. No status change.
+    if (
+        deal is None
+        or order.instrument is None
+        or not state.apply_late_fill(order, deal, event.venue_order_id, now, update_time=event.last_update_time)
     ):
         return ApplyResult()
     logger.warning(

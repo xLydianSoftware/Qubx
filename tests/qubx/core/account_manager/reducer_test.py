@@ -1141,6 +1141,48 @@ def test_late_deal_after_a_snapshot_correction_moves_the_position_by_zero():
     assert _present(state.get_position(BTC)).quantity == 0.5  # not booked twice
 
 
+def _canceled_then_evicted(state: AccountState) -> Order:
+    # - acked as V1, then canceled; a fill that raced the cancel arrives after eviction
+    order = _order(state, cid="c1", status=OrderStatus.SUBMITTED)
+    apply(state, OrderAcceptedEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1", accepted_at=T0), T0)
+    apply(state, OrderCanceledEvent(instrument=BTC, client_order_id="c1", venue_order_id="V1"), _REJECTED_AT)
+    state.prune_terminal_orders(_EVICTED_AT, np.timedelta64(30, "s"))
+    assert not state.has_active_order("c1")
+    return order
+
+
+def test_a_recovered_deal_by_venue_id_alone_books_on_the_evicted_order():
+    state = _state()
+    order = _canceled_then_evicted(state)
+    deal = _late_deal().deal
+
+    r = apply(
+        state,
+        DealEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", deal=deal, historical=True),
+        _LATE_AT,
+    )
+
+    assert _present(r.deal).trade_id == "t1"
+    assert _present(r.position).quantity == 0.5
+    assert order.filled_quantity == 0.5 and order.status is OrderStatus.CANCELED
+    assert state.get_order("ext:V1") is None
+
+
+def test_an_embedded_fill_by_venue_id_alone_books_on_the_evicted_order_once():
+    state = _state()
+    order = _canceled_then_evicted(state)
+    fill = OrderPartiallyFilledEvent(instrument=BTC, client_order_id=None, venue_order_id="V1", fill=_late_deal().deal)
+
+    r = apply(state, fill, _LATE_AT)
+
+    assert _present(r.deal).trade_id == "t1"
+    assert r.order is None  # no status change on a terminal order
+    assert order.filled_quantity == 0.5 and order.status is OrderStatus.CANCELED
+    assert state.get_order("ext:V1") is None
+    assert apply(state, fill, _LATE_AT).is_empty()
+    assert _present(state.get_position(BTC)).quantity == 0.5
+
+
 def test_a_trade_booked_under_another_order_is_not_booked_again_by_its_fill_report():
     # - a recovered deal carrying only a venue id we did not know yet (late ack) books under a
     #   materialized external order; the live fill report then carries the same trade under our cid
