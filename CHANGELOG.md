@@ -10,7 +10,11 @@ All notable changes to Qubx will be documented in this file.
 
 ### Performance
 
+- **data:** An Iceberg lake storage loads different tables at the same time; a table is still loaded and decoded once. Six families read at once from a cold storage, 18 table loads over a catalog answering each in 0.5 s, take 1.65 s instead of 9.07 s.
+
 - **core:** Series and indicator updates run in C where they went through Python: numpy calls on single numbers, adding and updating items, `Indicator.update`, the series indicators keep inside, and building bars in `OHLCV.update` / `update_by_bar`. Outputs are bitwise the same as before. All 31 indicators fed 50,000 one-minute bars take 6.38 s instead of 17.80 s whole bar by whole bar, and 19.31 s instead of 70.52 s fed four updates per bar. **`series.pxd` and `indicators.pxd` changed: Cython code that cimports them, such as quantkit's indicators, must be rebuilt against this version.** Built against an earlier one, it crashes.
+
+- **data:** QuestDB reads filter a named symbol list in SQL whatever its length and stream their rows in chunks of 50,000, converting each chunk to Arrow as it arrives, so a read never holds its result as Python rows. **`min_symbols_for_all_data_request` now defaults to `None`**: set it to keep reading every symbol of the table, and dropping the others, once a read names that many. Each symbol's record batch has the same columns, Arrow types and values as before. On a local QuestDB, 50 of 600 symbols over 14 days of 1m bars take 3.7 s and 0.6 GB peak RSS instead of 45 s and 11 GB, and all 600 (12.1M rows) take 39 s and 2.7 GB instead of 68 s and 12.0 GB. **Needs `psycopg>=3.2.3`**: chunked streaming needs libpq 17, which the Linux and macOS `psycopg-binary` wheels bundle; with an older libpq (the Windows wheels bundle 16) rows stream one at a time, about 10% slower than before on large reads.
 
 ### Bug Fixes
 
