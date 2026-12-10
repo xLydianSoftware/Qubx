@@ -133,11 +133,6 @@ class TestInstrumentMapperTime:
         )  # fmt: skip
         assert (i.listed_at, i.delisted_at, i.expiry) == (None, None, None)
 
-    def test_a_cache_file_keeps_the_refs(self):
-        i = _InstrumentMapper.from_listing(_with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS), "2026-12-10")
-        restored = _InstrumentMapper.from_dict(json.loads(json.dumps(i, cls=_InstrumentEncoder)))
-        assert restored.refs == {"coingecko": "new-coin", "coingecko_rwa": "some-rwa"}
-
 
 class TestListingToInstrument:
     def test_maps_static_and_current_version_fields(self):
@@ -229,9 +224,15 @@ class TestListingToInstrument:
         assert _InstrumentMapper.from_listing(raw, "2025-12-31").refs == {}
 
     def test_a_ref_is_valid_from_its_start_up_to_its_end(self):
-        raw = _with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS)
-        assert _InstrumentMapper.from_listing(raw, "2026-06-01").refs["coingecko"] == "new-coin"
-        assert _InstrumentMapper.from_listing(raw, "2026-01-01").refs["coingecko"] == "old-coin"
+        raw = _with_refs(_listing("BINANCE.UM", "BTCUSDT"), [REFS[0]])
+        assert _InstrumentMapper.from_listing(raw, "2026-01-01").refs == {"coingecko": "old-coin"}
+        assert _InstrumentMapper.from_listing(raw, "2026-05-31T23:59:59").refs == {"coingecko": "old-coin"}
+        assert _InstrumentMapper.from_listing(raw, "2026-06-01").refs == {}
+
+    def test_a_cache_file_keeps_the_refs(self):
+        i = _InstrumentMapper.from_listing(_with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS), "2026-12-10")
+        restored = _InstrumentMapper.from_dict(json.loads(json.dumps(i, cls=_InstrumentEncoder)))
+        assert restored.refs == {"coingecko": "new-coin", "coingecko_rwa": "some-rwa"}
 
     def test_equality_and_hash_ignore_the_refs(self):
         raw = _listing("BINANCE.UM", "BTCUSDT")
