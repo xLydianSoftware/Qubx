@@ -6,8 +6,11 @@ import re
 import shutil
 import tempfile
 import urllib.request
+import zipfile
 from base64 import b64encode
 from collections import namedtuple
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -887,6 +890,121 @@ def _lock_constraint_dependencies(uv_lock_path: str) -> list[str]:
     )
 
 
+@contextmanager
+def _lock_build_constraints(pins: list[str]) -> Iterator[str | None]:
+    """Path of a build-constraints file holding the lock's pins, None when there are no pins.
+
+    Every `uv build` of the release takes it, so a compiled package is built against the
+    strategy's own Qubx and numpy rather than the newest ones on the index.
+    """
+    if not pins:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="qubx-release-constraints-") as tmp:
+        path = os.path.join(tmp, "build-constraints.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(pins) + "\n")
+        yield path
+
+
+def _uv_build_wheel_cmd(wheels_dir: str, build_constraints: str | None) -> list[str]:
+    cmd = ["uv", "build", "--wheel", ".", "--out-dir", wheels_dir]
+    if build_constraints:
+        cmd += ["--build-constraint", build_constraints]
+    return cmd
+
+
+_IMPORT_CHECK_SCRIPT = """
+import importlib, importlib.metadata, sys
+try:
+    print(importlib.metadata.version("qubx"))
+except importlib.metadata.PackageNotFoundError:
+    print("(not installed)")
+failed = False
+for name in sys.argv[1:]:
+    try:
+        importlib.import_module(name)
+    except Exception as e:
+        failed = True
+        print(f"{name}: {type(e).__name__}: {e}", file=sys.stderr)
+sys.exit(1 if failed else 0)
+"""
+
+
+def _compiled_modules(wheel_path: str) -> list[str]:
+    """Import names of the extension modules a wheel ships (vendored `.libs` shared objects excluded)."""
+    modules: list[str] = []
+    with zipfile.ZipFile(wheel_path) as whl:
+        for entry in whl.namelist():
+            if not entry.endswith((".so", ".pyd")):
+                continue
+            parts = entry.split("/")
+            if parts[0].endswith(".data"):
+                if len(parts) < 3 or parts[1] not in ("purelib", "platlib"):
+                    continue
+                parts = parts[2:]
+            parts[-1] = parts[-1].split(".", 1)[0]
+            if all(p.isidentifier() for p in parts):
+                modules.append(".".join(parts))
+    return sorted(modules)
+
+
+def _check_compiled_imports(release_dir: str) -> None:
+    """Import every extension module of the release's wheels in the environment its uv.lock installs.
+
+    A wheel compiled against another Qubx (or numpy) than the locked one fails here, not at the bot's start.
+    Wheels the lock does not install (a bundled dependency the release's packages do not need) are not checked.
+    """
+    import subprocess
+
+    wheels_dir = os.path.join(release_dir, "wheels")
+    locked = _parse_uv_lock(os.path.join(release_dir, "uv.lock"))
+    compiled: dict[str, list[str]] = {}
+    if os.path.isdir(wheels_dir):
+        for whl in sorted(os.listdir(wheels_dir)):
+            if not whl.endswith(".whl") or not (modules := _compiled_modules(os.path.join(wheels_dir, whl))):
+                continue
+            name, version = whl.split("-")[:2]
+            if locked.get(re.sub(r"[-_.]+", "_", name).lower()) != version:
+                logger.info(f"  {whl}: not installed by the release's uv.lock, import not checked")
+                continue
+            compiled[whl] = modules
+    if not compiled:
+        return
+
+    logger.info(f"Checking that {len(compiled)} compiled wheel(s) import with the release's locked versions...")
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    failures: list[str] = []
+    qubx_version = "(unknown)"
+    with tempfile.TemporaryDirectory(prefix="qubx-release-check-") as tmp:
+        venv = os.path.join(tmp, "venv")
+        env["UV_PROJECT_ENVIRONMENT"] = venv
+        sync = subprocess.run(["uv", "sync", "--frozen"], cwd=release_dir, env=env, capture_output=True, text=True)
+        if sync.returncode != 0:
+            raise RuntimeError(f"Could not install the release environment for the import check:\n{sync.stderr}")
+
+        python = os.path.join(venv, "Scripts" if os.name == "nt" else "bin", "python")
+        for whl, modules in compiled.items():
+            res = subprocess.run(
+                [python, "-I", "-c", _IMPORT_CHECK_SCRIPT, *modules], cwd=tmp, capture_output=True, text=True
+            )
+            if lines := res.stdout.splitlines():
+                qubx_version = lines[0].strip()
+            if res.returncode != 0:
+                name, version = whl.split("-")[:2]
+                detail = res.stderr.strip() or f"exit code {res.returncode}"
+                failures.append(f"  {name} {version}:\n" + "\n".join(f"    {line}" for line in detail.splitlines()))
+            else:
+                logger.info(f"  {whl}: {len(modules)} compiled module(s) import")
+
+    if failures:
+        raise RuntimeError(
+            f"Bundled package(s) do not import with qubx {qubx_version}, the version the release installs:\n"
+            + "\n".join(failures)
+        )
+
+
 def _find_uv_git_checkout(commit_sha: str) -> str | None:
     """
     Find the uv git cache checkout directory for a given commit SHA.
@@ -921,6 +1039,7 @@ def _find_uv_git_checkout(commit_sha: str) -> str | None:
 def _build_strategy_wheel(
     pyproject_root: str,
     release_dir: str,
+    build_constraints: str | None = None,
 ) -> str | None:
     """
     Build a compiled wheel from the project's source tree.
@@ -933,6 +1052,7 @@ def _build_strategy_wheel(
     Args:
         pyproject_root: Root directory of the source project
         release_dir: Release output directory
+        build_constraints: build-constraints file with the strategy's lock pins
 
     Returns:
         Wheel filename (e.g. "my_strategy-0.3.0-cp312-linux_x86_64.whl") or None on failure
@@ -945,7 +1065,7 @@ def _build_strategy_wheel(
     logger.info("Building strategy wheel...")
     try:
         result = subprocess.run(
-            ["uv", "build", "--wheel", ".", "--out-dir", wheels_dir],
+            _uv_build_wheel_cmd(wheels_dir, build_constraints),
             cwd=pyproject_root,
             check=True,
             capture_output=True,
@@ -1090,7 +1210,10 @@ def create_released_pack(
     3. Detect external strategy package deps
     4. Bundle private/local dependency wheels
     5. Generate minimal release pyproject.toml
-    6. Generate uv.lock + create zip
+    6. Generate uv.lock, import every compiled wheel in its environment, create zip
+
+    Every `uv build` takes the source uv.lock's pins as build constraints; with no pins
+    (missing lock) builds are unconstrained and the import check is skipped.
 
     Args:
         stg_info: Strategy information
@@ -1128,65 +1251,71 @@ def create_released_pack(
     # If missing, generate it first.
     uv_lock_path = _resolve_source_lockfile(pyproject_root)
     lock_versions = _parse_uv_lock(uv_lock_path)
+    constraint_dependencies = _lock_constraint_dependencies(uv_lock_path)
+    logger.info(
+        f"Constraining builds and wrapper resolution to {len(constraint_dependencies)} pin(s) from source uv.lock"
+    )
 
-    # --- Step 1: Build strategy wheel (if custom code) ---
-    strategy_wheel_name: str | None = None
-    if has_strategy_code:
-        strategy_wheel_name = _build_strategy_wheel(pyproject_root, release_dir)
-        if not strategy_wheel_name:
-            raise RuntimeError("Failed to build strategy wheel")
+    with _lock_build_constraints(constraint_dependencies) as build_constraints:
+        # --- Step 1: Build strategy wheel (if custom code) ---
+        strategy_wheel_name: str | None = None
+        if has_strategy_code:
+            strategy_wheel_name = _build_strategy_wheel(pyproject_root, release_dir, build_constraints)
+            if not strategy_wheel_name:
+                raise RuntimeError("Failed to build strategy wheel")
 
-    # --- Step 2: Detect plugin deps ---
-    plugin_deps: list[str] = []
-    if stg_info.config:
-        plugin_deps = _get_plugin_deps(stg_info.config, pyproject_data, lock_versions)
-        if plugin_deps:
-            logger.info(f"Plugin dependencies from config: {plugin_deps}")
+        # --- Step 2: Detect plugin deps ---
+        plugin_deps: list[str] = []
+        if stg_info.config:
+            plugin_deps = _get_plugin_deps(stg_info.config, pyproject_data, lock_versions)
+            if plugin_deps:
+                logger.info(f"Plugin dependencies from config: {plugin_deps}")
 
-    # --- Step 3: Detect external strategy package deps ---
-    # Always check for external strategy packages (e.g. quantkit.universe.basics.TopNUniverse)
-    # These need to be included as dependencies whether or not there's also local strategy code.
-    current_package = get_project_package_name(pyproject_root)
-    ext_pkgs = extract_external_dependencies(stg_info.config, current_package)
-    external_deps: list[str] | None = None
-    if ext_pkgs:
-        external_deps = []
-        for pkg in ext_pkgs:
-            pkg_norm = pkg.lower().replace("-", "_")
-            ver = lock_versions.get(pkg_norm)
-            if ver:
-                external_deps.append(f"{pkg}=={ver}")
-            else:
-                logger.warning(f"  {pkg} not found in uv.lock, using unversioned spec")
-                external_deps.append(pkg)
-        logger.info(f"External strategy packages: {external_deps}")
+        # --- Step 3: Detect external strategy package deps ---
+        # Always check for external strategy packages (e.g. quantkit.universe.basics.TopNUniverse)
+        # These need to be included as dependencies whether or not there's also local strategy code.
+        current_package = get_project_package_name(pyproject_root)
+        ext_pkgs = extract_external_dependencies(stg_info.config, current_package)
+        external_deps: list[str] | None = None
+        if ext_pkgs:
+            external_deps = []
+            for pkg in ext_pkgs:
+                pkg_norm = pkg.lower().replace("-", "_")
+                ver = lock_versions.get(pkg_norm)
+                if ver:
+                    external_deps.append(f"{pkg}=={ver}")
+                else:
+                    logger.warning(f"  {pkg} not found in uv.lock, using unversioned spec")
+                    external_deps.append(pkg)
+            logger.info(f"External strategy packages: {external_deps}")
 
-    # --- Step 4: Bundle private/local dependency wheels ---
-    # Build required_packages from ALL project dependencies (the wheel carries its own deps)
-    all_project_deps = list(pyproject_data.get("project", {}).get("dependencies", []))
-    required_packages: set[str] = set()
-    for dep in all_project_deps:
-        name = dep.split(">=")[0].split("==")[0].split("<")[0].split("[")[0].strip().lower()
-        required_packages.add(name)
-    for pdep in plugin_deps:
-        name = pdep.split(">=")[0].split("==")[0].split("<")[0].split("[")[0].strip().lower()
-        required_packages.add(name)
+        # --- Step 4: Bundle private/local dependency wheels ---
+        # Build required_packages from ALL project dependencies (the wheel carries its own deps)
+        all_project_deps = list(pyproject_data.get("project", {}).get("dependencies", []))
+        required_packages: set[str] = set()
+        for dep in all_project_deps:
+            name = dep.split(">=")[0].split("==")[0].split("<")[0].split("[")[0].strip().lower()
+            required_packages.add(name)
+        for pdep in plugin_deps:
+            name = pdep.split(">=")[0].split("==")[0].split("<")[0].split("[")[0].strip().lower()
+            required_packages.add(name)
 
-    git_commits = _parse_uv_lock_git_commits(uv_lock_path)
+        git_commits = _parse_uv_lock_git_commits(uv_lock_path)
 
-    bundled_packages: list[str] = []
-    if required_packages:
-        logger.info("Resolving private/local source dependencies...")
-        bundled_packages = _bundle_source_overrides(
-            pyproject_data,
-            pyproject_root,
-            release_dir,
-            required_packages,
-            lock_versions,
-            git_commits,
-        )
-        if bundled_packages:
-            logger.info(f"Bundled {len(bundled_packages)} package(s): {', '.join(bundled_packages)}")
+        bundled_packages: list[str] = []
+        if required_packages:
+            logger.info("Resolving private/local source dependencies...")
+            bundled_packages = _bundle_source_overrides(
+                pyproject_data,
+                pyproject_root,
+                release_dir,
+                required_packages,
+                lock_versions,
+                git_commits,
+                build_constraints,
+            )
+            if bundled_packages:
+                logger.info(f"Bundled {len(bundled_packages)} package(s): {', '.join(bundled_packages)}")
 
     # Log all wheels included in the release
     wheels_dir = os.path.join(release_dir, "wheels")
@@ -1196,9 +1325,6 @@ def create_released_pack(
             logger.info(f"Wheels included in release ({len(wheel_files)}):")
             for whl in sorted(wheel_files):
                 logger.info(f"  {whl}")
-
-    constraint_dependencies = _lock_constraint_dependencies(uv_lock_path)
-    logger.info(f"Constraining wrapper resolution to {len(constraint_dependencies)} pin(s) from source uv.lock")
 
     _generate_release_pyproject(
         release_dir=release_dir,
@@ -1214,8 +1340,10 @@ def create_released_pack(
     _save_strategy_config(config_file, release_dir)
     _create_metadata(stg_name, git_info, release_dir)
 
-    # --- Step 6: Generate lock file + zip ---
+    # --- Step 6: Generate lock file, check compiled wheels import, zip ---
     _generate_lock_file(release_dir)
+    if constraint_dependencies:
+        _check_compiled_imports(release_dir)
     _strip_private_index_config(release_dir)
     _create_zip_archive(output_dir, release_dir, git_info.tag)
 
@@ -1531,6 +1659,7 @@ def _bundle_source_overrides(
     required_packages: set[str],
     lock_versions: dict[str, str],
     git_commits: dict[str, str] | None = None,
+    build_constraints: str | None = None,
 ) -> list[str]:
     """
     For each [tool.uv.sources] entry that is required by this release:
@@ -1539,7 +1668,9 @@ def _bundle_source_overrides(
     - index source (private registry) → download wheel from that index and bundle in wheels/
     - git source → build wheel from uv's cached checkout and bundle in wheels/
 
-    Uses uv.lock as the single source of truth for package versions.
+    Uses uv.lock as the single source of truth for package versions. Every build takes
+    `build_constraints` (the lock's pins), so it compiles against the strategy's Qubx; a build
+    that fails raises, since the release would miss a package it needs.
 
     Returns list of bundled package names (lowercase).
     """
@@ -1579,7 +1710,7 @@ def _bundle_source_overrides(
             os.makedirs(wheels_dir, exist_ok=True)
             try:
                 subprocess.run(
-                    ["uv", "build", "--wheel", ".", "--out-dir", wheels_dir],
+                    _uv_build_wheel_cmd(wheels_dir, build_constraints),
                     cwd=local_path,
                     check=True,
                     capture_output=True,
@@ -1594,7 +1725,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
 
         elif "index" in source:
             if not pkg_ver:
@@ -1677,7 +1808,7 @@ def _bundle_source_overrides(
                 copy_build_cwd = os.path.join(build_copy, subdir) if subdir else build_copy
 
                 result = subprocess.run(
-                    ["uv", "build", "--wheel", ".", "--out-dir", wheels_dir],
+                    _uv_build_wheel_cmd(wheels_dir, build_constraints),
                     cwd=copy_build_cwd,
                     check=True,
                     capture_output=True,
@@ -1693,7 +1824,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}=={pkg_ver} from git")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
             finally:
                 shutil.rmtree(build_tmp_root, ignore_errors=True)
                 if cloned_locally and os.path.isdir(checkout_dir):
@@ -1728,7 +1859,7 @@ def _bundle_source_overrides(
             os.makedirs(wheels_dir, exist_ok=True)
             try:
                 result = subprocess.run(
-                    ["uv", "build", "--wheel", ".", "--out-dir", wheels_dir],
+                    _uv_build_wheel_cmd(wheels_dir, build_constraints),
                     cwd=member_path,
                     check=True,
                     capture_output=True,
@@ -1744,7 +1875,7 @@ def _bundle_source_overrides(
                 bundled.append(pkg_name.lower())
                 logger.info(f"  Bundled {pkg_name}")
             except subprocess.CalledProcessError as e:
-                logger.opt(colors=False).warning(f"  Failed to build wheel for {pkg_name}: {e.stderr or e}")
+                raise RuntimeError(f"Failed to build wheel for {pkg_name}:\n{e.stderr or e}") from e
 
     return bundled
 
