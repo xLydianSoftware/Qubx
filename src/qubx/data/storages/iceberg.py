@@ -1853,6 +1853,8 @@ class IcebergLakeStorage(IStorage):
         self._names: dict[str, list[tuple[str, ...]]] = {}
         self._tables: dict[str, list[LakeTable]] = {}
         self._decoded: dict[tuple[str, ...], LakeTable | None] = {}
+        # - one lock per table held across its load; `_table_lock` guards this and `_decoded` only
+        self._loading: dict[tuple[str, ...], threading.Lock] = {}
         self._lock = threading.Lock()
         self._table_lock = threading.Lock()
         _FORK_AWARE.add(self)
@@ -1860,6 +1862,7 @@ class IcebergLakeStorage(IStorage):
     def _after_fork(self) -> None:
         self._lock = threading.Lock()
         self._table_lock = threading.Lock()
+        self._loading = {}
 
     def _lake_namespaces(self) -> dict[tuple[str, str], str]:
         """(EXCHANGE, MARKET) -> namespace, from namespace names alone."""
@@ -1949,12 +1952,20 @@ class IcebergLakeStorage(IStorage):
 
     def _load_table(self, identifier: tuple[str, ...]) -> LakeTable | None:
         """One table's decoded properties, decoded once for the life of the storage; the load is the one its
-        readers read with. The lock is held across the load: a lazy read needs one or two tables."""
+        readers read with. Loads of different tables run at once; a second thread asking for a table in load waits
+        for it."""
         with self._table_lock:
-            if identifier not in self._decoded:
-                properties = self._files.table(identifier).properties
-                self._decoded[identifier] = decode_table(identifier, properties, prefix=self._namespace_prefix)
-            return self._decoded[identifier]
+            if identifier in self._decoded:
+                return self._decoded[identifier]
+            loading = self._loading.setdefault(identifier, threading.Lock())
+        with loading:
+            with self._table_lock:
+                if identifier in self._decoded:
+                    return self._decoded[identifier]
+            properties = self._files.table(identifier).properties
+            decoded = decode_table(identifier, properties, prefix=self._namespace_prefix)
+            with self._table_lock:
+                return self._decoded.setdefault(identifier, decoded)
 
     def _tables_for(self, exchange: str, market: str) -> list[LakeTable]:
         namespace = self._namespace_of(exchange, market)

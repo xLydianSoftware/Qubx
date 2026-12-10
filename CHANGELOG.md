@@ -10,6 +10,8 @@ All notable changes to Qubx will be documented in this file.
 
 ### Performance
 
+- **data:** An Iceberg lake storage loads different tables at the same time; a table is still loaded and decoded once. Six families read at once from a cold storage, 18 table loads over a catalog answering each in 0.5 s, take 1.65 s instead of 9.07 s.
+
 - **core:** Series and indicator updates run in C where they went through Python: numpy calls on single numbers, adding and updating items, `Indicator.update`, the series indicators keep inside, and building bars in `OHLCV.update` / `update_by_bar`. Outputs are bitwise the same as before. All 31 indicators fed 50,000 one-minute bars take 6.38 s instead of 17.80 s whole bar by whole bar, and 19.31 s instead of 70.52 s fed four updates per bar. **`series.pxd` and `indicators.pxd` changed: Cython code that cimports them, such as quantkit's indicators, must be rebuilt against this version.** Built against an earlier one, it crashes.
 
 ### Bug Fixes
