@@ -2,7 +2,8 @@
 
 Install with `qubx[iceberg]`. Read-only: the lake is written elsewhere.
 
-A lake table is `<venue>_<market>.<name>`, where the name is either a canonical
+A lake table is `<venue>_<market>.<name>` (a provider's own namespace, such as
+`coingecko`, has no market part), where the name is either a canonical
 raw data type or `<kernel>_<interval>`; provider and lineage are table
 properties (`dvault.*`), not name segments. Namespace and properties together
 decode into a Qubx `DataType` plus the exchange/market pair Qubx addresses
@@ -180,19 +181,22 @@ DAY_END = dt.timedelta(hours=23, minutes=59)
 # - load_table is latency-bound: 16 in flight beat 8 on a cold R2 enumeration
 DISCOVERY_WORKERS = 16
 
-VENUE_MAP: dict[tuple[str, str], tuple[str, str]] = {
-    ("binance", "perp"): ("BINANCE.UM", "SWAP"),
-    ("binance", "spot"): ("BINANCE", "SPOT"),
-    ("hyperliquid", "perp"): ("HYPERLIQUID.F", "SWAP"),
-    ("okx", "perp"): ("OKX.F", "SWAP"),
-    ("bybit", "perp"): ("BYBIT.F", "SWAP"),
-    ("gateio", "perp"): ("GATEIO.F", "SWAP"),
-    ("kraken", "perp"): ("KRAKEN.F", "SWAP"),
-    ("deribit", "options"): ("DERIBIT", "OPTION"),
-    ("deribit", "perp"): ("DERIBIT", "SWAP"),
-    ("lighter", "perp"): ("LIGHTER", "SWAP"),
+# - lake namespace -> (EXCHANGE, MARKET)
+VENUE_MAP: dict[str, tuple[str, str]] = {
+    "binance_perp": ("BINANCE.UM", "SWAP"),
+    "binance_spot": ("BINANCE", "SPOT"),
+    "hyperliquid_perp": ("HYPERLIQUID.F", "SWAP"),
+    "okx_perp": ("OKX.F", "SWAP"),
+    "bybit_perp": ("BYBIT.F", "SWAP"),
+    "gateio_perp": ("GATEIO.F", "SWAP"),
+    "kraken_perp": ("KRAKEN.F", "SWAP"),
+    "deribit_options": ("DERIBIT", "OPTION"),
+    "deribit_perp": ("DERIBIT", "SWAP"),
+    "lighter_perp": ("LIGHTER", "SWAP"),
     # - venue-less provider data, addressed as Qubx's QuestDB storage addresses it
-    ("global", "crypto"): ("COINGECKO", "FUNDAMENTAL"),
+    "global_crypto": ("COINGECKO", "FUNDAMENTAL"),
+    # - CoinGecko's own tables, keyed by coin id
+    "coingecko": ("COINGECKO", "MARKET"),
 }
 
 _FEATURE_DTYPES = {"candles": DataType.OHLC, "quotes": DataType.QUOTE}
@@ -1873,8 +1877,7 @@ class IcebergLakeStorage(IStorage):
                 if len(identifier) != 1 or not is_lake_namespace(identifier[0], prefix=self._namespace_prefix):
                     continue
                 namespace = identifier[0]
-                venue, _, market = namespace.removeprefix(self._namespace_prefix).rpartition("_")
-                qubx_names = VENUE_MAP.get((venue, market))
+                qubx_names = VENUE_MAP.get(namespace.removeprefix(self._namespace_prefix))
                 if qubx_names is not None:
                     namespaces[qubx_names] = namespace
             self._namespaces = namespaces
