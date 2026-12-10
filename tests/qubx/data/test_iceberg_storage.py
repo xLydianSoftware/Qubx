@@ -822,6 +822,74 @@ def test_fundamental_time_range_crosses_a_month_partition(coingecko_lake):
     assert (str(s)[:10], str(e)[:10]) == ("2026-07-31", "2026-08-01")
 
 
+# - `coingecko.market_chart` as the lake writes it: one row per (coin id, UTC day)
+MARKET_CHART_SCHEMA = pa.schema(
+    [
+        pa.field("ts_event", pa.timestamp("us"), nullable=False),
+        pa.field("symbol", pa.string(), nullable=False),
+        pa.field("coin_symbol", pa.string()),
+        pa.field("coin_name", pa.string()),
+        pa.field("price", pa.float64()),
+        pa.field("market_cap", pa.float64()),
+        pa.field("total_volume", pa.float64()),
+    ]
+)
+MARKET_CHART_COINS = {"bitcoin": ("btc", "Bitcoin", 1.5e12), "ethereum": ("eth", "Ethereum", 4.0e11), "solana": ("sol", "Solana", 8.0e10)}  # fmt: skip
+
+
+def _market_chart_table(catalog):
+    table = _create(
+        catalog,
+        ("coingecko", "market_chart"),
+        MARKET_CHART_SCHEMA,
+        {"dvault.kind": "raw", "dvault.provider": "coingecko"},
+        ("ts_event", MonthTransform()),
+    )
+    rows = []
+    for day, scale in ((dt.datetime(2026, 7, 31), 1.0), (dt.datetime(2026, 8, 1), 2.0)):
+        for coin, (coin_symbol, coin_name, cap) in MARKET_CHART_COINS.items():
+            values = (day, coin, coin_symbol, coin_name, cap * scale / 1e7, cap * scale, cap * scale / 50)
+            rows.append(dict(zip(MARKET_CHART_SCHEMA.names, values)))
+    table.append(pa.Table.from_pylist(rows, schema=MARKET_CHART_SCHEMA))
+
+
+@pytest.fixture
+def market_lake(catalog):
+    _fundamental_table(catalog)
+    _market_chart_table(catalog)
+    return IcebergLakeStorage.from_catalog(catalog)
+
+
+def test_the_coingecko_namespace_is_the_market_venue_beside_fundamental(market_lake):
+    assert market_lake.get_exchanges() == ["COINGECKO"]
+    assert market_lake.get_market_types("COINGECKO") == ["FUNDAMENTAL", "MARKET"]
+    assert market_lake["COINGECKO", "FUNDAMENTAL"].get_data_id("fundamental") == ["BTC", "ETH"]
+    assert market_lake["COINGECKO", "MARKET"].get_data_id("market_chart") == ["bitcoin", "ethereum", "solana"]
+
+
+def test_market_chart_reads_the_named_coins(market_lake):
+    reader = market_lake["COINGECKO", "MARKET"]
+    df = reader.read(["bitcoin", "ethereum"], "market_chart", "2026-07-31", "2026-08-02").to_pd(id_in_index=True)
+    assert df.index.names == ["timestamp", "symbol"]
+    assert {"price", "market_cap", "total_volume"} <= set(df.columns)
+    assert sorted(set(df.index.get_level_values("symbol"))) == ["bitcoin", "ethereum"]
+    assert len(df) == 4
+    btc = df.xs("bitcoin", level="symbol")
+    assert [str(t)[:10] for t in btc.index] == ["2026-07-31", "2026-08-01"]
+    assert btc["market_cap"].tolist() == [1.5e12, 3.0e12]
+    assert btc["total_volume"].tolist() == [3.0e10, 6.0e10]
+    assert df.xs("ethereum", level="symbol")["price"].tolist() == [4.0e4, 8.0e4]
+
+
+def test_market_chart_reads_the_market_columns_alone(market_lake):
+    reader = market_lake["COINGECKO", "MARKET"]
+    columns = ["price", "market_cap", "total_volume"]
+    data = reader.read(["bitcoin", "ethereum"], "market_chart", "2026-08-01", "2026-08-02", columns=columns)
+    df = data.to_pd(id_in_index=True)
+    assert list(df.columns) == columns
+    assert sorted(df.index.get_level_values("symbol")) == ["bitcoin", "ethereum"]
+
+
 def test_two_tables_answering_one_request_are_refused(catalog):
     props = {"dvault.kind": "feature", "dvault.kernel": "spread", "dvault.interval": "1m"}
     spread_schema = pa.schema(

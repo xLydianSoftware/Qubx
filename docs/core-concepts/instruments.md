@@ -26,6 +26,7 @@ Identity is `(exchange, market_type, symbol)`: equality, hashing and `str(i)` (`
 | `listed_at`, `delisted_at` | Lifecycle; a future `delisted_at` is a scheduled delisting |
 | `margin_tradable` | Spot pairs that can be traded on margin |
 | `venue_attributes` | Read-only mapping of venue labels (Binance `contractType`, spot permission groups, …). Filter on them; never branch on them |
+| `refs` | The listing's external ids, scheme to value, as of the lookup's time: `coingecko` (the CoinGecko coin id) and `coingecko_rwa` (its RWA id). Empty when the listing declares none. Not part of identity, and a refresh that changes only refs reports no update |
 
 Fields after `min_notional` are keyword-only.
 
@@ -62,6 +63,7 @@ For a single run, `qubx simulate <config> --lookup file:<folder>` (also on `qubx
 - A venue rename is a delisting plus a new listing (design decision D24): when MATICUSDT became POLUSDT, the MATICUSDT listing was delisted and POLUSDT listed with its own id, dates and specs. `find_symbol(exchange, "MATICUSDT")` returns the delisted MATICUSDT instrument, never POLUSDT, and `find_instruments(..., as_of=t)` returns whichever was listed at `t`, with that listing's own symbol and specs, which matches the as-of symbols stored in the data lake. Spec changes that keep the symbol (tick, lot, sizes, venue attributes) stay versions of one listing; the instrument is built from the current version. Predecessor links ("POL replaced MATIC") are platform metadata only and never affect a lookup.
 - A snapshot with no usable listings is treated as an outage, not as everything being delisted: it fails startup, and a refresh that returns one is refused and keeps the current copy.
 - Delisted listings are included, with `delisted_at` set.
+- Each listing's `refs` come with their valid ranges; the instrument carries those valid when the snapshot was read (`valid_from <= t < valid_to`). Read a coin's market data by these ids, e.g. from the lake's `COINGECKO:MARKET` venue: `reader.read([i.refs["coingecko"] for i in instruments if "coingecko" in i.refs], "market_chart", start, stop)`.
 - A relisted symbol has one listing per incarnation. `find_symbol` and `get_lookup()` return the active one (else the newest); `find_listings(exchange, symbol)` returns them all, current first. `find_instruments(..., as_of=t)` matches every incarnation listed at `t` (`listed_at <= t < delisted_at`), so as-of lookups over an earlier incarnation work, and the signal-simulation start adjustment counts from the symbol's first listing.
 
 The `mongo` lookup was removed in Qubx 4.0.

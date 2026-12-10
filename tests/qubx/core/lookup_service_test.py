@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from qubx.core.basics import AssetKind, MarketType, Underlying
-from qubx.core.lookups import InstrumentsLookupService, LookupsManager, _InstrumentMapper
+from qubx.core.lookups import InstrumentsLookupService, LookupsManager, _InstrumentEncoder, _InstrumentMapper
 
 # Recorded from the dev /internal/instrument-service/snapshot (2026-10-02) and trimmed. The
 # delisted BINANCE.UM MATICUSDT listing (POLUSDT's predecessor) mirrors dev's real rows: delisted 2024-09-06 with its
@@ -99,6 +99,22 @@ def _listing_in(body: dict, exchange: str, symbol: str) -> dict:
     return next(l for l in body["listings"] if l["exchange"] == exchange and l["versions"][-1]["symbol"] == symbol)
 
 
+def _ref(scheme: str, value: str, valid_from: str, valid_to: str | None = None) -> dict:
+    return {"scheme": scheme, "value": value, "source": "coingecko", "valid_from": valid_from, "valid_to": valid_to}
+
+
+# - the snapshot's refs per listing, ordered by valid_from: a coin that migrated, and an RWA id beside it
+REFS = [
+    _ref("coingecko", "old-coin", "2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z"),
+    _ref("coingecko", "new-coin", "2026-06-01T00:00:00Z"),
+    _ref("coingecko_rwa", "some-rwa", "2026-06-01T00:00:00Z"),
+]
+
+
+def _with_refs(listing: dict, refs: list[dict]) -> dict:
+    return json.loads(json.dumps(listing)) | {"refs": refs}
+
+
 class TestInstrumentMapperTime:
     @pytest.mark.parametrize("missing", [None, "NaT", "", float("nan"), pd.NaT])
     def test_a_missing_date_is_none(self, missing):
@@ -116,6 +132,11 @@ class TestInstrumentMapperTime:
             }
         )  # fmt: skip
         assert (i.listed_at, i.delisted_at, i.expiry) == (None, None, None)
+
+    def test_a_cache_file_keeps_the_refs(self):
+        i = _InstrumentMapper.from_listing(_with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS), "2026-12-10")
+        restored = _InstrumentMapper.from_dict(json.loads(json.dumps(i, cls=_InstrumentEncoder)))
+        assert restored.refs == {"coingecko": "new-coin", "coingecko_rwa": "some-rwa"}
 
 
 class TestListingToInstrument:
@@ -197,6 +218,35 @@ class TestListingToInstrument:
         assert i.venue_attributes["contractType"] == "TRADIFI_PERPETUAL"
         with pytest.raises(TypeError):
             i.venue_attributes["contractType"] = "X"  # type: ignore[index]
+
+    def test_carries_the_refs_valid_at_the_lookup_time(self):
+        raw = _with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS)
+        assert _InstrumentMapper.from_listing(raw, "2026-12-10").refs == {
+            "coingecko": "new-coin",
+            "coingecko_rwa": "some-rwa",
+        }
+        assert _InstrumentMapper.from_listing(raw, "2026-03-01").refs == {"coingecko": "old-coin"}
+        assert _InstrumentMapper.from_listing(raw, "2025-12-31").refs == {}
+
+    def test_a_ref_is_valid_from_its_start_up_to_its_end(self):
+        raw = _with_refs(_listing("BINANCE.UM", "BTCUSDT"), REFS)
+        assert _InstrumentMapper.from_listing(raw, "2026-06-01").refs["coingecko"] == "new-coin"
+        assert _InstrumentMapper.from_listing(raw, "2026-01-01").refs["coingecko"] == "old-coin"
+
+    def test_equality_and_hash_ignore_the_refs(self):
+        raw = _listing("BINANCE.UM", "BTCUSDT")
+        with_refs = _InstrumentMapper.from_listing(_with_refs(raw, REFS))
+        without = _InstrumentMapper.from_listing(raw)
+        assert with_refs.refs == {"coingecko": "new-coin", "coingecko_rwa": "some-rwa"}
+        assert with_refs == without and hash(with_refs) == hash(without)
+        assert {with_refs: 1}[without] == 1
+
+    @pytest.mark.parametrize("refs", ["missing", [], None])
+    def test_a_listing_without_refs_carries_none(self, refs):
+        raw = json.loads(json.dumps(_listing("BINANCE.UM", "BTCUSDT")))
+        if refs != "missing":
+            raw["refs"] = refs
+        assert _InstrumentMapper.from_listing(raw).refs == {}
 
 
 class TestInstrumentsLookupService:
@@ -335,6 +385,24 @@ class TestInstrumentsLookupService:
         service.raw = json.dumps(service.body, indent=1).encode()  # - new ETag, same listings
         assert lookup.refresh() is True
         assert seen == []
+
+    def test_loads_the_refs_of_each_listing(self, service, lookups):
+        _listing_in(service.body, "BINANCE.UM", "BTCUSDT")["refs"] = [
+            _ref("coingecko", "bitcoin", "2026-01-01T00:00:00Z")
+        ]
+        lookup = lookups(service.url)
+        assert lookup.find_symbol("BINANCE.UM", "BTCUSDT").refs == {"coingecko": "bitcoin"}
+        assert lookup.find_symbol("BINANCE.UM", "1000PEPEUSDT").refs == {}
+
+    def test_a_refresh_that_changes_only_refs_reports_nothing(self, service, lookups):
+        lookup = lookups(service.url)
+        seen = []
+        lookup.add_changes_listener(seen.append)
+        for listing in service.body["listings"]:
+            listing["refs"] = [_ref("coingecko", "some-coin", "2026-01-01T00:00:00Z")]
+        assert lookup.refresh() is True
+        assert seen == []
+        assert lookup.find_symbol("BINANCE.UM", "BTCUSDT").refs == {"coingecko": "some-coin"}
 
     def test_removed_listener_is_not_called(self, service, lookups):
         lookup = lookups(service.url)

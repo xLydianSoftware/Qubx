@@ -435,6 +435,9 @@ class Instrument:
     delisted_at: datetime | None = None  # a future value is a scheduled delisting
     margin_tradable: bool = False
     venue_attributes: VenueAttributes = field(default_factory=VenueAttributes)
+    # - scheme -> value (coingecko, coingecko_rwa) as of the lookup's time; not a spec field, so a refresh never
+    # - reports it as a change
+    refs: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.venue_attributes, VenueAttributes):

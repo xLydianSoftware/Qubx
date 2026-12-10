@@ -98,6 +98,7 @@ class _InstrumentMapper:
             delisted_at=cls._time(obj.get("delisted_at", obj.get("delist_date"))),
             margin_tradable=bool(obj.get("margin_tradable") or False),
             venue_attributes=obj.get("venue_attributes") or {},
+            refs=obj.get("refs") or {},
         )
 
     @classmethod
@@ -143,8 +144,19 @@ class _InstrumentMapper:
         return r
 
     @classmethod
-    def from_listing(cls, listing: dict) -> Instrument:
-        """Instrument from an instrument-service /snapshot listing, built from its current version."""
+    def _refs(cls, refs: list[dict], at: pd.Timestamp) -> dict[str, str]:
+        """Each scheme's value valid at `at` (valid_from <= at < valid_to)."""
+        return {
+            r["scheme"]: r["value"]
+            for r in refs
+            if cls._time(r["valid_from"]) <= at and ((end := cls._time(r.get("valid_to"))) is None or at < end)
+        }
+
+    @classmethod
+    def from_listing(cls, listing: dict, at: datetime | str | None = None) -> Instrument:
+        """Instrument from an instrument-service /snapshot listing, built from its current version, with the refs
+        valid at `at` (now by default)."""
+        at = to_utc_naive(pd.Timestamp.now(tz="UTC") if at is None else at)
         versions = listing["versions"]
         v = next((x for x in reversed(versions) if x.get("valid_to") is None), versions[-1])
         u = listing["underlying"]
@@ -172,6 +184,7 @@ class _InstrumentMapper:
             delisted_at=cls._time(listing.get("delisted_at")),
             margin_tradable=bool(v.get("margin_tradable")),
             venue_attributes=v.get("venue_attributes") or {},
+            refs=cls._refs(listing.get("refs") or [], at),
         )
 
 
@@ -502,9 +515,10 @@ class _SnapshotIndex:
     @classmethod
     def build(cls, listings: list[dict]) -> "_SnapshotIndex":
         built: list[Instrument] = []
+        at = to_utc_naive(pd.Timestamp.now(tz="UTC"))
         for listing in listings:
             try:
-                built.append(_InstrumentMapper.from_listing(listing))
+                built.append(_InstrumentMapper.from_listing(listing, at))
             except (ValueError, KeyError, IndexError, TypeError) as e:
                 logger.warning(f"[lookup] skipping listing {listing.get('id')} ({listing.get('exchange')}): {e!r}")
 
