@@ -122,6 +122,55 @@ cdef class PewmaOutliersDetector(Indicator):
     cdef double _get_std(self, double variance, double mean)
     cdef double _get_p(self, double x)
 
+cdef class PewmaRobust(Indicator):
+    """
+    PEWMA with Welford variance, normalized P_t, optional log-transform.
+    """
+    # - parameters
+    cdef double alpha
+    cdef double beta
+    cdef double student_t_df
+    cdef double threshold
+    cdef int T
+    cdef str dist
+    cdef bint log_transform
+
+    # - derived constants
+    cdef double _z_thr
+    cdef double _pdf_max
+
+    # - bar counter (valid bars only)
+    cdef long _i
+
+    # - True once first valid value processed
+    cdef bint _initialized
+
+    # - committed state (end of last closed bar)
+    cdef double mean
+    cdef double vstd
+    cdef double variance
+
+    # - working state (within current bar)
+    cdef double _mean
+    cdef double _vstd
+    cdef double _variance
+
+    # - auxiliary output series
+    cdef public TimeSeries upper
+    cdef public TimeSeries lower
+    cdef public TimeSeries std
+    cdef public TimeSeries outliers
+
+    # - internal helpers
+    cdef double _get_z_thr(self)
+    cdef double _pdf_normalization(self)
+    cdef double _get_alpha(self, double p_t)
+    cdef double _get_p(self, double x)
+    cdef double _transform(self, double x)
+    cdef double _back_transform_mean(self)
+
+    cpdef double calculate(self, long long time, double x, short new_item_started)
+
 cdef class Psar(IndicatorOHLC):
     cdef int _bull
     cdef double _af

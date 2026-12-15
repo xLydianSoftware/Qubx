@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 cimport numpy as np
 from libc.math cimport isnan, NAN
+from libc.math cimport log as c_log, exp as c_exp, sqrt as c_sqrt, isnan as c_isnan
 from scipy.special.cython_special import ndtri, stdtrit, gamma
 from collections import deque
 
@@ -635,6 +636,274 @@ def pewma_outliers_detector(
     Outliers detector based on pwma
     """
     return PewmaOutliersDetector.wrap(series, alpha, beta, T, threshold, dist=dist, **kwargs)
+
+
+cdef double _TWO_PI_INV_SQRT = 0.3989422804014327   # - 1 / sqrt(2π)
+
+
+cdef inline double _norm_pdf(double x) nogil:
+    return _TWO_PI_INV_SQRT * c_exp(-0.5 * x * x)
+
+
+cdef double _student_t_pdf(double x, double df):
+    """PDF of Student's t at x with df degrees of freedom."""
+    cdef double g_half_df_p1 = gamma((df + 1.0) * 0.5)
+    cdef double g_half_df    = gamma(df * 0.5)
+    cdef double norm         = g_half_df_p1 / (c_sqrt(df * 3.14159265358979323846) * g_half_df)
+    return norm * (1.0 + x * x / df) ** (-(df + 1.0) * 0.5)
+
+
+cdef class PewmaRobust(Indicator):
+    """
+    Robust PEWMA-based mean estimator with outlier detection.
+
+    Fixes over qubx baseline PewmaOutliersDetector:
+      - Welford-style variance (eliminates variance-collapse after spikes)
+      - Normalized P_t ∈ [0,1] → beta is directly interpretable
+      - Optional log-transform for TR/ATR series
+      - Clean NaN handling (skips NaN, no silent substitution)
+
+    Parameters
+    ----------
+    alpha : float
+        Base smoothing in (0, 1). Higher = more memory.
+    beta : float
+        Outlier suppression in [0, 1].
+    T : int
+        Warm-up bars before formula activates.
+    threshold : float
+        Tail probability for outlier flag / band z-score (default 0.05).
+    dist : str
+        'normal' or 'student_t'.
+    student_t_df : float
+        Degrees of freedom for Student-t (ignored when dist='normal').
+    log_transform : bool
+        Feed log(x) into PEWMA. Main output = lognormal mean.
+        Strongly recommended for TR/ATR.
+
+    Outputs
+    -------
+    main series : smooth mean (back-transformed when log_transform=True)
+    .std        : running σ in transformed space
+    .upper      : upper band (mean + z_thr × std)
+    .lower      : lower band (mean − z_thr × std)
+    .outliers   : NaN for normal bars, x for flagged outlier bars
+    """
+
+    def __init__(
+        self,
+        str name,
+        TimeSeries series,
+        double alpha,
+        double beta,
+        int T,
+        double threshold,
+        str dist = "normal",
+        double student_t_df = 4.0,
+        bint log_transform = False,
+    ):
+        self.alpha         = alpha
+        self.beta          = beta
+        self.T             = T
+        self.threshold     = threshold
+        self.dist          = dist
+        self.student_t_df  = student_t_df
+        self.log_transform = log_transform
+
+        self._i           = 0
+        self._initialized = False
+
+        self._z_thr   = self._get_z_thr()
+        self._pdf_max = self._pdf_normalization()
+
+        self.upper    = TimeSeries('upper',    series.timeframe, series.max_series_length)
+        self.lower    = TimeSeries('lower',    series.timeframe, series.max_series_length)
+        self.std      = TimeSeries('std',      series.timeframe, series.max_series_length)
+        self.outliers = TimeSeries('outliers', series.timeframe, series.max_series_length)
+
+        super().__init__(name, series)
+
+    # ── state management ──────────────────────────────────────────────────────
+
+    def _store(self):
+        self.mean     = self._mean
+        self.vstd     = self._vstd
+        self.variance = self._variance
+
+    def _restore(self):
+        self._mean     = self.mean
+        self._vstd     = self.vstd
+        self._variance = self.variance
+
+    # ── internal helpers ──────────────────────────────────────────────────────
+
+    cdef double _get_z_thr(self):
+        if self.dist == 'normal':
+            return ndtri(1.0 - self.threshold * 0.5)
+        elif self.dist == 'student_t':
+            return stdtrit(self.student_t_df, 1.0 - self.threshold * 0.5)
+        else:
+            raise ValueError(f"Unknown dist '{self.dist}': use 'normal' or 'student_t'")
+
+    cdef double _pdf_normalization(self):
+        if self.dist == 'normal':
+            return _norm_pdf(0.0)
+        elif self.dist == 'student_t':
+            return _student_t_pdf(0.0, self.student_t_df)
+        else:
+            raise ValueError(f"Unknown dist '{self.dist}'")
+
+    cdef double _get_alpha(self, double p_t):
+        if self._i + 1 >= self.T:
+            return self.alpha * (1.0 - self.beta * p_t)
+        return 1.0 - 1.0 / (<double>(self._i + 1))
+
+    cdef double _get_p(self, double x_in):
+        cdef double z_t
+        if self._vstd == 0.0:
+            return 1.0
+        z_t = (x_in - self._mean) / self._vstd
+        if self.dist == 'normal':
+            return _norm_pdf(z_t) / self._pdf_max
+        elif self.dist == 'student_t':
+            return _student_t_pdf(z_t, self.student_t_df) / self._pdf_max
+        else:
+            raise ValueError(f"Unknown dist '{self.dist}'")
+
+    cdef double _transform(self, double x):
+        if self.log_transform:
+            return c_log(x)
+        return x
+
+    cdef double _back_transform_mean(self):
+        if self.log_transform:
+            return c_exp(self._mean + 0.5 * self._variance)
+        return self._mean
+
+    # ── main calculation ──────────────────────────────────────────────────────
+
+    cpdef double calculate(self, long long time, double x, short new_item_started):
+        cdef double x_in, p_t, alpha_t, new_mean, delta_old, delta_new
+        cdef double ub, lb, smooth_val
+
+        if c_isnan(x) or (self.log_transform and x <= 0.0):
+            if not self._initialized:
+                self.std.update(time, np.nan)
+                self.upper.update(time, np.nan)
+                self.lower.update(time, np.nan)
+                self.outliers.update(time, np.nan)
+                return np.nan
+            smooth_val = self._back_transform_mean()
+            ub = c_exp(self.mean + self._z_thr * self.vstd) if self.log_transform else smooth_val + self._z_thr * self.vstd
+            lb = c_exp(self.mean - self._z_thr * self.vstd) if self.log_transform else smooth_val - self._z_thr * self.vstd
+            self.std.update(time, self.vstd)
+            self.upper.update(time, ub)
+            self.lower.update(time, lb)
+            self.outliers.update(time, np.nan)
+            return smooth_val
+
+        x_in = self._transform(x)
+
+        if not self._initialized:
+            self.mean        = x_in
+            self.variance    = 0.0
+            self.vstd        = 0.0
+            self._initialized = True
+            self._restore()
+            self.std.update(time, 0.0)
+            self.upper.update(time, x)
+            self.lower.update(time, x)
+            self.outliers.update(time, np.nan)
+            return x
+
+        if new_item_started:
+            # - commit previous bar's final state as the new baseline
+            self._store()
+            self._i += 1
+        else:
+            # - restore to bar-start baseline so each intra-bar update is independent
+            self._restore()
+
+        p_t     = self._get_p(x_in)
+        alpha_t = self._get_alpha(p_t)
+
+        new_mean      = alpha_t * self._mean + (1.0 - alpha_t) * x_in
+        delta_old     = x_in - self._mean
+        delta_new     = x_in - new_mean
+        self._variance = alpha_t * self._variance + (1.0 - alpha_t) * delta_old * delta_new
+
+        if self._variance < 0.0:
+            self._variance = 0.0
+
+        # - update only working state; backup (self.mean etc.) only changes via _store()
+        self._mean = new_mean
+        self._vstd = c_sqrt(self._variance)
+
+        smooth_val = self._back_transform_mean()
+
+        if self.log_transform:
+            ub = c_exp(self._mean + self._z_thr * self._vstd)
+            lb = c_exp(self._mean - self._z_thr * self._vstd)
+        else:
+            ub = smooth_val + self._z_thr * self._vstd
+            lb = smooth_val - self._z_thr * self._vstd
+
+        self.upper.update(time, ub)
+        self.lower.update(time, lb)
+        self.std.update(time, self._vstd)
+
+        if p_t < self.threshold:
+            self.outliers.update(time, x)
+        else:
+            self.outliers.update(time, np.nan)
+
+        return smooth_val
+
+
+def pewma_robust(
+    series: TimeSeries,
+    alpha: float,
+    beta: float,
+    T: int = 30,
+    threshold: float = 0.05,
+    dist: str = "normal",
+    student_t_df: float = 4.0,
+    log_transform: bool = False,
+) -> PewmaRobust:
+    """
+    Robust PEWMA mean estimator.
+
+    Parameters
+    ----------
+    series : TimeSeries
+        Input series (e.g. close, ATR).
+    alpha : float
+        Base smoothing in (0, 1). Try 0.97–0.99 for 15m/1h bars.
+    beta : float
+        Outlier suppression in [0, 1]. Try 0.3–0.5.
+    T : int
+        Warm-up bars. Default 30.
+    threshold : float
+        Tail probability for outlier flag. Default 0.05.
+    dist : str
+        'normal' or 'student_t'. Prefer 'student_t' for crypto.
+    student_t_df : float
+        Degrees of freedom for Student-t. Default 4.
+    log_transform : bool
+        Feed log(x) into PEWMA. Recommended for TR/ATR. Default False.
+
+    Returns
+    -------
+    PewmaRobust
+        Main output = robust smooth mean.
+        Sub-series: .std, .upper, .lower, .outliers.
+    """
+    return PewmaRobust.wrap(
+        series, alpha, beta, T, threshold,
+        dist=dist,
+        student_t_df=student_t_df,
+        log_transform=log_transform,
+    )
 
 
 cdef class Psar(IndicatorOHLC):
