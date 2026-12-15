@@ -24,6 +24,7 @@ from qubx.ta.indicators import (
     pct_change,
     pewma,
     pewma_outliers_detector,
+    pewma_robust,
     pivots,
     psar,
     rma,
@@ -381,6 +382,43 @@ class TestIndicators:
         assert abs(np.mean(s0.pd() - s1.m)) < 1e-9
         assert abs(np.mean(s0.std.pd() - s1.s)) < 1e-9
         assert abs(np.mean(s0.outliers.pd() - s1.outliers)) < 1e-9
+
+    def test_pewma_robust(self):
+        # - the values of quantkit's PewmaRobust (quantkit.metals.indicators.pewma_robust, of which this is a copy) on
+        # - the same bars, fed one bar at a time: normal, Student-t, and log-transformed
+        r = StorageRegistry.get("csv::tests/data/storages/csv")["BINANCE.UM", "SWAP"]
+        ohlc = r.read("BTCUSDT", "ohlc(1h)", "2023-06-01", "2023-08-01").to_ohlc()
+        want = pd.read_csv(
+            "tests/data/indicators/pewma_robust.BTCUSDT.1h.csv.gz", parse_dates=["timestamp"], index_col="timestamp"
+        )
+        cases = {
+            "a": dict(alpha=0.9, beta=0.2, T=30, threshold=0.05, dist="normal"),
+            "b": dict(alpha=0.97, beta=0.4, T=30, threshold=0.05, dist="student_t", student_t_df=4.0),
+            "c": dict(alpha=0.95, beta=0.3, T=20, threshold=0.1, dist="normal", log_transform=True),
+        }
+        for key, kw in cases.items():
+            p = pewma_robust(ohlc.close, **kw)
+            got = pd.DataFrame(
+                {
+                    "mean": p.pd(),
+                    "upper": p.upper.pd(),
+                    "lower": p.lower.pd(),
+                    "std": p.std.pd(),
+                    "outliers": p.outliers.pd(),
+                }
+            )
+            w = want[[f"{key}_{c}" for c in got.columns]].set_axis(got.columns, axis=1).loc[got.index]
+            assert len(got) > 1000 and got["outliers"].notna().sum() > 0
+            np.testing.assert_allclose(got.to_numpy(), w.to_numpy(), rtol=1e-12, atol=0, equal_nan=True, err_msg=key)
+
+        # - bars built from updates give the same values as whole bars
+        ohlc4 = OHLCV("test", "4h")
+        s0 = pewma_robust(ohlc4.close, 0.9, 0.2, 30)
+        for b in ohlc[::-1]:
+            ohlc4.update_by_bar(b.time, b.open, b.high, b.low, b.close, b.volume)
+        s1 = pewma_robust(ohlc4.close, 0.9, 0.2, 30)
+        assert np.allclose(s0.pd(), s1.pd(), rtol=1e-12, equal_nan=True)
+        assert np.allclose(s0.upper.pd(), s1.upper.pd(), rtol=1e-12, equal_nan=True)
 
     def test_psar(self):
         r = StorageRegistry.get("csv::tests/data/storages/csv")["BINANCE.UM", "SWAP"]
@@ -1530,6 +1568,26 @@ class TestIndicators:
     def test_pewma_outliers_detector_streaming(self):
         check_indicator_intrabar(
             lambda xs: pewma_outliers_detector(xs.close, 0.90, 0.2),  # type: ignore
+            4 * 15 * 1000,
+            "15Min",
+            "1h",
+        )
+
+    def test_pewma_robust_streaming(self):
+        check_indicator_intrabar(
+            lambda xs: pewma_robust(xs.close, 0.90, 0.2),  # type: ignore
+            4 * 15 * 1000,
+            "15Min",
+            "1h",
+        )
+        check_indicator_intrabar(
+            lambda xs: pewma_robust(xs.close, 0.97, 0.4, dist="student_t", student_t_df=4.0).upper,  # type: ignore
+            4 * 15 * 1000,
+            "15Min",
+            "1h",
+        )
+        check_indicator_intrabar(
+            lambda xs: pewma_robust(xs.close, 0.95, 0.3, T=20, log_transform=True).lower,  # type: ignore
             4 * 15 * 1000,
             "15Min",
             "1h",
