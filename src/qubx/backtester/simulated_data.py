@@ -1,6 +1,6 @@
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -36,12 +36,16 @@ class EmulatedUpdatesFromOHLC(IDataTransformer):
 
     def __init__(
         self,
-        daily_session_start_end: tuple[int, int] = DEFAULT_DAILY_SESSION,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
         timestamp_units="ns",
         open_close_time_shift_secs=1.0,
     ) -> None:
-        self._d_session_start = daily_session_start_end[0]
-        self._d_session_end = daily_session_start_end[1]
+        """
+        `trading_session(day)`: open and close of a day, None when the market is closed; it places the updates of
+        daily and longer bars. Without it a day runs over DEFAULT_DAILY_SESSION.
+        """
+        self._trading_session = trading_session
+        self._per_day = False
         self._timestamp_units = timestamp_units
         self.set_emulation_adjustment_time(open_close_time_shift_secs)
 
@@ -63,16 +67,28 @@ class EmulatedUpdatesFromOHLC(IDataTransformer):
         if self._open_close_time_shift_secs * self.S1 >= (dt // 2 - dt10):
             self._open_close_time_shift_secs = (dt // 2 - 2 * dt10) // self.S1
 
-        if dt < self.D1:
+        self._per_day = dt >= self.D1
+        if not self._per_day:
             self._t_start = self._open_close_time_shift_secs * self.S1
             self._t_mid1 = dt // 2 - dt10
             self._t_mid2 = dt // 2 + dt10
             self._t_end = dt - self._open_close_time_shift_secs * self.S1
         else:
-            self._t_start = self._d_session_start + self._open_close_time_shift_secs * self.S1
             self._t_mid1 = dt // 2 - self.H1
             self._t_mid2 = dt // 2 + self.H1
-            self._t_end = self._d_session_end - self._open_close_time_shift_secs * self.S1
+
+    def _day_bounds(self, ti: int) -> tuple[int, int] | None:
+        """
+        Offsets from a daily bar's time to its first and last update; None when its day is closed.
+        """
+        shift = self._open_close_time_shift_secs * self.S1
+        if self._trading_session is None:
+            return DEFAULT_DAILY_SESSION[0] + shift, DEFAULT_DAILY_SESSION[1] - shift
+        day = pd.Timestamp(ti)
+        session = self._trading_session(day)
+        if session is None:
+            return None
+        return (session[0] - day).value + shift, (session[1] - day).value - shift
 
 
 class EmulatedTickSequence(EmulatedUpdatesFromOHLC):
@@ -85,14 +101,13 @@ class EmulatedTickSequence(EmulatedUpdatesFromOHLC):
         trades: bool = False,  # if we also wants 'trades'
         default_bid_size=1e9,  # default bid/ask is big
         default_ask_size=1e9,  # default bid/ask is big
-        daily_session_start_end: tuple[int, int] = DEFAULT_DAILY_SESSION,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
         timestamp_units="ns",
         spread=0.0,
         open_close_time_shift_secs=1.0,
         quotes=True,
     ) -> None:
-        # - check trading sessions
-        super().__init__(daily_session_start_end, timestamp_units, open_close_time_shift_secs)
+        super().__init__(trading_session, timestamp_units, open_close_time_shift_secs)
 
         self._trades = trades
         self._quotes = quotes
@@ -137,19 +152,24 @@ class EmulatedTickSequence(EmulatedUpdatesFromOHLC):
         s2 = self._s2
 
         buffer = []
+        t_start, t_end = (0, 0) if self._per_day else (self._t_start, self._t_end)
         for i in range(n_rows):
             ti = times[i]
+            if self._per_day:
+                if (bounds := self._day_bounds(ti)) is None:
+                    continue
+                t_start, t_end = bounds
             o, h, l, c = opens[i], highs[i], lows[i], closes[i]
             rv = volumes[i] if volumes is not None else 0
             rv = rv / (h - l) if h > l else rv
 
             # - opening quote
             if self._quotes:
-                buffer.append(Quote(ti + self._t_start, o - s2, o + s2, self._bid_size, self._ask_size))
+                buffer.append(Quote(ti + t_start, o - s2, o + s2, self._bid_size, self._ask_size))
 
             if c >= o:
                 if self._trades:
-                    buffer.append(Trade(ti + self._t_start, o - s2, rv * (o - l)))  # sell 1
+                    buffer.append(Trade(ti + t_start, o - s2, rv * (o - l)))  # sell 1
 
                 if self._quotes:
                     buffer.append(Quote(ti + self._t_mid1, l - s2, l + s2, self._bid_size, self._ask_size))
@@ -165,7 +185,7 @@ class EmulatedTickSequence(EmulatedUpdatesFromOHLC):
                 _close_px, _close_size = c - s2, rv * (h - c) / 2
             else:
                 if self._trades:
-                    buffer.append(Trade(ti + self._t_start, o + s2, rv * (h - o)))  # buy 1
+                    buffer.append(Trade(ti + t_start, o + s2, rv * (h - o)))  # buy 1
 
                 if self._quotes:
                     buffer.append(Quote(ti + self._t_mid1, h - s2, h + s2, self._bid_size, self._ask_size))
@@ -182,11 +202,11 @@ class EmulatedTickSequence(EmulatedUpdatesFromOHLC):
 
             # - closing quote
             if self._quotes:
-                buffer.append(Quote(ti + self._t_end, c - s2, c + s2, self._bid_size, self._ask_size))
+                buffer.append(Quote(ti + t_end, c - s2, c + s2, self._bid_size, self._ask_size))
 
             # - closing trade takes the other half of the last leg: with quotes off it is the only tick at the close
             if self._trades:
-                buffer.append(Trade(ti + self._t_end, _close_px, _close_size))
+                buffer.append(Trade(ti + t_end, _close_px, _close_size))
         return buffer
 
 
@@ -207,11 +227,11 @@ class EmulatedBarSequence(EmulatedUpdatesFromOHLC):
 
     def __init__(
         self,
-        daily_session_start_end: tuple[int, int] = DEFAULT_DAILY_SESSION,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
         timestamp_units="ns",
         open_close_time_shift_secs=1.0,
     ) -> None:
-        super().__init__(daily_session_start_end, timestamp_units, open_close_time_shift_secs)
+        super().__init__(trading_session, timestamp_units, open_close_time_shift_secs)
 
     def process_data(self, raw_data: IRawContainer) -> list[Bar]:
         _data = raw_data.data
@@ -264,12 +284,17 @@ class EmulatedBarSequence(EmulatedUpdatesFromOHLC):
 
         # - pre-allocate buffer (4 bars per row)
         buffer: list[Bar] = [None] * (n_rows * 4)  # type: ignore[list-item]
-        t_start, t_mid1, t_mid2, t_end = self._t_start, self._t_mid1, self._t_mid2, self._t_end
+        t_mid1, t_mid2 = self._t_mid1, self._t_mid2
+        t_start, t_end = (0, 0) if self._per_day else (self._t_start, self._t_end)
         pos = 0
 
         # fmt: off
         for i in range(n_rows):
             ti = times[i]
+            if self._per_day:
+                if (bounds := self._day_bounds(ti)) is None:
+                    continue
+                t_start, t_end = bounds
             o, h, l, c = opens[i], highs[i], lows[i], closes[i]
 
             # - opening bar (o,o,o,o, v=0)
@@ -520,7 +545,7 @@ class DataPump:
         warmup_period: pd.Timedelta | None = None,
         chunksize: int = 5000,
         open_close_time_indent_secs: float = 1.0,
-        trading_session: tuple[int, int] = DEFAULT_DAILY_SESSION,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
         read_attempts: int = 4,
         retry_wait: float = 1.0,
         emit_at_bar_close: list[str] | None = None,
@@ -556,7 +581,7 @@ class DataPump:
                         f"OHLC subscription must contain timeframe parameter ! Received {subscription_type}"
                     )
                 self._transformer = EmulatedBarSequence(
-                    daily_session_start_end=trading_session,
+                    trading_session=trading_session,
                     open_close_time_shift_secs=open_close_time_indent_secs,
                 )
                 # ohlc -> ohlc: emit bars labeled with the timeframe so consumers route them
@@ -573,7 +598,7 @@ class DataPump:
                 self._transformer = EmulatedTickSequence(
                     quotes=True,
                     trades=False,
-                    daily_session_start_end=trading_session,
+                    trading_session=trading_session,
                     open_close_time_shift_secs=open_close_time_indent_secs,
                 )
                 # ohlc -> quote: read bars, emit quotes (a quote carries no timeframe).
@@ -589,7 +614,7 @@ class DataPump:
                 self._transformer = EmulatedTickSequence(
                     quotes=False,
                     trades=True,
-                    daily_session_start_end=trading_session,
+                    trading_session=trading_session,
                     open_close_time_shift_secs=open_close_time_indent_secs,
                 )
                 # ohlc -> trade: read bars, emit trades (a trade carries no timeframe).
@@ -919,8 +944,6 @@ class SimulatedDataIterator(Iterator):
     _start: pd.Timestamp | None
     _stop: pd.Timestamp | None
     _open_close_time_indent_secs: float
-    _trading_session: dict[str, tuple[int, int]]
-    _default_trading_session: tuple[int, int]
 
     def __init__(
         self,
@@ -928,8 +951,6 @@ class SimulatedDataIterator(Iterator):
         custom_types_storages: dict[str, IStorage] | None = None,
         open_close_time_indent_secs: float = 1.0,
         chunksize: int = 5000,
-        trading_session: dict[str, tuple[int, int]] | None = None,
-        default_trading_session: tuple[int, int] = DEFAULT_DAILY_SESSION,
     ):
         self._readers = {}
         self._storage = storage
@@ -939,8 +960,6 @@ class SimulatedDataIterator(Iterator):
         self._warmups = {}
         self._open_close_time_indent_secs = open_close_time_indent_secs
         self._chunksize = chunksize
-        self._trading_session = trading_session or {}
-        self._default_trading_session = default_trading_session
         self._slicer = None
         self._slicing_iterator = None
         self._current_time = None
@@ -1055,6 +1074,7 @@ class SimulatedDataIterator(Iterator):
         exchange: str,
         market_type: str,
         emit_at_bar_close: list[str] | None = None,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
     ) -> DataPump:
         """
         Get existing pump or create new one for given (subscription, exchange, market_type).
@@ -1084,7 +1104,7 @@ class SimulatedDataIterator(Iterator):
             warmup_period=self._warmups.get(access_key),
             chunksize=self._chunksize,
             open_close_time_indent_secs=self._open_close_time_indent_secs,
-            trading_session=self._trading_session.get(exchange, self._default_trading_session),
+            trading_session=trading_session,
             emit_at_bar_close=emit_at_bar_close,
         )
         self._pumps[pump_key] = pump
@@ -1095,9 +1115,11 @@ class SimulatedDataIterator(Iterator):
         subscription: str,
         instruments: list[Instrument] | Instrument,
         emit_at_bar_close: list[str] | None = None,
+        trading_session: Callable[[pd.Timestamp], tuple[pd.Timestamp, pd.Timestamp] | None] | None = None,
     ):
         """
-        `emit_at_bar_close`: data names whose bars are emitted at their close, used when this creates the pump.
+        `emit_at_bar_close` (data names whose bars are emitted at their close) and `trading_session` (open and close
+        of a day, None when closed) are the exchange's, used when this creates the pump.
         """
         instruments = instruments if isinstance(instruments, list) else [instruments]
         access_key, data_type, _params = self._parse_subscription_spec(subscription)
@@ -1114,7 +1136,7 @@ class SimulatedDataIterator(Iterator):
 
         for (exchange, market_type), group_instruments in groups.items():
             pump = self._get_or_create_pump(
-                access_key, subscription, data_type, exchange, market_type, emit_at_bar_close
+                access_key, subscription, data_type, exchange, market_type, emit_at_bar_close, trading_session
             )
 
             new_instruments = []

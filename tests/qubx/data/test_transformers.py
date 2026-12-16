@@ -15,6 +15,10 @@ from qubx.data.containers import RawData, RawMultiData
 from qubx.data.transformers import OHLCVSeries, PandasFrame, TypedGenericSeries, TypedRecords
 
 
+def _stock_session(day: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp]:
+    return day + pd.Timedelta(STOCK_DAILY_SESSION[0]), day + pd.Timedelta(STOCK_DAILY_SESSION[1])
+
+
 class TestsTransformations:
     def test_raw_data_container(self):
         r1 = RawData.from_pandas(
@@ -649,7 +653,7 @@ class TestEmulatedSequenceTransformation:
         raw_data = RawData.from_pandas("BTCUSD", DataType.OHLC["1d"], df)
 
         # - use STOCKS session (9:30 - 16:00)
-        transformer = EmulatedTickSequence(trades=False, quotes=True, daily_session_start_end=STOCK_DAILY_SESSION)
+        transformer = EmulatedTickSequence(trades=False, quotes=True, trading_session=_stock_session)
         ticks = transformer.process_data(raw_data)
 
         # - first quote should be near 9:30 AM
@@ -958,7 +962,7 @@ class TestEmulatedSequenceTransformation:
             ),
         )
 
-        bars = r1.transform(EmulatedBarSequence(daily_session_start_end=STOCK_DAILY_SESSION))
+        bars = r1.transform(EmulatedBarSequence(trading_session=_stock_session))
 
         # - first bar (opening) should be near 9:30
         first_time = pd.Timestamp(bars[0].time, unit="ns")

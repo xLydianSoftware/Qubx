@@ -37,7 +37,7 @@ from qubx.pandaz.utils import _frame_to_str
 from qubx.utils.runner.configs import PrefetchConfig
 from qubx.utils.time import now_ns, to_timedelta
 
-from .data import SimulatedCryptoDataProvider, SimulatedDataProvider
+from .data import SIMULATED_DATA_PROVIDERS, SimulatedDataProvider
 from .simulated_exchange import emulate_quote_from_data
 from .utils import (
     SetupTypes,
@@ -423,12 +423,7 @@ class SimulationRunner:
                 self._aux_storage = TimeGuardedStorage(_stor, self.time_provider)
 
         # - main data iterator
-        self._simulated_data_source = SimulatedDataIterator(
-            _stor,
-            _c_stor,
-            trading_session=self.data_config.trading_sessions_time,
-            default_trading_session=self.data_config.default_trading_sessions_time,
-        )
+        self._simulated_data_source = SimulatedDataIterator(_stor, _c_stor)
 
     def _wrap_storage(self, storage: IStorage, prefetch_cfg: PrefetchConfig) -> IStorage:
         # - wrap with CachedStorage only — no TimeGuardedStorage here.
@@ -447,7 +442,10 @@ class SimulationRunner:
         # - create data providers objects: exchange -> provider (driving the OME via its connector)
         self._data_providers = []
         for exchange in self.setup.exchanges:
-            _dprovider = SimulatedCryptoDataProvider(
+            _name = self.data_config.data_providers.get(exchange, "crypto")
+            if (_provider_cls := SIMULATED_DATA_PROVIDERS.get(_name)) is None:
+                raise SimulationConfigError(f"Unknown simulated data provider '{_name}' for {exchange}")
+            _dprovider = _provider_cls(
                 exchange_id=exchange,
                 channel=self.channel,
                 time_provider=self.time_provider,
