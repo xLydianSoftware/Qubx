@@ -194,18 +194,14 @@ class SlackClient:
         """
         If you provide blocks yourself, we use them.
         Otherwise, build a compact, nice default:
-        - Header (message, optional emoji)
+        - Header (first line of the message, optional emoji), sections with the rest of it
         - Key/Value pairs (from metadata) as a two-column list
         - Context with env + timestamp
         """
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         title = f"{emoji} {message}" if emoji else message
 
-        blocks: list[dict] = []
-
-        # Header (if present)
-        if title:
-            blocks.append({"type": "header", "text": {"type": "plain_text", "text": title[:150]}})
+        blocks: list[dict] = _message_blocks(title)
 
         # Metadata -> bulleted lines (two columns per row using fields-style)
         if metadata:
@@ -270,6 +266,43 @@ class SlackClient:
             self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception as e:
             self._log_warning(f"Error during executor shutdown: {e}")
+
+
+# - Slack's caps on a header's and a section's text
+HEADER_TEXT_LIMIT = 150
+SECTION_TEXT_LIMIT = 3000
+
+
+def _message_blocks(text: str) -> list[dict]:
+    """A header with the first line of `text` and plain_text sections with the rest, so no text is cut off."""
+    head, _, rest = text.partition("\n")
+    if len(head) > HEADER_TEXT_LIMIT:
+        cut = head.rfind(" ", 0, HEADER_TEXT_LIMIT + 1)
+        cut = cut if cut > 0 else HEADER_TEXT_LIMIT
+        rest = head[cut:].lstrip(" ") + ("\n" + rest if rest else "")
+        head = head[:cut]
+    blocks: list[dict] = [{"type": "header", "text": {"type": "plain_text", "text": head}}] if head else []
+    rest = rest.strip("\n")
+    if rest:
+        blocks += [
+            {"type": "section", "text": {"type": "plain_text", "text": chunk}}
+            for chunk in _text_chunks(rest, SECTION_TEXT_LIMIT)
+        ]
+    return blocks
+
+
+def _text_chunks(text: str, limit: int) -> list[str]:
+    """`text` in chunks of at most `limit` characters, split between lines; a longer line is split inside."""
+    pieces: list[str] = []
+    for line in text.split("\n"):
+        pieces += [line[i : i + limit] for i in range(0, len(line), limit)] or [""]
+    chunks: list[str] = []
+    for piece in pieces:
+        if chunks and len(chunks[-1]) + 1 + len(piece) <= limit:
+            chunks[-1] += "\n" + piece
+        else:
+            chunks.append(piece)
+    return chunks
 
 
 def _cell_text(text: str, *, bold: bool = False, code: bool = False) -> dict[str, Any]:
