@@ -243,3 +243,51 @@ class TestSlackClient:
 
         # No way to test executor shutdown directly, but this shouldn't raise
         time.sleep(0.1)
+
+
+class TestBuildBlocks:
+    """The auto-built blocks keep the whole message within Slack's text caps (header 150, section 3000)."""
+
+    def _build(self, message: str, emoji: str | None = None, metadata: dict | None = None) -> list[dict]:
+        return SlackClient(bot_token="xoxb-test-token")._build_blocks(message=message, emoji=emoji, metadata=metadata)
+
+    @staticmethod
+    def _plain_sections(blocks: list[dict]) -> list[str]:
+        return [b["text"]["text"] for b in blocks if b["type"] == "section" and b["text"]["type"] == "plain_text"]
+
+    def test_short_one_line_message_is_only_a_header(self):
+        blocks = self._build("Bot started", emoji=":rocket:")
+        assert blocks[:-1] == [{"type": "header", "text": {"type": "plain_text", "text": ":rocket: Bot started"}}]
+        assert blocks[-1]["type"] == "context"
+
+    def test_long_multi_line_message_keeps_every_line(self):
+        lines = ["Rebalance report"] + [f"line {i}: " + "x" * 200 for i in range(40)]
+        blocks = self._build("\n".join(lines), metadata={"Status": "done"})
+
+        assert blocks[0] == {"type": "header", "text": {"type": "plain_text", "text": "Rebalance report"}}
+        sections = self._plain_sections(blocks)
+        assert len(sections) > 1
+        assert all(len(s) <= 3000 for s in sections)
+        assert "\n".join(sections) == "\n".join(lines[1:])
+        # - metadata and the context footer follow the message, as before
+        assert blocks[-2] == {"type": "section", "text": {"type": "mrkdwn", "text": "*Status*: `done`"}}
+        assert blocks[-1]["type"] == "context"
+
+    def test_one_line_over_150_continues_in_a_section(self):
+        line = " ".join(f"word{i}" for i in range(60))
+        blocks = self._build(line)
+
+        header = blocks[0]["text"]["text"]
+        assert len(header) <= 150
+        assert line[len(header)] == " "
+        assert header + " " + "".join(self._plain_sections(blocks)) == line
+
+    def test_one_line_over_3000_is_split_across_sections(self):
+        line = "y" * 7000
+        blocks = self._build(line)
+
+        header = blocks[0]["text"]["text"]
+        sections = self._plain_sections(blocks)
+        assert len(header) == 150
+        assert [len(s) for s in sections] == [3000, 3000, 850]
+        assert header + "".join(sections) == line
