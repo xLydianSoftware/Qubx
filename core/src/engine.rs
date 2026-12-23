@@ -197,6 +197,11 @@ impl Engine {
         self.agenda.cashflows = cashflows;
     }
 
+    /// Live: the next contracts to end; those before have.
+    pub fn settle(&mut self, settlements: Dated) {
+        self.agenda.settlements = settlements;
+    }
+
     /// Live: goes on where it stopped, up to `stop`.
     pub fn run_until(&mut self, stop: i64) {
         self.settings.stop = stop;

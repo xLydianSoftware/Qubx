@@ -118,7 +118,7 @@ class Ticking:
         self._written["fills"] = len(self.running.kernel.fills()["time"])
 
     async def trade(self, stop: int) -> None:
-        due = next_due(self.every, self.tail, self.now) if self.every else None
+        due = next_due(self.every, self.tail, self.now, self.store) if self.every else None
         listening = [asyncio.create_task(run) for run in (self.bars.run(lambda: None), self.events.run())]
         try:
             while self.now < stop:

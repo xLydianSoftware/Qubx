@@ -2,12 +2,13 @@
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from qx.data.tail import last_known
 from qx.live.exchange import Trade
 from qx.live.live import Does
 from qx.live.outbox import Outbox
@@ -33,11 +34,9 @@ def tell(store: Store, t: int, strategy: AnyStrategy, shown: Any, names: tuple[s
         store.record(t, "message", text=text)
 
 
-def last_prices(market: Market) -> np.ndarray:
-    """Of each instrument, from its last bar with a trade; NaN if the window has none."""
-    close = market.bars.close.values
-    last = len(close) - 1 - np.isfinite(close[::-1]).argmax(axis=0)
-    return close[last, np.arange(close.shape[1])]
+def with_last(prices: np.ndarray, names: Sequence[str], before: Mapping[str, float]) -> np.ndarray:
+    """`prices`, and where nobody has traded for so long that there is none, the last one `before`."""
+    return np.where(np.isnan(prices), [before.get(name, np.nan) for name in names], prices)
 
 
 class Unexplained(RuntimeError):
@@ -213,7 +212,7 @@ class Session:
         return Book(
             qty=column(account.qty),
             avg_price=column(account.avg_price),
-            mark=last_prices(market),
+            mark=with_last(last_known(market.bars.close.values), names, account.mark),
             bid=unknown,
             ask=unknown.copy(),
             bid_size=zeros.copy(),

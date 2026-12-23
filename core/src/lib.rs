@@ -166,6 +166,12 @@ impl Kernel {
         Ok(())
     }
 
+    fn settle(&mut self, settlements: DatedColumns) -> PyResult<()> {
+        let n = self.engine.venue.specs.len();
+        self.engine.settle(dated(settlements, n)?);
+        Ok(())
+    }
+
     fn run_until(&mut self, stop: i64) {
         self.engine.run_until(stop);
     }

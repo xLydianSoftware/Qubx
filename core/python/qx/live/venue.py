@@ -1,6 +1,6 @@
 """What a session on bars asks of a venue: the account, and that its orders get there."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from qx.live.exchange import Trade
@@ -27,7 +27,7 @@ class Command:
 class Account:
     """
     What the venue says, as `Book` has it: positions with average price and age, what each made by fees and funding,
-    how many orders are open, and money per account.
+    how many orders are open, and money per account. `mark`: last prices, however old.
     """
 
     time: int
@@ -39,6 +39,7 @@ class Account:
     orders: dict[str, int]
     equity: dict[str, float]
     deposits: dict[str, float]
+    mark: dict[str, float] = field(default_factory=dict)
 
 
 class Venue(Protocol):

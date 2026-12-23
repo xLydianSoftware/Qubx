@@ -10,13 +10,13 @@ from qx.data import Tail
 from qx.live.contract import Contract
 from qx.live.exchange import Trade
 from qx.live.live import Open
-from qx.live.session import last_prices
+from qx.live.session import with_last
 from qx.live.standing import Standing, position, standing
 from qx.live.venue import Account, Command
 from qx.orders import REDUCE_ONLY, TRANSFER
 
 # of all that a paper run keeps, on bars and on events; `src/engine/kept.rs` is part of it. A change takes a new number
-LAYOUT = 5
+LAYOUT = 6
 # a payment becomes known within this time
 LATEST = 86_400 * 10**9
 
@@ -24,7 +24,8 @@ LATEST = 86_400 * 10**9
 class Paper:
     """
     A `Venue` for linear contracts that trade all day. It charges fees and the funding the tail was told of, and does
-    not liquidate. An instrument whose bars are late trades later, at the time and price it would have.
+    not liquidate. An instrument whose bars are late trades later, at the time and price it would have. What an
+    exchange has taken off is paid out at its last price.
     `capital`: of one account, or by account, for a tail whose instruments name theirs.
     With what `kept` returned it goes on from there; the tail must have the bars and payments since.
     """
@@ -35,8 +36,10 @@ class Paper:
         self.now = tail.began
         if odd := [s.name for s in tail.instruments if s.inverse or s.auctions]:
             raise ValueError(f"paper trading knows only linear contracts without sessions, not {', '.join(odd)}")
-        last = self._marks(self.now)
-        self.contracts = {s.name: Contract(replace(s, tiers=()), self.now, last[s.name]) for s in tail.instruments}
+        self.contracts = {
+            s.name: Contract(replace(s, tiers=()), self.now, last)
+            for s, last in zip(tail.instruments, tail.last(self.now).tolist(), strict=True)
+        }
         self._charged: set[tuple[int, str]] = set()
         if kept:
             self._resume(kept)
@@ -88,9 +91,14 @@ class Paper:
         cells = [prices.columns[c].values for c in ("open", "high", "low", "close")]
         found = []
         for i, (name, contract) in enumerate(self.contracts.items()):
-            known = min(t, self.tail.since(self.tail.fills, name).value)
+            known, over = min(t, self.tail.since(self.tail.fills, name).value), self.tail.gate.ends[name]
             for k in np.flatnonzero((prices.starts >= contract.clock) & (prices.end <= known)):
+                if prices.end[k] > over:
+                    contract.settle(over)
                 found += contract.meet(int(prices.starts[k]), int(prices.end[k]), tuple(c[k, i] for c in cells))
+            if known >= over:
+                contract.settle(over)
+                found += contract.pass_to(max(over, contract.clock))
         self._charge()
         self._share()
         return sorted(found, key=lambda trade: trade.time)
@@ -107,6 +115,7 @@ class Paper:
             orders={name: c.open_orders for name, c in each},
             equity=self.equity,
             deposits=dict(self.deposits),
+            mark={name: c.mark for name, c in each},
         )
 
     def orders(self) -> list[Open]:
@@ -146,7 +155,7 @@ class Paper:
 
     def _price(self) -> None:
         """The lake may end before the start: what the feed has filled in since is known now."""
-        unknown = {name: c for name, c in self.contracts.items() if np.isnan(c.book["mark"][0])}
+        unknown = {name: c for name, c in self.contracts.items() if np.isnan(c.mark)}
         for clock in {c.clock for c in unknown.values()}:
             last = self._marks(clock)
             for name, contract in unknown.items():
@@ -165,4 +174,5 @@ class Paper:
                 self.funding[name] -= held * marks[time][name] * contract.spec.multiplier * rate
 
     def _marks(self, t: int) -> dict[str, float]:
-        return dict(zip(self.tail.names, last_prices(self.tail.window(t)).tolist(), strict=True))
+        met = {name: c.mark for name, c in self.contracts.items()}
+        return dict(zip(self.tail.names, with_last(self.tail.last(t), self.tail.names, met).tolist(), strict=True))
