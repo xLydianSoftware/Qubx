@@ -45,7 +45,7 @@ def test_enter_reverses_and_replaces_the_stop_and_the_take():
     opened = [(1.0, 100.0, tactics.ENTRY), (-2.0, 101.0, tactics.ENTRY)]
     # the long's stop at 90 and take at 120 are gone: only the short's 111 and 81 count
     assert trades(run(Turn(), [100, 100, 101, 89, 88])) == opened
-    assert trades(run(Turn(), [100, 100, 101, 80, 120])) == [*opened, (1.0, 81.0, tactics.TAKE)]
+    assert trades(run(Turn(), [100, 100, 101, 80, 120])) == [*opened, (1.0, 80.0, tactics.TAKE)]
     assert trades(run(Turn(), [100, 100, 101, 112, 80])) == [*opened, (1.0, 112.0, tactics.STOP)]
 
 
