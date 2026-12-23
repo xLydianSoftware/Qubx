@@ -7,7 +7,8 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from qx.live.logs import logs
-from qx.live.rows import Row
+from qx.live.rows import Instruments, Row
+from qx.live.sinks import Unwritable
 from qx.live.store import Record
 
 WAITS = "-c statement_timeout=10000 -c timezone=UTC"
@@ -61,11 +62,12 @@ class Postgres:
     ):
         self.url, self.run, self.prefix, self.market = url, name, prefix, market
         self.whose = (run_id, account, strategy)
+        self.known = Instruments()
         self._made = False
         self._open: psycopg.Connection[Any] | None = None
 
     def write(self, records: list[Record]) -> None:
-        found = [(record, its) for record in records if (its := logs(record, self.market))]
+        found = [(record, its) for record in records if (its := logs(record, self.market, self.known))]
         if not found:
             return
         try:
@@ -75,6 +77,8 @@ class Postgres:
                 for table in NUMBERS:
                     here = (row for record, its in found if record.id in new for row in its.get(table, ()))
                     self._insert(db, table, list(here))
+        except (psycopg.DataError, psycopg.IntegrityError) as why:
+            raise Unwritable(str(why)) from why
         except psycopg.Error:
             self.close()
             raise

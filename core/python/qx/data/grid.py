@@ -3,7 +3,7 @@
 import numba
 import numpy as np
 
-RULES = {"only": 0, "first": 1, "last": 2, "sum": 3, "min": 4, "max": 5, "avg": 6, "count": 7}
+CODES = {"only": 0, "first": 1, "last": 2, "sum": 3, "min": 4, "max": 5, "avg": 6, "count": 7}
 BAND = 256
 
 

@@ -24,9 +24,14 @@ def described(run: Any) -> dict[str, Any]:
     kind = type(run.strategy)
     if kind.__module__ == "__main__" or "<locals>" in kind.__qualname__:
         lost.append(f"the class {kind.__qualname__}, which is not in a module")
-    parameters = {f.name: _plain(getattr(run.strategy, f.name), f.name, lost) for f in fields(run.strategy) if f.init}
+    parameters = parameters_of(run.strategy, lost)
     about = {"strategy": f"{kind.__module__}:{kind.__qualname__}", "parameters": parameters, **out}
     return about | ({"not_saved": lost} if lost else {})
+
+
+def parameters_of(strategy: AnyStrategy, lost: list[str]) -> dict[str, Any]:
+    """In plain values. What has none is None, and named in `lost`."""
+    return {f.name: _plain(getattr(strategy, f.name), f.name, lost) for f in fields(strategy) if f.init}
 
 
 def restored(about: dict[str, Any]) -> dict[str, Any]:

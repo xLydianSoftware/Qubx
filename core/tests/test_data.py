@@ -220,6 +220,15 @@ def test_a_new_snapshot_is_read_and_the_old_one_can_be_asked_for(fake):
     np.testing.assert_allclose(again.f.flow.values, old)
 
 
+def test_the_age_of_what_is_known_of_the_lake_is_logged(fake, caplog):
+    caplog.set_level("INFO", "qx.data.lakes")
+    load({"f": Stream("flow", "1D")})
+    fresh = len(caplog.records)
+    load({"f": Stream("flow", "1D")})
+    said = [r.getMessage() for r in caplog.records[fresh:]]
+    assert any("flow_1m as the lake had it 0 days 00:00" in line for line in said)
+
+
 def test_funding_is_events_in_time_order(fake):
     flows = load({}).cashflows
     assert (np.diff(flows.time) >= 0).all()

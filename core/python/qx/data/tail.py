@@ -8,6 +8,7 @@ import pandas as pd
 
 from qx.data.catalog import LAKE, Catalog, about
 from qx.data.fees import Fees
+from qx.data.instruments import Instruments
 from qx.data.loader import Columns, again, load
 from qx.data.source import Source
 from qx.live.gate import Gate
@@ -76,10 +77,11 @@ class Tail:
             columns |= OHLC if name == self.fills else set()
             self._series[name] = _Rows(table, what, self.reach, self.began - self.first + LATE, columns)
         self.names, self.instruments = self._market.names, self._market.instruments
-        # funding since `first`: (time, instrument) -> rate
+        # funding since `first` that nobody has taken yet: (time, instrument) -> rate
         self.payments: dict[tuple[int, str], float] = {}
         # a table with one value for all has one series, `all`
-        self.gate = Gate(frozenset((s, i) for s, rows in self._series.items() for i in rows.instruments), wait)
+        series = frozenset((s, i) for s, rows in self._series.items() for i in rows.instruments)
+        self.gate = Gate(series, wait, self.listing_ends(self.began))
         for name, rows in self._series.items():
             for i in range(len(rows.instruments)):
                 self._tell(name, rows, i)
@@ -99,7 +101,10 @@ class Tail:
         return found
 
     def add(self, stream: str, instrument: str, end, values: Mapping[str, float | np.ndarray]) -> None:
-        """One or more final bars: when they end, and arrays or numbers per column. The latest wins."""
+        """
+        One or more final bars: when they end, and arrays or numbers per column. A bar that is told again changes
+        nothing, since a decision may have been made on it.
+        """
         rows = self._series[stream]
         i = rows.place[instrument]
         rows.put(i, np.atleast_1d(np.asarray(end, np.int64)), values)
@@ -113,9 +118,21 @@ class Tail:
         self._tell(stream, rows, i)
 
     def pay(self, instrument: str, time: int, rate: float) -> None:
-        """What a perpetual paid. A window does not show it; it is for who keeps the account."""
+        """
+        What a perpetual paid. A window does not show it; it is for who keeps the account, who takes it out of
+        `payments`. It may be told again, for a day.
+        """
         if time > self.first:
             self.payments[time, instrument] = rate
+
+    def last(self, t: int) -> np.ndarray:
+        """The last price of each instrument up to `t`, NaN for one without a trade in all that is kept."""
+        return self._series[self.fills].last("close", t)
+
+    def listing_ends(self, now: int) -> dict[str, int]:
+        """When the listing of each instrument ends, as is known now. This may ask for the listings and take a while."""
+        known = Instruments()
+        return {name: known.find(name, now).delisted for name in self.names}
 
     def window(self, t: int) -> Market:
         """Views, not copies: a row that comes late shows in the windows that were given out before."""
@@ -137,6 +154,13 @@ class _Known:
 
     until: int
     ahead: list[tuple[int, int]] = field(default_factory=list)
+
+    def lacks(self, end: np.ndarray) -> np.ndarray:
+        """Of bars that end then."""
+        lacks = end > self.until
+        for start, stop in self.ahead:
+            lacks &= (end <= start) | (end > stop)
+        return lacks
 
     def add(self, start: int, stop: int) -> None:
         if start > self.until:
@@ -180,7 +204,7 @@ class _Rows:
             raise ValueError(f"{self.name}: a bar came without {', '.join(sorted(lacking))}")
         self._extend(int(end.max()))
         edges = self.edges[: self.rows + 1]
-        kept = end > edges[0]
+        kept = (end > edges[0]) & self.known[i].lacks(end)
         at = np.searchsorted(edges, end[kept])
         if (stray := edges[np.minimum(at, self.rows)] != end[kept]).any():
             raise ValueError(f"{self.name}: no bar ends at {pd.Timestamp(end[kept][stray][0])}")
@@ -198,6 +222,9 @@ class _Rows:
         end = edges[first + 1 : last + 1] + self.delay
         columns = {c: Panel(v[first:last], end, self.instruments) for c, v in self.values.items()}
         return self._like(columns, edges[first:last])
+
+    def last(self, column: str, t: int) -> np.ndarray:
+        return last_known(self.values[column][: np.searchsorted(self.edges[1 : self.rows + 1], t, side="right")])
 
     def due(self, time: int) -> int:
         """When the first bar after `time` ends."""
@@ -226,6 +253,14 @@ class _Rows:
                 self.values[c][: self.rows - left] = old[kept]
         self.edges[rows + 1 - len(new) : rows + 1] = new
         self.rows = rows
+
+
+def last_known(values: np.ndarray) -> np.ndarray:
+    """Of each column the last value that is there; NaN if there is none."""
+    if not len(values):
+        return np.full(values.shape[1], np.nan)
+    last = len(values) - 1 - np.isfinite(values[::-1]).argmax(axis=0)
+    return values[last, np.arange(values.shape[1])]
 
 
 def _runs(places: np.ndarray) -> Iterator[tuple[int, int]]:

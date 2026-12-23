@@ -6,6 +6,7 @@ is, also next to a column `base`; `ts_recv` is when a row was received.
 """
 
 import json
+import logging
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -16,6 +17,8 @@ import pyarrow as pa
 from qx.data.settings import cache_dir
 from qx.data.source import About, Part, Wanted
 from qx.data.store import write_atomic
+
+logger = logging.getLogger(__name__)
 
 
 class Lake:
@@ -35,6 +38,8 @@ class Lake:
         snapshot = version
         if snapshot is None and self._fresh(head):
             snapshot = json.loads(head.read_text())
+            age = pd.Timedelta(seconds=round(time.time() - head.stat().st_mtime))
+            logger.info("%s as the lake had it %s ago: Catalog(max_age=...) asks again sooner", table, age)
         path = self._home / f"{table}@{snapshot}.json"
         if path.exists():
             about = json.loads(path.read_text())

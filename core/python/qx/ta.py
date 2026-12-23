@@ -77,7 +77,7 @@ def indicator(*start: float, outputs: int = 1) -> Callable[[Callable], Indicator
             last = np.empty((width, window + 1))  # the last value of each bar in the window, and of this one
             for k in range(len(x)):
                 for i in range(width):
-                    if np.isnan(x[k, i]):
+                    if not np.isfinite(x[k, i]):
                         out[:, k, i] = nan
                         continue
                     if n[i] < 0 or bar[k] != now[i]:
@@ -174,7 +174,7 @@ def _walk_highest(x, bar, out, window, params):
         for i in range(width):
             value = x[k, i]
             out[0, k, i] = nan
-            if np.isnan(value):
+            if not np.isfinite(value):
                 continue
             if n[i] < 0 or bar[k] != now[i]:
                 if n[i] >= 0:

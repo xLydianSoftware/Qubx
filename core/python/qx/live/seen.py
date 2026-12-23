@@ -6,7 +6,7 @@ from importlib import metadata
 from typing import Any
 
 from qx.live.live import Live, Open
-from qx.live.rows import instrument, iso
+from qx.live.rows import iso
 from qx.live.standing import Position
 from qx.strategy import AnyStrategy
 
@@ -17,14 +17,16 @@ UNKNOWN = ("instrument_leverage", "max_instrument_leverage", "max_notional", "in
 def state(live: Live, t: int) -> dict[str, Any]:
     """The money of an account for all exchanges is with the first one."""
     account, heard = live.standing(t), live.pulse(t)["heard"]
-    accounts = account["accounts"]
+    accounts, quotes = account["accounts"], {i.name: i.quote for i in live.instruments}
     exchanges: dict[str, Any] = {}
     for name, p in account["positions"].items():
+        if name not in quotes:  # it has left the universe
+            continue
         exchange, _, symbol = name.partition(":")
         if exchange not in exchanges:
             whole = p["account"] == exchange or not exchanges
             money = accounts[p["account"]]["equity"] if whole else 0.0
-            exchanges[exchange] = _exchange(p["account"], money, instrument(name)["quote"])
+            exchanges[exchange] = _exchange(p["account"], money, quotes[name])
         its, equity = exchanges[exchange], accounts[p["account"]]["equity"]
         leverage = p["worth"] / equity if equity > 0 else 0.0
         its["positions"][symbol] = _position(p, leverage)

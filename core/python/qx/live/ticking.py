@@ -11,18 +11,18 @@ import pandas as pd
 
 from qx.data import Tail
 from qx.events import Keeper
+from qx.live.begun import begin, tell_lost
 from qx.live.beside import Beside
-from qx.live.feed import EventFeed, Feed, live_data
+from qx.live.feed import EventFeed, Feed, connections, live_data
 from qx.live.live import Does, Open, Pulse
-from qx.live.loop import left_in, listen, next_due
+from qx.live.loop import HELD_UP, left_in, listen, next_due
 from qx.live.paper import LATEST, LAYOUT
 from qx.live.running import Running
-from qx.live.session import tell
+from qx.live.session import checked, tell, without_orders
 from qx.live.standing import Standing, position, standing
 from qx.live.store import Store
 from qx.market import Market
 from qx.orders import REFUSALS
-from qx.schedule import after
 from qx.simulate import Latency
 from qx.strategy import AnyStrategy
 
@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 # seconds; events keep their own times however long they wait for the engine
 PIECE = 0.05
 QUIET = 60 * 10**9  # without any event for so long, something is wrong
+AHEAD = 5 * 10**9  # further ahead of the clock than this, the last event says that the clock was set back
+SAVE = 10**9  # so long nothing is saved while nothing happens that the journal has
 PAPER = "paper on events"  # what a run is saved as
 # what the lake calls them, and whether they have all levels
 FILLS: dict[tuple[str, ...], bool] = {("quotes", "trades"): False, ("orderbook_updates_l2", "trades"): True}
@@ -49,12 +51,12 @@ def paper_on_events(
 ) -> None:
     """
     Trades live events with paper money from now on. `latency` begins when we hear of something, so it should hold the
-    whole way to the venue and back. A decision with late bars is left out. With the journal of a run that ended,
-    however it did, it goes on, as after a lost connection: what happened in between nobody saw. `seen`: a folder for
-    the events, as `Run.paper` says.
+    whole way to the venue and back. With the journal of a run that ended, however it did, it goes on, as after a lost
+    connection: what happened in between nobody saw. `seen`: a folder for the events, as `Run.paper` says.
     """
     if tuple(fills) not in FILLS:
         raise ValueError(f"live there are these events: {', '.join(map(str, FILLS))}; not {tuple(fills)}")
+    checked(strategy)
     with beside.store() as store:
         kept = left_in(store, PAPER, capital)
         known = begins(kept["time"], kept["decided"]) if kept else None
@@ -63,10 +65,11 @@ def paper_on_events(
         events = live.events(tail.names, deep=FILLS[tuple(fills)])
         running = Running(strategy, _on_events(tail, tail.began), tail.began, capital, latency)
         paper = Ticking(strategy, tail, bars, events, running, store, Keeper(seen) if seen else None)
-        if kept:
-            paper.resume(kept)
         with store.step():
-            store.record(tail.began, "start", capital=capital)
+            about = begin(store, tail.began, strategy, running.instruments)
+            if kept:
+                paper.resume(kept)
+            store.record(tail.began, "start", capital=capital, **about)
             paper.save()
         beside.run(paper, tail.began + pd.Timedelta(duration).value)
 
@@ -87,6 +90,7 @@ class Ticking:
         self.tail, self.bars, self.events, self.running, self.store = tail, bars, events, running, store
         self.keeper = keeper
         self.strategy, self.names, self.every = strategy, running.names, strategy.schedule()
+        self.instruments = running.instruments
         self.paused = False
         self._delay: float | None = None
         self._paid: set[tuple[int, str]] = set()
@@ -95,22 +99,25 @@ class Ticking:
         self._multipliers = [i.multiplier for i in running.instruments]
         self.began = self.now = self._heard = tail.began
         self._came = 0
+        self._saved = (0, 0)  # when, and up to which record
 
     def save(self) -> None:
         engine = self.running.kept()
         since = begins(self.now, engine["decided"]) - LATEST
+        self._paid = {p for p in self._paid if p[0] > since}
         own = {
             "layout": LAYOUT,
             "began": self.began,
             "time": self.now,
             "capital": float(self.running.book["deposits"][0]),
             "held": self._held,
-            "paid": [p for p in self._paid if p[0] > since],
+            "paid": list(self._paid),
         }
         self.store.save_state(PAPER, self.now, own | engine)
+        self._saved = (self.now, self.store.newest())
 
     def resume(self, kept: dict[str, Any]) -> None:
-        self.running.resume(kept, lambda t: _on_events(self.tail, t))
+        tell_lost(self.store, kept["time"], self.running.resume(kept, lambda t: _on_events(self.tail, t)))
         self.began, self.now = kept["began"], kept["time"]
         self._paid = {(time, name) for time, name in kept["paid"]}
         self._held = kept["held"]
@@ -118,7 +125,7 @@ class Ticking:
         self._written["fills"] = len(self.running.kernel.fills()["time"])
 
     async def trade(self, stop: int) -> None:
-        due = next_due(self.every, self.tail, self.now) if self.every else None
+        due = self._next(self.now)
         listening = [asyncio.create_task(run) for run in (self.bars.run(lambda: None), self.events.run())]
         try:
             while self.now < stop:
@@ -135,11 +142,19 @@ class Ticking:
                 with self.store.step():
                     self._pay(self.now)
                     self.running.meet(happened, self.now)
-                    if self.every and due is not None and self.tail.gate.ready(due, self.now):
+                    if due is not None and self.now > self.tail.gate.deadline(due) + HELD_UP:
+                        due = self._next(due - 1)
+                    elif due is not None and self.tail.gate.ready(due, self.now):
                         self._decide(due, self.now)
-                        due = after(self.every, due)
+                        due = self._next(due)
                     self._write()
-                    self.save()
+                    # what is in the journal and what is held are of the same moment
+                    if self.now - self._saved[0] > SAVE or self.store.newest() > self._saved[1]:
+                        self.save()
+            self._save_last()
+        except asyncio.CancelledError:
+            self._save_last()  # it waited, so its last step is whole
+            raise
         finally:
             for task in listening:
                 task.cancel()
@@ -147,14 +162,21 @@ class Ticking:
             if self.keeper:
                 self.keeper.flush()
 
+    def _next(self, since: int) -> int | None:
+        return next_due(self.every, self.tail, since, self.store) if self.every else None
+
+    def _save_last(self) -> None:
+        with self.store.step():
+            self.save()
+
     def _decide(self, due: int, now: int) -> None:
-        late = sorted(map(list, self.tail.gate.open(due)))
-        if self.paused:
-            self.store.record(due, "hold", late=late, paused=True)
+        open = self.tail.gate.open(due)
+        late = sorted(map(list, open))
+        if self.paused or (late and self.strategy.late() == "hold"):
+            self.store.record(due, "hold", late=late, paused=self.paused)
             return
-        if late:
-            logger.warning("%s: no decision, late are %s", pd.Timestamp(due), late)
-        elif shown := self.running.decide(_on_events(self.tail, due), due, now):
+        stale = without_orders(open, self.names)
+        if shown := self.running.decide(_on_events(self.tail, due), due, now, stale):
             tell(self.store, due, self.strategy, shown, self.names)
         self._delay = (now - due) / 1e9
         book = self.running.book
@@ -163,17 +185,24 @@ class Ticking:
 
     def _pay(self, now: int) -> None:
         """A payment is for what is held when we hear of it, a minute after its time."""
-        news = {payment for payment in self.tail.payments if payment[0] > self.began} - self._paid
-        self._paid |= news
-        self.running.pay(now, {name: self.tail.payments[time, name] for time, name in news})
+        if not self.tail.payments:
+            return
+        told = self.tail.payments.copy()
+        self.tail.payments.clear()
+        news = sorted(payment for payment in told.keys() - self._paid if payment[0] > self.began)
+        self._paid |= set(news)
+        self.running.pay(now, [(name, told[time, name]) for time, name in news])
 
     def pulse(self, t: int) -> Pulse:
         late, heard = self.tail.gate.late(t), self.tail.heard()
         if t - self._heard > QUIET:
             late = [*late, "events"]
+        if self.now - t > AHEAD:
+            late = [*late, "clock"]
         for exchange in {name.partition(":")[0] for name in self.names}:
             heard.setdefault(exchange, {})["events"] = self._heard
-        return Pulse(waiting=self._came, late=late, delay=self._delay, heard=heard)
+        fare = connections(self.bars, self.events)
+        return Pulse(waiting=self._came, late=late, delay=self._delay, connections=fare, heard=heard)
 
     def orders(self) -> list[Open]:
         return self.running.orders()

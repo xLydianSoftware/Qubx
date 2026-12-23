@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from importlib.metadata import entry_points
-from typing import Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from qx.data import Source, Tail, settings
 from qx.events import Events
@@ -28,6 +28,21 @@ class EventFeed(Protocol):
     def take(self) -> tuple[Events, int]:
         """What came since the last time, and the time now: all that comes later is not before it."""
         ...
+
+
+# by connection, how often it was `connected`, `failed` to be, had a message that was `torn`, or one that `raised`
+type Counts = dict[str, dict[str, int]]
+
+
+@runtime_checkable
+class Counted(Protocol):
+    """A `Feed` or `EventFeed` that says how its connections fare."""
+
+    def connections(self) -> Counts: ...
+
+
+def connections(*feeds: Any) -> Counts:
+    return {name: seen for feed in feeds if isinstance(feed, Counted) for name, seen in feed.connections().items()}
 
 
 class LiveData(Protocol):

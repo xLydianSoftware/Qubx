@@ -11,12 +11,12 @@ from qx.data.catalog import SourceTable
 from qx.data.reading import POOL, by_symbol, read
 from qx.data.source import Part
 from qx.data.store import Block
+from qx.schedule import DAY
 
 # read from the source at once, by the size of the parts; their rows are in memory until they are written
 PERIODS, ROWS = 6, 70_000_000
 # a table with fewer rows a month is kept by the year
 SMALL = 100_000
-DAY = 86_400 * 10**9
 
 
 @dataclass(frozen=True)

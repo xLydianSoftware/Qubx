@@ -57,8 +57,10 @@ class Actions:
 
 class Control:
     """
-    GET /health: the process answers. GET /ready: 503 until the run trades, and while data are late or its copy fails.
-    GET /actions, POST /actions/<name> with `{"params": {..}}`. There is no password: who reaches the port can trade.
+    GET /health: 503 when the thread that trades has stood still for minutes.
+    GET /ready: 503 until the run trades, and while data are late or its copy fails.
+    GET /actions, POST /actions/<name> with `{"params": {..}}`. There is no password: every program that
+    reaches the port can trade. A page in a browser cannot, since a browser says where a request comes from.
     """
 
     def __init__(self, at: str, name: str):
@@ -66,6 +68,7 @@ class Control:
         self.name = name
         self.listed: list[dict[str, Any]] | None = None
         self.ready: Callable[[], bool] = lambda: False
+        self.alive: Callable[[], bool] = lambda: True
         self.ask: Callable[[str, dict[str, Any]], Future[Any]] | None = None  # None: it does not trade yet, or any more
         self._server = ThreadingHTTPServer((host or "127.0.0.1", int(port)), _answering(self))
         self._server.daemon_threads = True
@@ -82,7 +85,7 @@ class Control:
 
     def get(self, path: str) -> tuple[int, Any]:
         if path == "/health":
-            return 200, {"status": "ok"}
+            return (200, {"status": "ok"}) if self.alive() else (503, {"detail": "it stands still"})
         if path == "/ready":
             return (200, {"status": "ready"}) if self.ready() else (503, {"detail": "not_ready"})
         if path != "/actions":
@@ -124,6 +127,8 @@ def _answering(control: Control) -> type[BaseHTTPRequestHandler]:
             self._say(*control.get(self.path))
 
         def do_POST(self) -> None:
+            if self.headers.get("Origin") or self.headers.get_content_type() != "application/json":
+                return self._say(403, {"detail": "it takes application/json, and nothing from a page in a browser"})
             size = int(self.headers.get("Content-Length", 0))
             if size > LONGEST:
                 return self._say(413, {"detail": "too long"})

@@ -18,7 +18,7 @@ YEAR = pd.Timedelta("365D").value
 
 
 def later(close: Panel, rows: int) -> Panel:
-    """The return of the `rows` rows after each one."""
+    """The return of the `rows` rows after each one. It looks ahead by design."""
     price = close.floats()
     out = np.full(close.shape, np.nan)
     out[:-rows] = price[rows:] / price[:-rows] - 1

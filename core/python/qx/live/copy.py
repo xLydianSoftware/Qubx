@@ -47,6 +47,7 @@ class Copy:
         self.name, self.waits, self.patience = name, waits, patience
         self.trouble: str | None = None  # why the last write failed
         self.since = monotonic()  # when it last had everything
+        self.place = 0  # the last record that it has for certain
         self.overtaken: Overtaken | None = None  # the run must end
         self.seen: dict[str, dict[str, Any]] = {}  # for those who look at the run, as `state:<name>:<key>`
         self._seen: dict[str, dict[str, Any]] = {}  # those that are written
@@ -129,7 +130,7 @@ class Copy:
                 if (version := store.version()) != seen:
                     place, seen = self._write(store, place), version
                 self._show()
-                failed, self.trouble, self.since = 0, None, monotonic()
+                failed, self.trouble, self.since, self.place = 0, None, monotonic(), place or 0
             except Overtaken as why:
                 self.overtaken, self.trouble = why, str(why)
                 logger.error("%s", why)

@@ -110,7 +110,8 @@ class Own(Listing):
 class Instruments:
     """Listings by exchange, read when first asked for."""
 
-    def __init__(self):
+    def __init__(self, max_age: str = MAX_AGE):
+        self._max_age = pd.Timedelta(max_age).total_seconds()
         self._known: dict[str, list[Listing]] = {}
 
     def of(self, exchange: str) -> list[Listing]:
@@ -134,7 +135,7 @@ class Instruments:
         """The snapshot on disk, one file per exchange."""
         home = settings.cache_dir() / "instruments-2"
         stamp = home / "read"
-        if not stamp.exists() or time.time() - stamp.stat().st_mtime > pd.Timedelta(MAX_AGE).total_seconds():
+        if not stamp.exists() or time.time() - stamp.stat().st_mtime > self._max_age:
             for exchange, rows in _download().items():
                 write_atomic(home / f"{exchange}.json", json.dumps(rows).encode())
             write_atomic(stamp, b"")

@@ -125,7 +125,10 @@ some_name = "some_package:SomeData"  # called with the other settings as a dict 
 - **`offers("funding")`** is asked with a table's name without venue, length and column; prices are always `ohlc`.
 - **`feed`** gets the streams as the strategy wrote them, so it also makes the bars that `every` and `how` ask for, as `load` would.
 - **What a feed tells the tail:** `add` for rows that are final, `quiet` for a time without any, `pay` for funding. It begins where
-  `tail.since` says, and with payments at `tail.first`, which lies before the start when a run goes on. Rows may come twice and in any order.
+  `tail.since` says, and with payments at `tail.first`, which lies before the start when a run goes on. Rows may come twice and in any order; the first
+  one of its time counts, so tell none that may still change.
+- **`connections()`** is for a feed that has some, as `Counted` in `live/feed.py` describes it: how often each failed or sent what cannot
+  be read goes into the journal's `health`.
 - **`history`** is a source as above, with the lake's table names. A part that still grows, such as today's, says `settled=False`.
 
 **Real orders:** write what `live/exchange.py` lists; `live/ledger.py` keeps the orders on it. Between the ledger and a run a `Venue` is

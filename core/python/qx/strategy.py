@@ -48,6 +48,7 @@ from qx.panel import Panel
 from qx.schedule import Schedule
 
 # in what `signals` returns and `decide` reads: given as a Panel, read as an array of these
+# to a type checker they are Any: numba reads one value or an array by the same name, which no type says
 Floats = Annotated[np.ndarray | Any, float]
 Ints = Annotated[np.ndarray | Any, int]
 Bools = Annotated[np.ndarray | Any, bool]
@@ -119,6 +120,13 @@ class Base(Generic[Seen]):
         """Live, when bars are late: "skip" leaves out the late instruments, "hold" the whole decision, for pairs."""
         return "skip"
 
+    def saved_as(self) -> str:
+        """
+        Live, the name that a journal has for this strategy and its state: that of its class. A class that is renamed
+        or moved and should go on with its journal gives the old name here.
+        """
+        return type(self).__name__
+
     def says(self, shown: Any, names: tuple[str, ...]) -> str | None:
         """
         Live, after each decision: a message to people about what `shows` returned, or nothing. It is not compiled, and
@@ -167,10 +175,10 @@ class Base(Generic[Seen]):
         """The parameters that the callbacks can read, as their `self`."""
         values = {}
         for f in fields(self):
-            value = getattr(self, f.name)
+            value = plain(getattr(self, f.name))
             if isinstance(value, (bool, int, float)) or hasattr(value, "_fields"):
                 values[f.name] = value
-            elif isinstance(value, tuple) and value and all(isinstance(v, (int, float)) for v in value):
+            elif isinstance(value, tuple) and value and all(isinstance(plain(v), (int, float)) for v in value):
                 values[f.name] = np.asarray(value, dtype=float)
         params = bundle("Params", values)
         return with_methods(type(params), type(self), tuple(filter(None, callbacks(self))))(*params)
@@ -237,6 +245,12 @@ class StatefulStrategy(Base[Seen], Generic[Seen, State]):
 
     def shows(self, x: Seen, book: Book, state: State) -> Any:
         raise NotImplementedError
+
+
+def plain(value: Any) -> Any:
+    """A number of numpy, such as one of `np.arange`, as Python's own."""
+    number = isinstance(value, (np.bool_, np.integer, np.floating)) and not isinstance(value, np.timedelta64)
+    return value.item() if number else value
 
 
 def zeros[S](kind: type[S], d: Market) -> S:

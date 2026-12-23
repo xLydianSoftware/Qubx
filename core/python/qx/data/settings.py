@@ -7,6 +7,8 @@ from pathlib import Path
 
 ACCOUNT = "r2"
 LIVE = "QUBX_LIVE_DATA__"
+# to the lake at once: more do not fill the network better
+REQUESTS = 48
 
 
 @cache

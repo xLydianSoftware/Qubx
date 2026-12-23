@@ -151,12 +151,13 @@ def test_across_instruments(ours, theirs):
 
 @pytest.mark.parametrize("count", [3, 10, 20])
 def test_bins_are_quantile_cuts(count):
-    # whole numbers keep pandas' edges exact when the number of cells less one is a multiple of `count`
+    # whole numbers keep the edges exact when the number of cells less one is a multiple of `count`
     rng = np.random.default_rng(count)
     values = np.array([rng.permutation(4 * count + 1) // (1 + t % 4) for t in range(50)], dtype=float)
     p = Panel(values, np.arange(1, 51), tuple(map(str, range(values.shape[1]))))
-    cut = p.frame().apply(lambda row: pd.qcut(row, count, labels=False, duplicates="drop"), axis=1)
-    same(cs.bins(p, count), cut)
+    edges = [np.unique(np.sort(row)[:: len(row) // count]) for row in values]
+    cut = [pd.cut(row, at, labels=False, include_lowest=True) for row, at in zip(values, edges, strict=True)]
+    same(cs.bins(p, count), pd.DataFrame(cut))
 
 
 def test_bins_of_a_constant_row_are_unknown():
@@ -166,7 +167,10 @@ def test_bins_of_a_constant_row_are_unknown():
 def test_groups_and_regressions():
     groups = {name: f"g{i % 3}" for i, name in enumerate(X.instruments) if i != 11}
     labels = pd.Series(groups).reindex(x.columns)
-    same(cs.neutralize(X, groups), x.where(labels.notna(), axis=1) - x.T.groupby(labels).transform("mean").T)
+    same(
+        cs.neutralize(X, groups),
+        x.loc[:, labels.notna()].reindex(columns=x.columns) - x.T.groupby(labels).transform("mean").T,
+    )
     left = cs.residual(X, Y)
     assert np.nanmax(np.abs(cs.corr(left, Y.where(~np.isnan(left.values))))) < 1e-9
     np.testing.assert_allclose(cs.sum(cs.scale(X, 2.0).like(abs(cs.scale(X, 2.0)))), 2.0)

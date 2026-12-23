@@ -28,18 +28,18 @@ mod venue;
 
 use std::panic::AssertUnwindSafe;
 
-use numpy::{Element, PyArray1, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{Element, PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyTuple};
 
 use book::Book;
 use engine::{Engine, Settings, Transfers};
-use input::{at_once, bars, dated, events, limited, ticks, way, DatedColumns, LimitColumns, Times, WayColumns};
+use input::{at_once, dated, limited, ticks, way, DatedColumns, LimitColumns, Times, WayColumns};
 use instrument::Instrument;
 use limits::Limits;
-use market::Agenda;
-use order::{Kind, Order};
+use market::{Agenda, Dated};
+use order::{code, made, news, Kind, Order, REFUSALS};
 use protection::{Guard, Protection};
 use venue::Venue;
 
@@ -50,7 +50,8 @@ static MEMORY: memory::Memory = memory::Memory;
 struct Kernel {
     engine: Box<Engine>,
     /// The numpy arrays the engine points into.
-    _inputs: (PyObject, PyObject, PyObject),
+    _inputs: Py<PyTuple>,
+    _fed: Option<Py<PyTuple>>,
 }
 
 /// A numpy array over engine memory; it keeps the kernel alive.
@@ -78,64 +79,78 @@ macro_rules! columns {
 
 #[pymethods]
 impl Kernel {
+    /// On bars it takes `bars` and `costs`, on events `events`, `queue` and `wakes`. What is left out does not happen.
     #[new]
-    #[pyo3(signature = (*, instruments, accounts, capital, converter, prices, rows, cashflows, settlements, decisions, signals, report_at, start, stop, latency, leverage, limits, protection, transfers, notify_fills, notify_orders))]
+    #[pyo3(signature = (*, instruments, capital, start, stop, bars = None, costs = None, instant = false,
+        events = None, queue = None, wakes = None, accounts = None, converter = None, rows = None, cashflows = None,
+        settlements = None, decisions = None, signals = None, report_at = None, latency = None, leverage = None,
+        limits = None, protection = None, transfers = (0, 0.0, 0.0), notify_fills = false, notify_orders = false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         instruments: Vec<Instrument>,
-        accounts: Vec<usize>,
         capital: Vec<f64>,
-        converter: Vec<Option<usize>>,
-        prices: Bound<'_, PyTuple>,
-        rows: Bound<'_, PyAny>,
-        cashflows: DatedColumns,
-        settlements: DatedColumns,
-        decisions: Times,
-        signals: Bound<'_, PyAny>,
-        report_at: Times,
         start: i64,
         stop: i64,
+        bars: Option<Bound<'_, PyAny>>,
+        costs: Option<Bound<'_, PyAny>>,
+        instant: bool,
+        events: Option<Bound<'_, PyAny>>,
+        queue: Option<f64>,
+        wakes: Option<Vec<u32>>,
+        accounts: Option<Vec<usize>>,
+        converter: Option<Vec<Option<usize>>>,
+        rows: Option<Bound<'_, PyAny>>,
+        cashflows: Option<DatedColumns>,
+        settlements: Option<DatedColumns>,
+        decisions: Option<Times>,
+        signals: Option<Bound<'_, PyAny>>,
+        report_at: Option<Times>,
         latency: Option<(WayColumns, WayColumns)>,
-        leverage: Vec<f64>,
-        limits: Vec<Option<LimitColumns>>,
-        protection: Vec<Option<(f64, i64, i64)>>,
+        leverage: Option<Vec<f64>>,
+        limits: Option<Vec<Option<LimitColumns>>>,
+        protection: Option<Vec<Option<(f64, i64, i64)>>>,
         transfers: (i64, f64, f64),
         notify_fills: bool,
         notify_orders: bool,
     ) -> PyResult<Self> {
-        let source = match prices.len() {
-            2 => {
-                let (columns, costs) = prices.extract()?;
-                bars(columns, costs, instruments.len(), latency.is_none())?
+        let (n, several) = (instruments.len(), capital.len());
+        let source = match (&bars, &events) {
+            (Some(bars), None) => {
+                let costs = costs.as_ref().map(|costs| costs.extract()).transpose()?;
+                input::bars(bars.extract()?, costs, n, instant)?
             }
-            _ => {
-                let (chunks, power, wakes) = prices.extract()?;
-                ticks(chunks, power, wakes)?
-            }
+            (None, Some(events)) => ticks(events.extract()?, queue, wakes.unwrap_or_else(|| vec![0; n]))?,
+            _ => return Err(PyValueError::new_err("orders are matched on bars or on events")),
         };
-        let [cashflows, settlements] = [cashflows, settlements].map(|columns| dated(columns, instruments.len()));
-        let (cashflows, settlements) = (cashflows?, settlements?);
-        let n = instruments.len();
+        let accounts = accounts.unwrap_or_else(|| vec![0; n]);
+        let times = |times: Option<Times>| times.map_or(Ok(Vec::new()), |times| times.to_vec());
+        let decisions = times(decisions)?;
+        let flows = |columns: Option<DatedColumns>| columns.map_or(Ok(Dated::default()), |columns| dated(columns, n));
+        let (cashflows, settlements) = (flows(cashflows)?, flows(settlements)?);
         let (there, back) = match latency {
             Some((there, back)) => (way(there)?, way(back)?),
             None => (at_once(n), at_once(n)),
         };
         let (delay, rate, flat) = transfers;
-        let limits = Limits::new(accounts.clone(), limits.into_iter().map(|limit| limit.map(limited)).collect());
+        let limits =
+            limits.map_or(vec![None; several], |all| all.into_iter().map(|limit| limit.map(limited)).collect());
         let rule = |(quantity, within, frozen)| Protection { quantity, within, frozen };
-        let guard = Guard::new(accounts.clone(), protection.into_iter().map(|p| p.map(rule)).collect());
+        let rules = protection.map_or(vec![None; several], |all| all.into_iter().map(|p| p.map(rule)).collect());
+        let guard = Guard::new(accounts.clone(), rules);
+        let read = signals.as_ref().map_or(Ok(Vec::new()), |signals| input::signals(signals, decisions.len()))?;
         let engine = Engine::new(
             Venue::new(instruments, guard, back),
-            Book::new(accounts, &capital, converter),
+            Book::new(accounts.clone(), &capital, converter.unwrap_or_else(|| vec![None; several])),
             source,
-            input::rows(rows.extract()?)?,
-            Agenda { cashflows, settlements, decisions: decisions.to_vec()? },
-            input::signals(&signals, decisions.len())?,
-            report_at.to_vec()?,
+            input::rows(rows.as_ref().map_or(Ok(Vec::new()), |rows| rows.extract())?)?,
+            Agenda { cashflows, settlements, decisions },
+            read,
+            times(report_at)?,
             there,
             Settings {
-                leverage,
-                limits,
+                leverage: leverage.unwrap_or_else(|| vec![f64::INFINITY; several]),
+                limits: Limits::new(accounts, limits),
                 notify_fills,
                 notify_orders,
                 start,
@@ -143,7 +158,8 @@ impl Kernel {
                 transfers: Transfers { delay, rate, flat },
             },
         );
-        Ok(Kernel { engine: Box::new(engine), _inputs: (prices.unbind().into_any(), rows.unbind(), signals.unbind()) })
+        let inputs = PyTuple::new(py, [bars, costs, events, rows, signals])?;
+        Ok(Kernel { engine: Box::new(engine), _inputs: inputs.unbind(), _fed: None })
     }
 
     fn next_bar(&mut self) {
@@ -151,18 +167,28 @@ impl Kernel {
     }
 
     fn feed(&mut self, columns: Bound<'_, PyTuple>) -> PyResult<()> {
-        self.engine.feed(events(&columns.extract()?)?).map_err(PyValueError::new_err)?;
-        self._inputs.0 = columns.unbind().into_any();
+        self.engine.feed(input::events(&columns.extract()?)?).map_err(PyValueError::new_err)?;
+        self._fed = Some(columns.unbind());
         Ok(())
     }
 
-    fn decide_at(&mut self, time: i64) {
-        self.engine.decide_at(time);
+    fn decide_at(&mut self, time: i64, late: Vec<bool>) -> PyResult<()> {
+        if late.len() != self.engine.venue.specs.len() {
+            return Err(PyValueError::new_err("`late` has a value for each instrument"));
+        }
+        self.engine.decide_at(time, late);
+        Ok(())
     }
 
     fn pay(&mut self, cashflows: DatedColumns) -> PyResult<()> {
         let n = self.engine.venue.specs.len();
         self.engine.pay(dated(cashflows, n)?);
+        Ok(())
+    }
+
+    fn settle(&mut self, settlements: DatedColumns) -> PyResult<()> {
+        let n = self.engine.venue.specs.len();
+        self.engine.settle(dated(settlements, n)?);
         Ok(())
     }
 
@@ -363,6 +389,10 @@ fn room_for_arrays() -> usize {
 #[pymodule]
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Kernel>()?;
+    for &(name, number) in [code::ALL, news::ALL, made::ALL].into_iter().flatten() {
+        m.add(name, number)?;
+    }
+    m.add("REFUSALS", REFUSALS.iter().copied().into_py_dict(m.py())?)?;
     m.add_function(wrap_pyfunction!(give_back, m)?)?;
     m.add_function(wrap_pyfunction!(numpy_memory::numpy_memory, m)?)?;
     m.add_function(wrap_pyfunction!(numpy_memory::use_memory, m)?)?;

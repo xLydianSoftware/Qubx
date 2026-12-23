@@ -21,12 +21,15 @@ defaults:
 
 jobs:
   core:
-    name: Core (Python ${{ matrix.python }})
+    name: Core (Python ${{ matrix.python }}${{ matrix.pandas && format(', pandas {0}', matrix.pandas) }})
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         python: ["3.12", "3.13"]
+        include:
+          # the oldest that others still have; it gives warnings of its own
+          - { python: "3.13", pandas: "2.3.3", warnings: "-W default" }
     env:
       UV_PYTHON: ${{ matrix.python }}
     steps:
@@ -37,4 +40,6 @@ jobs:
       - run: uv run --no-sync ruff check . --output-format=github
       - run: uv run --no-sync ty check
       - run: cargo fmt --check
-      - run: uv run --no-sync pytest -q
+      - if: matrix.pandas
+        run: uv pip install "pandas==${{ matrix.pandas }}" "numpy<2.5"
+      - run: uv run --no-sync pytest -q ${{ matrix.warnings }}

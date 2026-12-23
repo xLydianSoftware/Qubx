@@ -16,7 +16,9 @@ def square_root(px: Table, coefficient: float = 1.0, window: str = "30D") -> Pan
     Each order is judged alone and moves no later price, so an order cut in n pieces pays 1/sqrt(n) as much. Fit the
     coefficient on orders of the size you send; 1 is only the usual order of magnitude.
     """
-    a_day = DAY * len(px.end) / (px.end[-1] - px.starts[0])  # on average: a session has no bars at night
+    # a session has no bars at night: the first window says how many there are, so that later bars change no cost
+    span = min(pd.Timedelta(window).value, px.end[-1] - px.starts[0])
+    a_day = DAY * np.searchsorted(px.end, px.starts[0] + span, side="right") / span
     rows = max(2, round(pd.Timedelta(window).value / DAY * a_day))
     volatility = ts.std(ts.growth(px.close), rows) * np.sqrt(a_day)
     volume = ts.mean(px.close * px.volume, rows) * a_day

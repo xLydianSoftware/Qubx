@@ -1,13 +1,12 @@
 """A strategy on the engine of a simulation that goes on as the market does: its events come in pieces."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 import numpy as np
 
 from qx._kernel import Kernel
 from qx.events import Events
-from qx.live.contract import NOTHING
 from qx.live.live import Does, Open, resting
 from qx.live.store import packed, unpacked
 from qx.market import Market
@@ -44,23 +43,14 @@ class Running:
         self._x, signals = in_rows(signals_at(strategy, market, np.array([now])), [])
         self.kernel = Kernel(
             instruments=market.instruments,
-            accounts=[0] * len(market.instruments),
             capital=[capital],
-            converter=[None],
-            prices=([], queue, kinds),
-            rows=[],
-            signals=[],
-            cashflows=NOTHING,
-            settlements=NOTHING,
-            decisions=NOTHING[0],
-            report_at=NOTHING[0],
+            events=[],
+            queue=queue,
+            wakes=kinds,
             start=np.iinfo(np.int64).max if signals else now,
             stop=now,
             latency=delays(latency, market.names),
             leverage=[leverage],
-            limits=[None],
-            protection=[None],
-            transfers=(0, 0.0, 0.0),
             notify_fills=has(strategy, "on_fill"),
             notify_orders=has(strategy, "on_order"),
         )
@@ -99,22 +89,28 @@ class Running:
         """Those that rest at the venue."""
         return [resting(self.names[order[0]], order) for order in self.kernel.resting]
 
-    def decide(self, market: Market, due: int, now: int) -> Any:
-        """The decision of `due`, on what `market` knew then. Its orders leave `now`. Returns what it shows, or None."""
+    def decide(self, market: Market, due: int, now: int, late: Collection[str] = ()) -> Any:
+        """
+        The decision of `due`, on what `market` knew then. Its orders leave `now`, but for the instruments that are
+        `late`: these get none, and their state stays. Returns what it shows, or None.
+        """
         self._decided = int(due)
         self._x = at_one_time(signals_at(self.strategy, market, np.array([due])))
-        self.kernel.decide_at(now)
-        if self._seen is None:
-            self._run(now)
-            return None
-        self._seen.count[0] = 0
+        kept_back = np.isin(self.names, list(late))
+        before = {name: array[kept_back] for name, array in self._by_instrument().items()}
+        self.kernel.decide_at(now, kept_back.tolist())
+        if self._seen is not None:
+            self._seen.count[0] = 0
         self._run(now)
-        return self._seen.last()
+        for name, values in before.items():
+            arrays(self._state)[name][kept_back] = values
+        return None if self._seen is None else self._seen.last()
 
-    def pay(self, time: int, rates: dict[str, float]) -> None:
-        """Funding, for what is held at `time`."""
-        which = np.array([self.names.index(name) for name in rates], np.int64)
-        self.kernel.pay((np.full(len(rates), time), which, np.array(list(rates.values()), float)))
+    def pay(self, time: int, payments: list[tuple[str, float]]) -> None:
+        """Funding, for what is held at `time`: instruments and rates, one for each payment."""
+        names, rates = zip(*payments, strict=True) if payments else ((), ())
+        which = np.array([self.names.index(name) for name in names], np.int64)
+        self.kernel.pay((np.full(len(rates), time), which, np.array(rates, float)))
 
     def kept(self) -> dict[str, Any]:
         """What `resume` of another process needs."""
@@ -125,19 +121,26 @@ class Running:
             "engine": packed(self.kernel.kept()),
         }
 
-    def resume(self, kept: dict[str, Any], window: Callable[[int], Market]) -> None:
+    def resume(self, kept: dict[str, Any], window: Callable[[int], Market]) -> set[str]:
         """
         Goes on where another one stopped; `window` gives the market of its last decision. The books begin unknown: an
-        order that rests keeps its place, and fills by what they show first.
+        order that rests keeps its place, and fills by what they show first. Returns the state that the strategy has no
+        more; what it has besides begins as `state()` says.
         """
         if tuple(kept["names"]) != self.names:
             raise ValueError(f"the run began with {', '.join(kept['names'])}, not with {', '.join(self.names)}")
         self.kernel.resume(unpacked(kept["engine"]))
-        for name, saved in kept["state"].items():
-            _read(arrays(self._state)[name], saved)
+        here = arrays(self._state)
+        for name in here.keys() & kept["state"].keys():
+            _read(here[name], kept["state"][name])
         if (due := kept["decided"]) is not None:
             self._decided = int(due)
             self._x = at_one_time(signals_at(self.strategy, window(due), np.array([due])))
+        return kept["state"].keys() - here.keys()
+
+    def _by_instrument(self) -> dict[str, np.ndarray]:
+        """The parts of the state that have a value for each instrument."""
+        return {name: array for name, array in arrays(self._state).items() if array.shape == (len(self.names),)}
 
     def _run(self, until: int) -> None:
         self.kernel.run_until(until)

@@ -9,6 +9,7 @@ import pytest
 from qx import Instrument, Market, Strategy, simulate
 from qx.events import marks, merge, quotes
 from qx.options import YEAR, black, greeks, implied_vol, settlements
+from qx.orders import SETTLED
 from qx.schedule import Every
 
 S = 1_000_000_000
@@ -91,7 +92,7 @@ def test_implied_vol_gives_the_price_back():
 
 def test_an_option_pays_its_exercise_value_in_coin():
     r = run({0: lambda b, o: (o.market(0, 2.0), o.market(1, 2.0))})
-    settled = r.fills[r.fills.order == 0]
+    settled = r.fills[r.fills.order == SETTLED]
     assert list(settled.price) == [pytest.approx(25 / 125), 0.0]
     # 0.03% of two coins; the cheap put is capped at 12.5% of its price, and nothing is due on a worthless one
     np.testing.assert_allclose(r.fills.fee, -100 * np.array([0.0006, 0.0006, 0.0003, 0.0]))

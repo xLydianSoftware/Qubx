@@ -14,11 +14,10 @@ from pyiceberg.types import DateType
 
 from qx.data import settings
 from qx.data.naming import interval_of
+from qx.data.settings import REQUESTS
 from qx.data.source import About, Part, Wanted, clock, read_groups
 
 SKIP = ("scratch", "ops")
-# the network is full at 48 requests in flight
-REQUESTS = 48
 SECONDS_BEFORE_NEW_KEYS = 1800
 
 POOL = ThreadPoolExecutor(REQUESTS, "qx-lake")

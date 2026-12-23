@@ -19,7 +19,7 @@ Know these before you believe a result.
 
 - **A liquidation closes everything at once at the last price.** Exchanges may go step by step, at worse prices.
 - **Margin tiers are the same for the whole run,** those you give the instruments.
-- **What an exchange delists stays open in runs on events.** On bars it is settled at its last close.
+- **What an exchange delists stays open in runs on events.** On bars it is settled at its last close, on paper too.
 - **What was listed twice under one name** has the ticks, lots and fees of the listing at the run's end.
 - **Missing funding is told only if there is none at all** for a perpetual that trades for a day or more. A gap in the middle, or a shorter
   run, says nothing.

@@ -14,13 +14,13 @@ use crate::instrument::Instrument;
 use crate::limits::Limits;
 use crate::margin::Margin;
 use crate::market::{Agenda, Dated, Signal};
-use crate::order::{news, Command, Kind, Order, Refusal};
+use crate::order::{made, news, Command, Kind, Order, Refusal};
 use crate::quoted::Quoted;
 use crate::report::Report;
 use crate::rows::Rows;
 use crate::ticks::Ticks;
 use crate::transit::Transit;
-use crate::venue::{Answer, Venue, LIQUIDATED};
+use crate::venue::{Answer, Venue};
 
 /// What `advance` returns to the caller.
 pub const DONE: i64 = 0;
@@ -53,6 +53,7 @@ enum Next {
 }
 
 /// What orders are matched on.
+#[allow(clippy::large_enum_variant)] // there is one in a run
 pub enum Prices {
     Bars(Bars),
     Ticks(Box<Ticks>),
@@ -129,11 +130,15 @@ pub struct Engine {
     reacting: bool,
     /// Money between accounts, with the one it goes to.
     in_transit: Transit<(usize, f64)>,
+    /// Live: instruments whose data are late, and whether the last callback was a decision. It sends nothing for them.
+    late: Vec<bool>,
+    deciding: bool,
     /// We heard of a fill since the book was last valued.
     unvalued: bool,
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         venue: Venue,
         book: Book,
@@ -165,6 +170,8 @@ impl Engine {
             sent: Transit::new(),
             waiting: Vec::new(),
             reacting: false,
+            late: vec![false; n],
+            deciding: false,
             in_transit: Transit::new(),
             // so that the first callback finds its money
             unvalued: true,
@@ -187,7 +194,8 @@ impl Engine {
     }
 
     /// Live: the next decision, on the first row of the signals. The strategy hears of what comes after its first one.
-    pub fn decide_at(&mut self, time: i64) {
+    pub fn decide_at(&mut self, time: i64, late: Vec<bool>) {
+        self.late = late;
         (self.agenda.decisions, self.decision) = (vec![time], 0);
         self.settings.start = self.settings.start.min(time + 1);
     }
@@ -195,6 +203,11 @@ impl Engine {
     /// Live: the next payments; those before were made.
     pub fn pay(&mut self, cashflows: Dated) {
         self.agenda.cashflows = cashflows;
+    }
+
+    /// Live: the next contracts to end; those before have.
+    pub fn settle(&mut self, settlements: Dated) {
+        self.agenda.settlements = settlements;
     }
 
     /// Live: goes on where it stopped, up to `stop`.
@@ -209,6 +222,7 @@ impl Engine {
         }
         let event = self.run();
         self.reacting = event == FILL || event == ORDER;
+        self.deciding = event == DECIDE;
         if self.unvalued {
             self.look();
         }
@@ -388,7 +402,7 @@ impl Engine {
 
     /// At the last prices.
     fn liquidate(&mut self, account: usize) {
-        self.throughout(account, |venue, i, price| venue.close(i, price, venue.specs[i].liquidation, LIQUIDATED));
+        self.throughout(account, |venue, i, price| venue.close(i, price, venue.specs[i].liquidation, made::LIQUIDATED));
         self.margin.release(account);
     }
 
@@ -432,12 +446,13 @@ impl Engine {
                 }
             }
             Command::Cancel(which) => self.venue.cancel(i, which),
-            Command::Amend(id, price) => {
-                if let Some(order) = self.venue.take(i, id) {
+            Command::Amend(id, price) => match self.venue.take(i, id) {
+                Some(order) => {
                     let price = self.venue.specs[i].round_price(price, order.is_buy() == (order.kind == Kind::Limit));
                     self.arrive(i, Order { price, taking: false, ..order }, closed);
                 }
-            }
+                None => self.venue.miss(i, id, price),
+            },
         }
         let traded = self.margin.is_behind(&self.venue);
         self.reordered(i);

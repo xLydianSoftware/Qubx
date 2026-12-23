@@ -284,7 +284,7 @@ run.paper(
 ```bash
 curl localhost:8080/ready
 curl localhost:8080/actions
-curl localhost:8080/actions/reduce -d '{"params": {"share": 0.5}}'
+curl localhost:8080/actions/reduce --json '{"params": {"share": 0.5}}'
 ```
 
 Every run also has `get_state`, `get_positions`, `get_orders`, `close_position`, `close_positions`, `cancel_orders`,
@@ -376,6 +376,13 @@ print(run.simulate("2024-02-01", "2024-07-01"))
 `fills="mine:prices"` takes the rows of a table that is no stream, such as minutes under a strategy that reads hours. What
 an order moves is measured on the `volume` of these prices; without that column say `impact=None`. A coin that a venue
 lists goes by its name, also when the prices are yours.
+
+## What `import qx` changes in your process
+
+- **numba** runs on 16 threads at most: `numba.set_num_threads` sets another number.
+- **`OMP_WAIT_POLICY`** is `passive` unless you have set it, so OpenMP threads that wait sleep. This holds for every library
+  that loads OpenMP after it.
+- **Freed memory** stays with the process and is used again, which makes reruns faster: `qx.memory.give_back()` returns it.
 
 ## Where to go next
 

@@ -30,6 +30,15 @@ def test_ic_is_the_spearman_correlation_with_the_return_that_followed(horizon):
     np.testing.assert_allclose(research.ic(NOISE, CLOSE, [horizon])[horizon], expected, atol=1e-12)
 
 
+@pytest.mark.parametrize("horizon", [1, 5])
+def test_t_counts_one_observation_in_a_horizon(horizon):
+    ics = research.ic(NOISE, CLOSE, [horizon])
+    known = ics[horizon].dropna()
+    assert len(known) == ROWS - horizon
+    t = known.mean() / (known.std() / (len(known) / horizon) ** 0.5)
+    assert research.ic_stats(ics).loc[horizon, "t"] == pytest.approx(t)
+
+
 def test_quantiles_are_the_mean_returns_of_the_bins():
     came = close.shift(-3) / close - 1
     expected = [came.loc[t].groupby(pd.qcut(noise.loc[t], 5, labels=False)).mean() for t in close.index[:-3]]

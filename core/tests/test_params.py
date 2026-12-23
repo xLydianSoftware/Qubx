@@ -8,6 +8,7 @@ from given import given
 from numba import njit
 from qx import Book, Bools, Floats, Ints, Market, Orders, StatefulStrategy, Strategy, simulate, zeros
 from qx.schedule import Every
+from qx.sweep import variants
 from test_engine import market
 
 
@@ -29,6 +30,14 @@ def test_decide_reads_numbers_arrays_and_named_groups():
     assert p._fields == ("limits", "steps", "fast")
     assert p.limits.largest == 0.2 and p.fast == 5
     np.testing.assert_array_equal(p.steps, [1.0, 2.0])
+
+
+@pytest.mark.parametrize("number", [np.int64(3), np.float32(3), np.float64(3), np.bool_(True)])
+def test_numbers_of_numpy_are_parameters(number):
+    p: Any = Sized(fast=number, steps=(number, number)).params
+    assert p.fast == number and type(p.fast) in (int, float, bool)
+    np.testing.assert_array_equal(p.steps, [number] * 2)
+    assert [repr(vars(s)["fast"]) for s in variants(Sized(), {"fast": list(np.arange(1, 3))})] == ["1", "2"]
 
 
 def test_a_strategy_with_parameters_must_be_a_dataclass():
@@ -211,3 +220,56 @@ def test_a_mistake_in_a_callback_is_said_in_plain_words(decide, why):
     strategy = type("Mine", (Reads,), {"decide": decide, "signals": signals})()
     with pytest.raises(TypeError, match=re.escape(why)):
         simulate(strategy, market(3000, 1), "2024-01-01", "2024-01-03")
+
+
+class Ranked(NamedTuple):
+    place: Ints
+
+
+class Grouped(NamedTuple):
+    pairs: Ranked
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_a_panel_is_no_whole_number(group):
+    class Picks(Strategy):
+        def schedule(self):
+            return Every("1min")
+
+        def signals(self, d):
+            seen = Ranked(self.of(d))
+            return Grouped(seen) if group else seen
+
+        def of(self, d):
+            return d.px.close
+
+        def decide(self, x, book, orders):
+            if (x.pairs if group else x).place[1] == 7:
+                orders.market(1, 1.0)
+
+    class Fixed(Picks):
+        def of(self, d):
+            return np.array([5, 7, 9])
+
+    span = "2024-01-01", "2024-01-01 00:05"
+    name = "pairs.place" if group else "place"
+    with pytest.raises(TypeError, match=rf"signal '{name}' is declared Ints and is a Panel.*int\(x.{name}\[i\]\)"):
+        simulate(Picks(), market(3000, 3), *span)
+    assert len(simulate(Fixed(), market(3000, 3), *span, compile=False).fills) == 4  # the last has no bar left
+
+
+def test_an_array_of_as_many_times_as_instruments_has_to_say_which_it_is():
+    class Hourly(Strategy):
+        def schedule(self):
+            return Every("1min")
+
+        def signals(self, d):
+            return Seen(close=np.array([1.0, 2.0, 3.0]))
+
+        def decide(self, x, book, orders):
+            pass
+
+    three = market(3000, 3)
+    with pytest.raises(ValueError, match="'close' is an array with a row for each of 3 times.*put it in a NamedTuple"):
+        simulate(Hourly(), three, "2024-01-01", "2024-01-01 00:03")
+    simulate(Hourly(), three, "2024-01-01", "2024-01-01 00:01")  # at one time it is one per instrument
