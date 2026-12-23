@@ -1,6 +1,6 @@
 {
  "paper": {
-  "layout": 6,
+  "layout": 7,
   "time": 1704067200000000000,
   "capital": 1000.0,
   "funding": {
@@ -44,10 +44,12 @@
     "fills": [],
     "engine": "tGNxdHmB+QAAaWF2Z19wcmljZYH5AABkbWFya4H5VkBmb3BlbmVkgQBncmVzdGluZ4EBZmNvbWluZ4H5PABmdHJhZGVkgfkAAGdmdW5kaW5ngfkAAGRmZWVzgfkAAGhzbGlwcGFnZYH5AABoZGVwb3NpdHOB+0CPSszMzMzNZ25leHRfaWQFZXN0YXJ0GxemEBcBZQAAZnF1b3RlZKFkbGFzdIGCpGJpZABjcXR5+QAAZXByaWNl+QAAY3RhZwCkYmlkAGNxdHn5AABlcHJpY2X5AABjdGFnAGhwb3NpdGlvboH5AABmb3JkZXJzgYGuYmlkBGRraW5kZk1hcmtldGNxdHn5PABlcHJpY2X5AABjdGFnAGRzZW50GxemEBcBZQAAa3JlZHVjZV9vbmx59Glwb3N0X29ubHn0aWltbWVkaWF0ZfRlcXVvdGX0ZnRha2luZ/RkcmFuawBlcGxhY2WjZWFoZWFk+XwAZWxldmVs9mZ0cmFkZWT5AABjbWV0omRyYW5rO3//////////ZHNpemX5AABkY2FzaIH5AABkc2VudIBnYW5zd2Vyc4BlZmlsbHOA"
    }
-  }
+  },
+  "idle": {},
+  "left": {}
  },
  "paper on events": {
-  "layout": 6,
+  "layout": 7,
   "began": 1704067200000000000,
   "time": 1704067200000000000,
   "capital": 1000.0,

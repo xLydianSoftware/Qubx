@@ -20,6 +20,8 @@ def state(live: Live, t: int) -> dict[str, Any]:
     accounts, quotes = account["accounts"], {i.name: i.quote for i in live.instruments}
     exchanges: dict[str, Any] = {}
     for name, p in account["positions"].items():
+        if name not in quotes:  # it has left the universe
+            continue
         exchange, _, symbol = name.partition(":")
         if exchange not in exchanges:
             whole = p["account"] == exchange or not exchanges

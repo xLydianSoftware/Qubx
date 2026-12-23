@@ -111,6 +111,11 @@ class Session:
         logger.info("%s starts with %d positions", self.name, len(held))
         self._outbox.settle(account.time)
 
+    def move(self, window: Callable[[int], Market], venue: Venue) -> None:
+        """The same account and state, from now on with other instruments."""
+        self.window, self.venue = window, venue
+        self._outbox = Outbox(self.store, venue, self.read_only)
+
     def on_fill(self, trade: Trade) -> None:
         name = trade.instrument
         self._held[name] = self._held.get(name, 0.0) + trade.qty

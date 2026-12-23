@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import qx
-from qx.data import Tail, instruments, settings
+from qx.data import Tail, instruments
 from qx.live import loop
 from qx.live.gate import GONE, Gate
 from qx.live.paper import Paper
@@ -80,32 +80,6 @@ def test_a_delisting_that_is_learned_late_still_ends_the_position(fake):  # noqa
     tail.quiet("px", A, t + 40 * HOUR, t + 43 * HOUR)
     venue.advance(t + 43 * HOUR)
     assert [r[1:] for r in venue.refused()] == [(A, 1.0, "expired")]
-
-
-def test_a_run_looks_at_the_listings_while_it_goes_on(fake, monkeypatch):  # noqa: F811
-    tail = Tail(Flips().data(), BOTH, "1D", NOW)
-    assert tail.gate.ends[A] > NOW.value + 1000 * 24 * HOUR
-    monkeypatch.setattr(loop, "LISTINGS", 0.01)
-    monkeypatch.setattr(loop, "_now", lambda: NOW.value)
-    (settings.cache_dir() / "instruments-2" / "read").unlink()  # it has grown old
-    answers = [OSError("no answer")]
-    known = ends_at(monkeypatch, "2024-02-05T00:00:00Z")
-    listings = instruments._snapshot
-
-    def snapshot():
-        if answers:
-            raise answers.pop()
-        return listings()
-
-    monkeypatch.setattr(instruments, "_snapshot", snapshot)
-
-    async def look():
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(loop.follow_listings(tail), 0.5)
-
-    asyncio.run(look())
-    assert not answers and tail.gate.ends[A] == known
-    assert not {name for _, name in tail.gate.open(known + 1)} & {A}, "nobody waits for it after its end"
 
 
 class Fifth(qx.Strategy):

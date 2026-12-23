@@ -83,6 +83,8 @@ class Anything(qx.StatefulStrategy):
 
     def decide(self, x, book, orders, state):
         for i in range(len(book.qty)):
+            if not book.mark[i] > 0:
+                continue
             draw = np.random.default_rng(int(book.mark[i] * 1e9))
             side, away = draw.choice([-1, 1]), draw.normal(scale=0.003)
             qty, price = side * draw.uniform(0.5, 30), book.mark[i] * (1 + away)
@@ -328,7 +330,9 @@ def test_a_fill_is_in_the_journal_once_its_bar_is_known(fake, tmp_path):  # noqa
 
 
 def test_a_paper_run_goes_on_with_its_money_and_names(fake, tmp_path):  # noqa: F811
-    kept, store = Paper(Tail(Flips().data(), BOTH, "1D", NOW), 1000.0).kept(), Store(tmp_path / "s.db")
+    venue, store = Paper(Tail(Flips().data(), BOTH, "1D", NOW), 1000.0), Store(tmp_path / "s.db")
+    venue.send([Command(1, LIMIT, BOTH[1], 1.0, 9.5, 0)])
+    kept = venue.kept()
     assert loop.left_in(store, loop.PAPER, 1000.0) is None
     store.save_state(loop.PAPER, NOW.value, kept)
     with pytest.raises(ValueError, match="began with 1000.0"):

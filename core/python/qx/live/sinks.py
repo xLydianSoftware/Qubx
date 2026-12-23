@@ -12,6 +12,7 @@ from qx.live.store import Record, Store
 logger = logging.getLogger(__name__)
 
 POLL = 0.25
+TELLS = ("start", "universe")  # records that describe instruments
 WAITS = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 SAID = 30.0  # seconds between two messages about the same trouble
 
@@ -88,14 +89,15 @@ class Delivery:
         place = store.place(self.sink.name)
         assert place is not None
         if isinstance(self.sink, Knows):
-            self.sink.known.learn(store.journal("start"))
+            for kind in TELLS:
+                self.sink.known.learn(store.journal(kind))
         failed, said = 0, 0.0
         while True:
             last = self._stop.is_set()
             try:
                 while records := store.after(place):
                     if isinstance(self.sink, Knows):
-                        self.sink.known.learn(r.body for r in records if r.kind == "start")
+                        self.sink.known.learn(r.body for r in records if r.kind in TELLS)
                     self._write(store, records)
                     place = records[-1].id
                     store.reached(self.sink.name, place)

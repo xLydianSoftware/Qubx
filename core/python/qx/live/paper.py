@@ -11,12 +11,12 @@ from qx.live.contract import Contract
 from qx.live.exchange import Trade
 from qx.live.live import Open
 from qx.live.session import with_last
-from qx.live.standing import Standing, position, standing
+from qx.live.standing import Position, Standing, position, standing
 from qx.live.venue import Account, Command
 from qx.orders import REDUCE_ONLY, TRANSFER
 
 # of all that a paper run keeps, on bars and on events; `src/engine/kept.rs` is part of it. A change takes a new number
-LAYOUT = 6
+LAYOUT = 7
 # a payment becomes known within this time
 LATEST = 86_400 * 10**9
 
@@ -40,6 +40,7 @@ class Paper:
             s.name: Contract(replace(s, tiers=()), self.now, last)
             for s, last in zip(tail.instruments, tail.last(self.now).tolist(), strict=True)
         }
+        self.left: dict[str, Position] = {}  # what instruments made that are no longer in the universe
         self._charged: set[tuple[int, str]] = set()
         if kept:
             self._resume(kept)
@@ -56,15 +57,20 @@ class Paper:
             "funding": self.funding,
             "charged": list(self._charged),
             "contracts": {name: c.kept(since) for name, c in self.contracts.items()},
+            "idle": {name: self._made(name) for name, c in self.contracts.items() if not c.qty and not c.open_orders},
+            "left": self.left,
         }
 
     def _resume(self, kept: dict[str, Any]) -> None:
-        if gone := kept["contracts"].keys() - self.contracts.keys():
-            raise ValueError(f"the run also has {', '.join(sorted(gone))}, which the universe must keep")
+        gone = kept["contracts"].keys() - self.contracts.keys()
+        if held := gone - kept["idle"].keys():
+            raise ValueError(f"the run also has {', '.join(sorted(held))}, which the universe must keep")
+        self.left = _added(kept["left"], {name: kept["idle"][name] for name in gone})
         self.now = kept["time"]
-        self.funding |= kept["funding"]
+        self.funding |= {name: paid for name, paid in kept["funding"].items() if name not in gone}
         self._charged = {(time, name) for time, name in kept["charged"]}
-        for name, its in kept["contracts"].items():
+        for name in kept["contracts"].keys() - gone:
+            its = kept["contracts"][name]
             self.contracts[name] = Contract.resumed(self.contracts[name].spec, its)
 
     def refused(self) -> list[tuple[int, str, float, str]]:
@@ -82,6 +88,8 @@ class Paper:
         made = dict.fromkeys(self.deposits, 0.0)
         for name, contract in self.contracts.items():
             made[contract.spec.account] += contract.equity + self.funding[name]
+        for its in self.left.values():
+            made[its["account"]] += its["made"]
         return {name: paid_in + made[name] for name, paid_in in self.deposits.items()}
 
     def advance(self, t: int) -> list[Trade]:
@@ -124,12 +132,16 @@ class Paper:
 
     def standing(self, t: int) -> Standing:
         """The accounts at the last prices known at `t`."""
-        prices, positions = self._marks(t), {}
-        for name, c in self.contracts.items():
-            avg, fees, paid = float(c.book["avg_price"][0]), float(c.book["fees"][0]), self.funding[name]
-            made = c.equity_at(prices[name]) + paid
-            positions[name] = position(c.spec.account, c.qty, prices[name], avg, c.spec.multiplier, made, fees, paid)
-        return standing(self.deposits, positions)
+        prices = self._marks(t)
+        its = {name: self._made(name, prices[name]) for name in self.contracts}
+        return standing(self.deposits, _added(self.left, its))
+
+    def _made(self, name: str, price: float | None = None) -> Position:
+        c, paid = self.contracts[name], self.funding[name]
+        price = c.mark if price is None else price
+        avg, fees = float(c.book["avg_price"][0]), float(c.book["fees"][0])
+        made = c.equity_at(price) + paid
+        return position(c.spec.account, c.qty, price, avg, c.spec.multiplier, made, fees, paid)
 
     def trades(self, since: int) -> list[Trade]:
         """None that the journal lacks: it is written together with the account."""
@@ -177,3 +189,13 @@ class Paper:
     def _marks(self, t: int) -> dict[str, float]:
         met = {name: c.mark for name, c in self.contracts.items()}
         return dict(zip(self.tail.names, with_last(self.tail.last(t), self.tail.names, met).tolist(), strict=True))
+
+
+def _added(before: dict[str, Position], now: dict[str, Position]) -> dict[str, Position]:
+    """A name that was listed twice made what both of them did."""
+    both = before | now
+    for name in before.keys() & now.keys():
+        a, b = before[name], now[name]
+        made, fees, funding = a["made"] + b["made"], a["fees"] + b["fees"], a["funding"] + b["funding"]
+        both[name] = Position(**{**b, "made": made, "fees": fees, "funding": funding})
+    return both

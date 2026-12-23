@@ -19,8 +19,12 @@ def about(strategy: AnyStrategy, instruments: Sequence[Instrument]) -> dict[str,
         "parameters": parameters_of(strategy, []),
         "streams": {name: str(stream(asked)) for name, asked in strategy.data().items()},
         "code": code_of(strategy),
-        "instruments": {i.name: {"base": i.base, "quote": i.quote} for i in instruments},
+        "instruments": described(instruments),
     }
+
+
+def described(instruments: Sequence[Instrument]) -> dict[str, dict[str, str]]:
+    return {i.name: {"base": i.base, "quote": i.quote} for i in instruments}
 
 
 def begin(store: Store, now: int, strategy: AnyStrategy, instruments: Sequence[Instrument]) -> dict[str, Any]:

@@ -36,7 +36,7 @@ goes on trying and its data are late. A refusal for good, such as 401 or 404, an
 then the exchange goes on changing the answer, and never replaces one that came. An instrument of which the exchange has nothing is
 not late.
 
-On events the engine of the simulation simply goes on, fed in pieces. On bars each coin has its own clock, since the bars of one may
+On events the engine of the simulation simply goes on, fed in pieces. On bars each instrument has its own clock, since the bars of one may
 come late while the others go on. Real orders will go that way too.
 
 **A decision waits** until every instrument of every stream has its row, 20 seconds at most. After that, instruments without their
@@ -49,7 +49,13 @@ row to wait for, where a simulation has no delay at all.
 stood still, it is not made, and a `message` says which ones were left out.
 
 **A listing that ends.** On bars a position in it is paid out at its last price when the listing ends, as in a simulation, and its open
-orders are cancelled. The run looks for such ends at its start and every hour. An instrument without trades keeps its last price.
+orders are cancelled. The run looks for such ends at its start and every 15 minutes. An instrument without trades keeps its last price.
+
+**A new listing.** With an exchange as `universe`, a run on bars also looks every 15 minutes for what is new there. It loads the market with
+the new instruments beside the running one, waits until that is as far, and changes over between two decisions, in the way that a restart
+goes on from the journal. It trades them from then on as a simulation would. The journal has a `universe` record. When it does not work,
+the run stays as it is, says so in a `message`, and tries again. An instrument that has left keeps what it made in the account. On events the
+instruments stay those of the start.
 
 **Any table, not only prices.** `qx.Stream("funding_1h", "1h", history="10D")` works live where the provider offers it, and a decision waits
 for its rows as for those of the prices.

@@ -20,14 +20,14 @@ def where(name: str) -> Row:
 
 
 class Instruments:
-    """What the starts of runs in a journal say of their instruments."""
+    """What a journal says of the instruments of its run: at a start, and when it has others."""
 
     def __init__(self) -> None:
         self._known: dict[str, dict[str, str]] = {}
 
-    def learn(self, starts: Iterable[dict[str, Any]]) -> None:
-        for start in starts:
-            self._known |= start["instruments"]
+    def learn(self, told: Iterable[dict[str, Any]]) -> None:
+        for body in told:
+            self._known |= body["instruments"]
 
     def quote(self, name: str) -> str:
         return self._known[name]["quote"]
