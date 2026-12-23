@@ -31,12 +31,12 @@ strategy does not have. One that remembers something between its calls is a `Sta
 
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import IntEnum
 from functools import cached_property
 from inspect import get_annotations, signature
 from types import FunctionType
-from typing import Annotated, Any, Generic, Literal, NamedTuple, get_origin, get_type_hints
+from typing import Annotated, Any, Generic, Literal, NamedTuple, Self, get_origin, get_type_hints
 
 import numpy as np
 from typing_extensions import TypeVar
@@ -125,6 +125,11 @@ class Base(Generic[Seen]):
         `self` is the strategy itself.
         """
         return None
+
+    def replace(self, **parameters: Any) -> Self:
+        """The same strategy with other parameters."""
+        only_known(type(self), parameters)
+        return replace(self, **parameters)
 
     def __init_subclass__(cls, **options: object) -> None:
         super().__init_subclass__(**options)

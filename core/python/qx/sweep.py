@@ -7,7 +7,7 @@ The first variant runs alone: it compiles for all, and shows how many fit in mem
 import itertools
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from threading import Semaphore
 from typing import Any
 
@@ -18,7 +18,7 @@ from qx import memory
 from qx._kernel import big_arrays, most_in_arrays, room_for_arrays
 from qx.market import Market, Stream
 from qx.simulate import decision_times, signals_at, simulate
-from qx.strategy import AnyStrategy, only_known
+from qx.strategy import AnyStrategy
 from qx.watched import alike, watched
 
 log = logging.getLogger(__name__)
@@ -91,8 +91,7 @@ def metrics_of(
 
 
 def variants(strategy: AnyStrategy, grid: dict[str, list[Any]]) -> list[AnyStrategy]:
-    only_known(type(strategy), grid)
-    return [replace(strategy, **dict(zip(grid, values, strict=True))) for values in itertools.product(*grid.values())]
+    return [strategy.replace(**dict(zip(grid, values, strict=True))) for values in itertools.product(*grid.values())]
 
 
 def by_data(strategies: list[AnyStrategy]) -> list[list[int]]:
