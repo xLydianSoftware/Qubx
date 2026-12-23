@@ -199,7 +199,8 @@ mod tests {
     #[test]
     fn what_we_took_is_still_shown() {
         let mut side = Side::default();
-        (side.set(5, 4.0), side.set(6, 1.0));
+        side.set(5, 4.0);
+        side.set(6, 1.0);
         let before = side.shown(5);
         side.take(1.0);
         side.take(3.0);

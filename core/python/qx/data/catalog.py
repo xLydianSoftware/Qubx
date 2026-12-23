@@ -11,10 +11,10 @@ import pandas as pd
 from qx.data.lakes import Lake
 from qx.data.naming import interval_of, stem_of
 from qx.data.source import About, Part, Source
+from qx.forming import RULES
 
 LAKE = "lake"
 ALIASES = {"ohlc": "candles"}
-OHLC = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
 PRICES = ("open", "high", "low", "close")
 # of these, a value over an interval is the same rule over the values of its parts
 COMPOSABLE = {"sum", "min", "max", "first", "last"}
@@ -72,7 +72,7 @@ class SourceTable:
 
     @cached_property
     def rules(self) -> dict[str, str]:
-        return self.about.rules | (OHLC if self.about.columns.keys() >= set(PRICES) else {})
+        return self.about.rules | (RULES if self.about.columns.keys() >= set(PRICES) else {})
 
     @cached_property
     def values(self) -> list[str]:

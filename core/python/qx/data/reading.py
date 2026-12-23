@@ -11,10 +11,10 @@ import pyarrow.compute as pc
 
 from qx.data import store
 from qx.data.catalog import SourceTable
+from qx.data.settings import REQUESTS
 from qx.data.source import Part, Wanted, nanoseconds
 
-# the network is full at 48 requests in flight
-POOL = ThreadPoolExecutor(48, "qx-read")
+POOL = ThreadPoolExecutor(REQUESTS, "qx-read")
 KEY = "symbol"
 ALWAYS = (np.iinfo(np.int64).min, np.iinfo(np.int64).max)
 

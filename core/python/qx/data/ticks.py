@@ -15,8 +15,8 @@ from qx.data.query import Answer
 from qx.data.reading import POOL, select
 from qx.data.source import Part
 from qx.events import ASK, BID, CLEAR, LEVEL, TRADE, Events
+from qx.schedule import DAY
 
-DAY = 86_400 * 10**9
 # lengths of a chunk: each divides a day
 SPANS = [DAY // n for n in (1, 2, 4, 8, 24, 96, 288)]
 # a chunk is in memory once while it is built

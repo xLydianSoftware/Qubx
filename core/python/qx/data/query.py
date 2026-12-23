@@ -9,11 +9,11 @@ import numpy as np
 
 from qx.data.blocks import Block, Rows
 from qx.data.catalog import COMPOSABLE, SourceTable
-from qx.data.grid import RULES, gather, locate, place
+from qx.data.grid import CODES, gather, locate, place
 from qx.data.store import blank
 from qx.schedule import DAY, Schedule, moment
 
-POOL = ThreadPoolExecutor(16, "qx-load")
+POOL = ThreadPoolExecutor(16, "qx-load")  # reads the local disk and copies
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ class Query:
             whole = self.by_day and not source.table.about.seen
             apart = whole and (source.table.step or self.edges is None)
             for c in source.columns:
-                rule = RULES[self._rule(source.table, c)]
+                rule = CODES[self._rule(source.table, c)]
                 pieces = [period[c] for period in source.periods]
                 tasks += [(c, rule, rows, group) for group in (pieces if apart else [sum(pieces, [])])]
         list(POOL.map(lambda task: self._place(*task, out[task[0]]), tasks))
