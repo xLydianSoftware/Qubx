@@ -4,7 +4,7 @@ import asyncio
 import gc
 import sys
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Thread
 from time import time_ns
 from types import SimpleNamespace
@@ -18,6 +18,7 @@ from given import given
 from qx import Stream
 from qx.data import Frames, Tail
 from qx.live import binance, loop
+from qx.live.begun import about
 from qx.live.beside import Beside
 from qx.live.binance_data import Binance
 from qx.live.contract import Contract
@@ -105,6 +106,22 @@ class Anything(qx.StatefulStrategy):
                     orders.cancel_all(i)
 
 
+@dataclass(frozen=True)
+class Comes(Anything):
+    """The same orders, while the instruments come and go."""
+
+    how: str
+
+    def members(self, d):
+        return d.px.close > d.px.open
+
+    def leaves(self):
+        return self.how
+
+
+COMES = [Comes("close"), Comes("wait"), Comes("change")]
+
+
 class Dies(Store):
     """
     The process ends at the last write of a step, once at each of these times: in the first step of a decision, which
@@ -134,7 +151,7 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
     def begin(tail, path, kept=None):
         venue = Paper(tail, 100_000.0, kept)
         session = Session(strategy, tail.window, venue, Dies(path, cuts))
-        session.start()
+        session.start(about(strategy, tail.instruments))
         return tail, venue, session
 
     tail, venue, session = begin(tail, path)
@@ -168,7 +185,7 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
     return fills, venue, session.store
 
 
-@pytest.mark.parametrize("strategy", [Flips(), Anything()])
+@pytest.mark.parametrize("strategy", [Flips(), Anything(), *COMES])
 def test_paper_does_what_the_simulation_does(walk, tmp_path, strategy):
     day = qx.load(Flips().data(), BOTH, NOW, "2024-02-02")
     hours = np.repeat(NOW.value + 60 * MINUTE * np.arange(1, 24), 2)
@@ -184,6 +201,7 @@ def test_paper_does_what_the_simulation_does(walk, tmp_path, strategy):
         assert mine[2:] == pytest.approx(his[2:])
     assert len(truth) == len(fills)
     refused = [(r["time"], r["instrument"], r["why"]) for r in store.journal("refused")]
+    assert (sum(why == "not in the universe" for _, _, why in refused) > 20) == isinstance(strategy, Comes)
     theirs = r.refused
     his_refused = zip(theirs.time.astype("M8[ns]").astype("i8"), theirs.instrument, theirs.why, strict=True)
     assert sorted(refused) == sorted(his_refused)
@@ -264,7 +282,7 @@ def test_an_order_sent_inside_a_bar_meets_only_what_is_left_of_it(walk, tmp_path
         assert mine[2:] == pytest.approx(his[2:])
 
 
-@pytest.mark.parametrize("strategy", [Flips(), Anything(), Blind()])
+@pytest.mark.parametrize("strategy", [Flips(), Anything(), Blind(), *COMES])
 @pytest.mark.parametrize("seed", range(3))
 def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path, strategy, seed):
     day = qx.load(strategy.data(), BOTH, NOW, "2024-02-02")
@@ -273,7 +291,7 @@ def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path
     rates = draw.normal(scale=0.001, size=len(hours))
     day = replace(day, cashflows=qx.Cashflows(hours, np.tile([0, 1], 23), rates))
     cuts = (NOW.value + 5 * MINUTE * draw.choice(np.arange(2, 289), 12, replace=False)).tolist()
-    ends = []
+    ends, funding = [], []
     for name, times in (("whole", ()), ("cut", cuts)):
         tail = Tail(strategy.data(), BOTH, "1D", NOW)
         fills, venue, store = trade_all_day(strategy, day, tail, tmp_path / name, times, name == "cut")
@@ -283,9 +301,14 @@ def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path
         assert len(place) == len(sent)
         for order in sent:
             order["tag"] = place.get(order["tag"], order["tag"])
-        ends.append((fills, sent, store.journal("decision"), store.journal("refused"), venue.account(), venue.funding))
-    assert len(ends[0][0]) > 50 and any(ends[0][-1].values())
+        ends.append(
+            (fills, sent, store.journal("decision"), store.journal("refused"), replace(venue.account(), funding={}))
+        )
+        funding.append(venue.funding)
+    assert len(ends[0][0]) > 50 and any(funding[0].values())
     assert ends[0] == ends[1]
+    # what was held is reckoned back from now, over more or fewer fills
+    assert funding[0] == pytest.approx(funding[1], rel=1e-12)
 
 
 def test_a_fill_is_in_the_journal_once_its_bar_is_known(fake, tmp_path):  # noqa: F811
@@ -361,12 +384,15 @@ def test_the_feed_fills_the_gap_and_reads_messages(fake, monkeypatch):  # noqa: 
     feed = binance.Feed(tail, Flips().data())
     start = NOW.value // 10**6
 
-    async def bars_since(rest, symbol, step, since):
-        opened = np.arange(max(start, since // 10**6), start + 5 * 60_000, 60_000)[:2]  # two bars an answer
+    async def bars_since(rest, symbol, step, since, until, count):
+        opened = np.arange(since // 10**6, until // 10**6, 60_000)
+        assert len(opened) == count <= 2
         row = lambda t: [t, 10, 12, 9, 11, 5, t + 59_999, 50, 0 if t == start + 60_000 else 3, 1, 10, 0]
         return np.array([row(t) for t in opened], dtype=float).reshape(-1, 12)
 
     monkeypatch.setattr(binance, "_bars", bars_since)
+    monkeypatch.setattr(binance, "MOST", 2)
+    monkeypatch.setattr(binance, "_now", lambda: NOW.value + 6 * MINUTE + 9 * 10**9)  # the sixth is not settled yet
     asyncio.run(feed.catch_up(NOBODY))
     t = NOW.value + 5 * MINUTE
     assert not tail.gate.open(t) and tail.gate.open(t + MINUTE)
@@ -489,7 +515,7 @@ def test_the_connection_is_closed_when_the_run_ends(fake, monkeypatch):  # noqa:
 
     async def trade():
         slow: Any = Slow()
-        session: Any = SimpleNamespace(strategy=None)
+        session: Any = SimpleNamespace(strategy=None, store=None)
         venue: Any = SimpleNamespace(now=time_ns(), waits=False)
         tail = Tail(Flips().data(), BOTH, "1D", NOW, wait="0s")
         await loop.Deciding(session, tail, slow, venue, Every("1s")).trade(time_ns() + 1_100_000_000)

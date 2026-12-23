@@ -3,9 +3,10 @@
 import logging
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Protocol, runtime_checkable
 
+from qx.live.rows import Instruments
 from qx.live.store import Record, Store
 
 logger = logging.getLogger(__name__)
@@ -15,16 +16,32 @@ WAITS = (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 SAID = 30.0  # seconds between two messages about the same trouble
 
 
+class Unwritable(ValueError):
+    """The other side was there, and will never take this."""
+
+
+# never the network's fault
+ODD = (Unwritable, TypeError, LookupError, AttributeError, ArithmeticError)
+
+
 class Sink(Protocol):
     name: str  # its place in the journal is kept under this name
 
     def write(self, records: list[Record]) -> None:
         """
-        Delivers all of them or raises; then the same ones come again, perhaps with more. It runs on a thread of its
-        own and may take its time, but must not wait forever: give every connection a time-out.
+        Delivers all of them or raises; then the same ones come again, perhaps with more or fewer. It raises
+        `Unwritable` when one of them can never be delivered: that one is left out. It runs on a thread of its own and
+        may take its time, but must not wait forever: give every connection a time-out.
         """
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class Knows(Protocol):
+    """A sink whose rows say what an instrument is and what its price is in."""
+
+    known: Instruments
 
 
 @runtime_checkable
@@ -46,7 +63,9 @@ class Delivery:
     def __init__(self, path: str | Path, sink: Sink, waits: tuple[float, ...] = WAITS):
         self.path, self.sink, self.waits = path, sink, waits
         self.trouble: str | None = None  # why the last delivery failed
+        self.last: Record | None = None  # what the journal could not take, delivered at the end
         self.since = monotonic()  # when it last had delivered everything, by the clock of `monotonic`
+        self._told = 0.0  # when the journal last had that a record was left out
         self._stop = Event()
         self._thread = Thread(target=self._run, name=f"sink {sink.name}", daemon=True)
 
@@ -68,12 +87,16 @@ class Delivery:
         store = Store(self.path, safe=False)
         place = store.place(self.sink.name)
         assert place is not None
+        if isinstance(self.sink, Knows):
+            self.sink.known.learn(store.journal("start"))
         failed, said = 0, 0.0
         while True:
             last = self._stop.is_set()
             try:
                 while records := store.after(place):
-                    self.sink.write(records)
+                    if isinstance(self.sink, Knows):
+                        self.sink.known.learn(r.body for r in records if r.kind == "start")
+                    self._write(store, records)
                     place = records[-1].id
                     store.reached(self.sink.name, place)
                     failed, self.trouble = 0, None
@@ -86,5 +109,27 @@ class Delivery:
             if last:
                 break
             self._stop.wait(self.waits[min(failed, len(self.waits)) - 1] if failed else POLL)
+        if self.last:
+            try:
+                self.sink.write([self.last])
+            except Exception as why:
+                logger.warning("%s does not know how the run ended: %r", self.sink.name, why)
         self.sink.close()
         store.close()
+
+    def _write(self, store: Store, records: list[Record]) -> None:
+        """All but those that can never be written, which are looked for by halves."""
+        try:
+            self.sink.write(records)
+        except ODD as why:
+            if len(records) > 1:
+                middle = len(records) // 2
+                self._write(store, records[:middle])
+                self._write(store, records[middle:])
+                return
+            text = f"{self.sink.name} leaves out record {records[0].id}, a {records[0].kind}: {why!r}"
+            logger.error(text)
+            # a sink that takes no messages would leave this one out too, and say so again
+            if records[0].kind != "message" and monotonic() - self._told > SAID:
+                self._told = monotonic()
+                store.record(time_ns(), "message", text=text, trouble=f"record {self.sink.name}")

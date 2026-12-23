@@ -31,8 +31,8 @@ COINS = (
 
 
 def on_bars(kept: dict[str, Any] | None = None) -> Paper:
-    prices = SimpleNamespace(bars=SimpleNamespace(close=SimpleNamespace(values=np.full((1, 2), 100.0))))
-    tail: Any = SimpleNamespace(began=START, instruments=COINS, names=("X:A", "X:B"), window=lambda t: prices)
+    last = lambda t: np.full(2, 100.0)
+    tail: Any = SimpleNamespace(began=START, instruments=COINS, names=("X:A", "X:B"), last=last)
     return Paper(tail, 1000.0, kept)
 
 

@@ -44,6 +44,7 @@ from typing_extensions import TypeVar
 from qx.market import Market, Stream
 from qx.methods import with_methods
 from qx.orders import Book, Event, Fill, News, Orders
+from qx.panel import Panel
 from qx.schedule import Schedule
 
 # in what `signals` returns and `decide` reads: given as a Panel, read as an array of these
@@ -89,6 +90,21 @@ class Base(Generic[Seen]):
         """
         raise NotImplementedError
 
+    def members(self, d: Market) -> Panel:
+        """
+        Who may be opened when, True or False, on any grid; without it, everybody always. The others trade only to
+        reduce what is held, and what becomes of that `leaves` says.
+        """
+        raise NotImplementedError
+
+    def leaves(self) -> Literal["close", "wait", "change"]:
+        """
+        What becomes of a position whose instrument is no member any more. "close": it is closed at that decision, by
+        fills with the tag `qx.orders.LEFT`. "wait": it stays until the strategy closes it, and may shrink. "change":
+        it stays until the strategy wants another one, whichever, and is closed then.
+        """
+        return "close"
+
     def wakes(self, d: Market) -> dict[int | str, Sequence[int] | None]:
         """
         What `on_data` is called for: a kind of `qx.events` or the name of a stream -> indices of instruments, None for
@@ -103,6 +119,13 @@ class Base(Generic[Seen]):
     def late(self) -> Literal["skip", "hold"]:
         """Live, when bars are late: "skip" leaves out the late instruments, "hold" the whole decision, for pairs."""
         return "skip"
+
+    def saved_as(self) -> str:
+        """
+        Live, the name that a journal has for this strategy and its state: that of its class. A class that is renamed
+        or moved and should go on with its journal gives the old name here.
+        """
+        return type(self).__name__
 
     def says(self, shown: Any, names: tuple[str, ...]) -> str | None:
         """
@@ -250,6 +273,8 @@ def callbacks(strategy: AnyStrategy) -> Callbacks:
         raise TypeError(f"{kind.__name__} needs both or neither: schedule(), when it decides, and decide()")
     if found.shows and not found.decide:
         raise TypeError(f"{kind.__name__}.shows() is called after each decide(), which it does not have")
+    if has(strategy, "members") and not found.decide:
+        raise TypeError(f"{kind.__name__}.members() is read at each decide(), which it does not have")
     return found
 
 

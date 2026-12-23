@@ -54,7 +54,7 @@ def unsettled(strategy: AnyStrategy, market: Market, longer: Market, time: int, 
 
 def _parts(strategy: AnyStrategy, market: Market) -> tuple[dict[str, Any], dict[str, Any]]:
     """What `decide` reads: what has a row per time, and what is the same all run. Groups are taken apart."""
-    parts = {}
+    parts = {"members": strategy.members(market)} if has(strategy, "members") else {}
     for name, value in named(strategy.signals(market)).items() if has(strategy, "signals") else ():
         parts |= {f"{name}.{f}": v for f, v in value._asdict().items()} if isinstance(value, tuple) else {name: value}
     in_time = {name: part for name, part in parts.items() if isinstance(part, Panel)}

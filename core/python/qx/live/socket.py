@@ -10,18 +10,24 @@ from dataclasses import dataclass
 from picows import (
     WSAutoPingStrategy,
     WSCloseCode,
+    WSError,
     WSFrame,
+    WSInvalidStatusError,
+    WSInvalidURL,
     WSListener,
     WSMsgType,
     WSTransport,
     ws_connect,
 )
 
+from qx.live.rest import passes
+
 logger = logging.getLogger(__name__)
 # it tells of every connection, with our own address
 logging.getLogger("picows").setLevel(logging.WARNING)
 
 SHORTEST, LONGEST = 0.5, 30.0  # seconds between two attempts to connect
+REFUSED = 5.0  # at least so long after a venue has answered and refused
 HEALTHY = 30.0  # a connection that lasted so long was a good one
 
 
@@ -69,15 +75,21 @@ class Socket:
         self._transport: WSTransport | None = None
 
     async def run(self) -> None:
-        """Until it is cancelled."""
+        """Until it is cancelled. Raises when the venue refuses the connection and always would."""
         wait = SHORTEST
         while True:
             began = time.monotonic()
             try:
                 await self._once()
-            except (OSError, TimeoutError, ValueError) as why:
+            except WSInvalidURL:
+                raise
+            except (OSError, TimeoutError, ValueError, WSError) as why:
                 self.seen.failed += 1
                 logger.warning("%s: no connection: %r", self.name, why)
+                if isinstance(why, WSInvalidStatusError) and why.response:
+                    if not passes(why.response.status):
+                        raise
+                    wait = max(wait, REFUSED)
             if time.monotonic() - began > HEALTHY:
                 wait = SHORTEST
             # by chance, or all who lost the venue come back in the same moment

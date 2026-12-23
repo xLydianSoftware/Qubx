@@ -4,7 +4,7 @@ from threading import Event
 from time import monotonic, sleep
 
 import pytest
-from qx.live.sinks import Delivery
+from qx.live.sinks import Delivery, Unwritable
 from qx.live.store import Store
 
 FAST = (0.01,)
@@ -127,3 +127,28 @@ def test_steps_and_sinks_can_write_at_the_same_time(path):
     for delivery in deliveries:
         delivery.stop()
     assert all(len(sink.records) == 300 for sink in sinks)
+
+
+@pytest.mark.parametrize("why", [Unwritable("no such number"), KeyError("instrument")])
+def test_a_record_that_can_never_be_written_does_not_hold_up_the_others(path, why):
+    class Picky(Kept):
+        def write(self, records):
+            if any(r.kind == "odd" for r in records):
+                raise why
+            super().write(records)
+
+    sink = Picky()
+    delivery = Delivery(path, sink, FAST)
+    delivery.start()
+    written(path, 700)
+    written(path, 1, "odd")
+    written(path, 700)
+    until(lambda: any(r.kind == "message" for r in sink.records))
+    delivery.stop()
+    assert [r.body["k"] for r in sink.records if r.kind == "fill"] == [*range(700)] * 2
+    (told,) = [r.body for r in sink.records if r.kind == "message"]
+    assert told["text"].startswith("kept leaves out record 701, a odd") and delivery.trouble is None
+
+
+def test_a_step_waits_a_minute_for_who_else_writes(path):
+    assert Store(path)._db.execute("pragma busy_timeout").fetchone() == (60_000,)

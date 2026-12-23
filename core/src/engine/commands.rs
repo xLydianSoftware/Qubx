@@ -21,6 +21,9 @@ impl Engine {
         if i >= places {
             return false;
         }
+        if self.deciding && code != code::TRANSFER && self.late[i] {
+            return true;
+        }
         let now = self.desk.now[0];
         let order = |kind| Order {
             sent: now,
@@ -43,6 +46,8 @@ impl Engine {
             code::CANCEL => self.cancel(i, Which::Order(tag)),
             code::CANCEL_ALL => self.cancel(i, Which::All),
             code::CANCEL_TAG => self.cancel(i, Which::Tag(tag)),
+            code::CANCEL_OPENING => self.cancel(i, Which::Opening),
+            code::OUTSIDE => self.refuse(i, &order(Kind::Market), Refusal::Outside),
             code::AMEND => self.amend(i, tag, price),
             code::TRANSFER if self.book.same_currency(i, tag as usize) => {
                 if let Err(why) = self.transfer(i, tag as usize, qty) {

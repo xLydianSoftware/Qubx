@@ -91,6 +91,8 @@ pub enum Which {
     Order(i64),
     Tag(i64),
     All,
+    /// What could open or enlarge a position; quotes are withdrawn by quotes.
+    Opening,
 }
 
 impl Which {
@@ -99,6 +101,7 @@ impl Which {
             Which::Order(id) => order.id == id,
             Which::Tag(tag) => order.tag == tag,
             Which::All => true,
+            Which::Opening => !order.reduce_only && !order.quote,
         }
     }
 }
@@ -125,6 +128,9 @@ pub mod code {
         QUOTE_BID = 8,
         QUOTE_ASK = 9,
         AMEND = 10,
+        // written over an order of an instrument that is no member: it is refused
+        OUTSIDE = 11,
+        CANCEL_OPENING = 12,
         REDUCE_ONLY = 16,
         POST_ONLY = 32,
         IMMEDIATE = 64,
@@ -178,5 +184,6 @@ refusals! {
     NoCost = 14 "no spread or impact",
     TooManyMessages = 15 "too many messages",
     Frozen = 16 "frozen by the protection",
+    Outside = 17 "not in the universe",
     NoSuchOrder = 18 "no such order",
 }

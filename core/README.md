@@ -284,7 +284,7 @@ run.paper(
 ```bash
 curl localhost:8080/ready
 curl localhost:8080/actions
-curl localhost:8080/actions/reduce -d '{"params": {"share": 0.5}}'
+curl localhost:8080/actions/reduce --json '{"params": {"share": 0.5}}'
 ```
 
 Every run also has `get_state`, `get_positions`, `get_orders`, `close_position`, `close_positions`, `cancel_orders`,

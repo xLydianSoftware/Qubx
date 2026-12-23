@@ -46,13 +46,18 @@ async def broken(news):
     raise OSError("the feed ended")
 
 
-def trade(path, bars=quiet, series=frozenset(), stop=1.0, kept=None, strategy=Buys(), feed=Quotes, keeper=None):  # noqa: B008
-    market = Market((Instrument(COIN, tick=0.1, lot=0.01, taker=0.001, maker=0.0002),), [], {})
+def trade(
+    path, bars=quiet, series=frozenset(), stop=1.0, kept=None, strategy=Buys(), feed=Quotes, keeper=None,  # noqa: B008
+    settled=None, coins=(COIN,),
+):  # fmt: skip
+    market = Market(tuple(Instrument(c, tick=0.1, lot=0.01, taker=0.001, maker=0.0002) for c in coins), [], {})
     Running(strategy, market, 0, 1000.0)  # it compiles before the clock runs
     now = pd.Timestamp.now("UTC").value
     paid = {(now + 1, COIN): 0.01, (now - 60 * 10**9, COIN): 0.5}  # the second is from before the run
     paid |= {(time, name): 0.5 for time, name in (kept or {"paid": []})["paid"]}  # the venue tells them again
-    tail: Any = SimpleNamespace(began=now, gate=Gate(series, "0s"), window=lambda t: market, payments=paid)
+    tail: Any = SimpleNamespace(
+        began=now, gate=Gate(series, "0s", {}, settled or {}), window=lambda t: market, payments=paid
+    )
     running, store = Running(strategy, market, now, 1000.0), Store(path)
     listens: Any = SimpleNamespace(run=bars)
     events: Any = feed()
@@ -94,9 +99,76 @@ def test_it_rests_until_the_next_decision_or_piece():
     assert ticking.rest(tail, now + 2 * 10**9) == ticking.rest(tail, None) == ticking.PIECE
 
 
-def test_a_decision_with_late_data_is_left_out(tmp_path):
-    _, store = trade(tmp_path / "a.db", series=frozenset({("px", COIN)}))
-    assert store.journal("fill") == [] and store.journal("decision")[0]["late"] == [["px", COIN]]
+OTHER = "X:B"
+
+
+class BuysBoth(Buys):
+    def decide(self, x, book, orders):
+        for i in range(len(book.qty)):
+            orders.target(i, 2.0)
+
+
+class BothOrNone(BuysBoth):
+    def late(self):
+        return "hold"
+
+
+class TwoQuotes(Quotes):
+    def take(self):
+        events, now = super().take()
+        return merge(events, quotes([now], [1], [99.0], [5.0], [101.0], [5.0])), now
+
+
+@pytest.mark.parametrize("strategy", [BuysBoth(), BothOrNone()])
+def test_a_late_instrument_takes_no_other_with_it_unless_the_strategy_says_so(tmp_path, strategy):
+    series, settled = frozenset({("px", COIN), ("px", OTHER)}), {("px", COIN): 2**62}
+    coins = (COIN, OTHER)
+    _, store = trade(tmp_path / "a.db", series=series, strategy=strategy, feed=TwoQuotes, settled=settled, coins=coins)
+    if strategy.late() == "hold":
+        assert not store.journal("fill", "decision") and store.journal("hold")[0]["late"] == [["px", OTHER]]
+    else:
+        assert [f["instrument"] for f in store.journal("fill")] == [COIN] and not store.journal("hold")
+        assert store.journal("decision")[0]["late"] == [["px", OTHER]]
+
+
+def test_the_state_is_saved_with_what_is_in_the_journal_and_not_with_every_piece(tmp_path, monkeypatch):
+    saved, save = [], Store.save_state
+    monkeypatch.setattr(ticking, "PIECE", 0.005)
+    monkeypatch.setattr(Store, "save_state", lambda self, *a: (saved.append(self.newest()), save(self, *a)))
+    running, store = trade(tmp_path / "a.db", stop=2.5)
+    assert len(saved) <= len(set(saved)) + 4, "once a second when nothing happens, and at the end"
+    assert saved[-1] == store.newest()
+    kept: Any = store.load_state(PAPER)
+    assert kept["held"] == {COIN: 2.0} and kept["engine"] == running.kept()["engine"]
+
+
+def idle(path, began: int) -> tuple[Ticking, Any]:
+    """A run on events that nothing drives, and its tail."""
+    market = Market((Instrument(COIN, tick=0.1, lot=0.01, taker=0.001, maker=0.0002),), [], {})
+    tail: Any = SimpleNamespace(began=began, gate=Gate(frozenset()), heard=dict, payments={})
+    feed: Any = None
+    return Ticking(Buys(), tail, feed, feed, Running(Buys(), market, began, 1000.0), Store(path)), tail
+
+
+def test_each_payment_is_paid_once_and_not_looked_at_again(tmp_path, monkeypatch):
+    now, hour, paid = pd.Timestamp.now("UTC").value, 3600 * 10**9, []
+    paper, tail = idle(tmp_path / "a.db", now - 50 * hour)
+    monkeypatch.setattr(paper.running, "pay", lambda time, payments: paid.extend(payments))
+    news = {(now - k * hour, COIN): 0.001 * k for k in (3, 2, 1)}
+    for _ in range(2):  # the venue tells them again
+        tail.payments |= news
+        paper._pay(now)
+        assert paid == [(COIN, 0.003), (COIN, 0.002), (COIN, 0.001)] and not tail.payments
+    paper.now = now + 48 * hour
+    paper.save()
+    assert not paper._paid, "nobody tells of those of two days ago"
+
+
+def test_a_clock_that_was_set_back_is_told(tmp_path):
+    now, hour = pd.Timestamp.now("UTC").value, 3600 * 10**9
+    paper, _ = idle(tmp_path / "a.db", now)
+    paper.now = paper._heard = now + hour
+    assert paper.pulse(now)["late"] == ["clock"] and paper.pulse(now + hour)["late"] == []
 
 
 def test_a_feed_that_ends_ends_the_run(tmp_path):

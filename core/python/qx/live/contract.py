@@ -26,6 +26,7 @@ class Contract:
         self._traded = 0.0
         self._told = 0  # how many refusals
         self._waiting: list[tuple[int, list[Command]]] = []
+        self.over = False  # its listing has ended
         # the last bar and the next one
         self._times = np.full((2, 2), now)
         self._prices = np.full((4, 2, 1), last)
@@ -49,6 +50,7 @@ class Contract:
             "clock": self.clock,
             "last": float(self.book["mark"][0]),
             "traded": self._traded,
+            "over": self.over,
             "waiting": [(time, [astuple(c) for c in commands]) for time, commands in self._waiting],
             "fills": [fill for fill in self.fills if fill[0] > since],
             "engine": packed(self._kernel.kept()),
@@ -61,6 +63,9 @@ class Contract:
         contract._waiting = [(time, [Command(*c) for c in commands]) for time, commands in kept["waiting"]]
         contract.fills = [(time, at_open, Fill(*fill)) for time, at_open, fill in kept["fills"]]
         contract._kernel.resume(unpacked(kept["engine"]))
+        if kept["over"]:
+            contract.settle(contract.clock)
+            contract._go_on(contract.clock)
         return contract
 
     @property
@@ -83,9 +88,14 @@ class Contract:
         ]  # fmt: skip
 
     @property
+    def mark(self) -> float:
+        """The last price that its orders met, however long ago."""
+        return float(self.book["mark"][0])
+
+    @property
     def equity(self) -> float:
         """What it made, fees paid and without funding."""
-        return self.equity_at(float(self.book["mark"][0]))
+        return self.equity_at(self.mark)
 
     def equity_at(self, price: float) -> float:
         worth = self.qty * price * self.spec.multiplier if self.qty else 0.0
@@ -119,7 +129,18 @@ class Contract:
         self._times[:, 0], self._prices[:, 0] = self._times[:, 1], self._prices[:, 1]
         self._times[:, 1], self._prices[:, 1, 0] = (start, end), prices
         self._kernel.next_bar()
-        before, self.clock = len(self.fills), end
+        self.clock = end
+        return self.pass_to(end)
+
+    def settle(self, time: int) -> None:
+        """Its listing ends then: the venue cancels its orders and pays the position out at the last price before."""
+        if not self.over:
+            self.over = True
+            self._kernel.settle((np.array([max(time, self.clock)]), np.zeros(1, np.int64), np.array([self.mark])))
+
+    def pass_to(self, end: int) -> list[Trade]:
+        """What happens until then, as far as its bars are known."""
+        before = len(self.fills)
         self._go_on(end)
         if not (new := self.fills[before:]):
             return []

@@ -10,12 +10,14 @@ from qx._kernel import (  # noqa: F401  others take them from here
     AMEND,
     CANCEL,
     CANCEL_ALL,
+    CANCEL_OPENING,
     CANCEL_TAG,
     ENDED,
     IMMEDIATE,
     LIMIT,
     LIQUIDATED,
     MARKET,
+    OUTSIDE,
     POST_ONLY,
     QUOTE_ASK,
     QUOTE_BID,
@@ -29,6 +31,9 @@ from qx._kernel import (  # noqa: F401  others take them from here
     addresses,
 )
 from qx.methods import compiled
+
+# the tag of fills that close what left the universe
+LEFT = -1
 
 
 @compiled
