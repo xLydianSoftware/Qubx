@@ -9,11 +9,13 @@ Bars come from the candle files, quotes from the tick files. Both are cached to 
     reader.read("EURUSD", "ohlc(1h)", "2024-01-01", "2024-02-01", side="bid")
     reader.read("EURUSD", "quote", "2024-03-05", "2024-03-06").to_pd()                # - ticks
 
-`side` is "mid" by default, or "bid" / "ask". Mid is the average of the bid and ask candles, which
-costs two requests per file and two cached copies; bid and ask are each cached once and the mid is
-computed from them. The average is an approximation: a true mid high needs the ticks, because the
-bid high and the ask high can fall on different ticks within the bar. Volume is the sum of the two
-sides.
+`side` is "mid" by default, or "bid" / "ask". `StorageRegistry.get("dukascopy::<path>", side="bid")`
+changes the default for that storage; a `side` given to `read()` wins over it.
+
+Mid is the average of the bid and ask candles, which costs two requests per file and two cached
+copies; bid and ask are each cached once and the mid is computed from them. The average is an
+approximation: a true mid high needs the ticks, because the bid high and the ask high can fall on
+different ticks within the bar. Volume is the sum of the two sides.
 
 Feed layout. All times UTC. The month in the path is 0-indexed.
 
@@ -617,11 +619,16 @@ class DukascopyReader(IReader):
     """
 
     def __init__(
-        self, inner: IReader, cache: ParquetCache | None = None, catalogue: _DukasInstruments | None = None
+        self,
+        inner: IReader,
+        cache: ParquetCache | None = None,
+        catalogue: _DukasInstruments | None = None,
+        side: str = "mid",
     ) -> None:
         self._inner = inner
         self._cache = cache
         self._catalogue = catalogue
+        self._side = side
 
     def read(
         self,
@@ -630,15 +637,18 @@ class DukascopyReader(IReader):
         start: str | None = None,
         stop: str | None = None,
         chunksize: int = 0,
-        side: str = "mid",
+        side: str | None = None,
         **kwargs,
     ) -> Iterator[Transformable] | Transformable:
-        if str(side).lower() != "mid" or not str(dtype).lower().startswith("ohlc"):
-            s = "bid" if str(side).lower() == "mid" else str(side).lower()
+        side = str(side or self._side).lower()
+        if side != "mid" or not str(dtype).lower().startswith("ohlc"):
+            s = "bid" if side == "mid" else side
             return self._inner.read(data_id, dtype, start, stop, chunksize, side=s, **kwargs)
-        bid = self._inner.read(data_id, dtype, start, stop, chunksize, side="bid", **kwargs)
-        ask = self._inner.read(data_id, dtype, start, stop, chunksize, side="ask", **kwargs)
-        return self._mid(bid, ask)
+        # - both sides are read whole: a bar missing on one side would shift its chunks against the other's
+        bid = self._inner.read(data_id, dtype, start, stop, side="bid", **kwargs)
+        ask = self._inner.read(data_id, dtype, start, stop, side="ask", **kwargs)
+        mid = self._mid(bid, ask)
+        return iter([mid]) if chunksize > 0 else mid
 
     def get_data_id(self, dtype: DataType | str = DataType.ALL) -> list[str]:
         """
@@ -685,12 +695,15 @@ class DukascopyReader(IReader):
 
     @staticmethod
     def _mid(bid: Any, ask: Any) -> Any:
-        if isinstance(bid, RawData) and isinstance(ask, RawData):
-            return DukascopyReader._mid_one(bid, ask)
-        if isinstance(bid, RawMultiData) and isinstance(ask, RawMultiData):
-            by_id = {r.data_id: r for r in ask.data}
-            return RawMultiData([DukascopyReader._mid_one(r, by_id[r.data_id]) for r in bid.data if r.data_id in by_id])
-        return bid
+        match bid, ask:
+            case RawData(), RawData():
+                return DukascopyReader._mid_one(bid, ask)
+            case RawMultiData(), RawMultiData():
+                return RawMultiData(
+                    [DukascopyReader._mid_one(b, ask.raws[b.data_id]) for b in bid if b.data_id in ask.raws]
+                )
+            case _:
+                raise TypeError(f"cannot average {type(bid).__name__} and {type(ask).__name__} into a mid")
 
 
 @storage("dukascopy")
@@ -701,7 +714,8 @@ class DukascopyStorage(IStorage):
 
         DukascopyReader -> CachedReader(ParquetCache) -> DukascopyFetchReader(.bi5 over HTTP)
 
-    The market type supplies the default price point.
+    The market type supplies the default price point. `side` is what its readers return when `read()`
+    is not given one.
     """
 
     def __init__(
@@ -711,6 +725,7 @@ class DukascopyStorage(IStorage):
         requests_per_second: float = 0.2,
         workers: int = 8,
         catalogue: _DukasInstruments | None = None,
+        side: str = "mid",
         **kwargs,
     ) -> None:
         self._path = Path(os.path.expanduser(path)) if path else Path(get_local_data_cache_folder("dukascopy"))
@@ -718,6 +733,7 @@ class DukascopyStorage(IStorage):
         self._prefetch_period = prefetch_period
         self._requests_per_second = requests_per_second
         self._workers = workers
+        self._side = side
         self._fetcher_kwargs = kwargs
         self._cache: ParquetCache | None = None
         self._catalogue: _DukasInstruments | None = catalogue
@@ -748,7 +764,7 @@ class DukascopyStorage(IStorage):
                 self._workers,
             )
             self._readers[m] = DukascopyReader(
-                CachedReader(fetch, self._cache, self._prefetch_period), self._cache, self._catalogue
+                CachedReader(fetch, self._cache, self._prefetch_period), self._cache, self._catalogue, self._side
             )
         return self._readers[m]
 
