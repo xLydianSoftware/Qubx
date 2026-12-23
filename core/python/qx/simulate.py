@@ -221,7 +221,7 @@ def _check_priced(px: Table, first: pd.Timestamp, last: pd.Timestamp) -> None:
 
 
 def _check_latency(latency: Latency, px: Table) -> None:
-    """Warns of a delay that market orders do not feel: they get the open of the bar that they arrive in."""
+    """Warns of a delay that bars cannot show."""
     ways = [
         way[0] if isinstance(way, tuple) else way
         for way in (latency.values() if isinstance(latency, dict) else [latency])
@@ -230,8 +230,8 @@ def _check_latency(latency: Latency, px: Table) -> None:
     bar = pd.Timedelta(int(np.min(px.end[:1000] - px.starts[:1000]))) if len(px.end) else longest
     if pd.Timedelta(0) < longest <= bar:
         logger.warning(
-            "a latency of %s is within a bar of %s, whose open market orders get as if there were none: "
-            "fill on finer ones, such as fills='1min'",
+            "a latency of %s is within a bar of %s, which cannot show it. What arrives in its first third "
+            "gets the open, and later its close. Fill on finer ones, such as fills='1min'",
             longest,
             bar,
         )

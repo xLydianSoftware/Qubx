@@ -16,7 +16,7 @@ from qx.live.venue import Account, Command
 from qx.orders import REDUCE_ONLY, TRANSFER
 
 # of all that a paper run keeps, on bars and on events; `src/engine/kept.rs` is part of it. A change takes a new number
-LAYOUT = 4
+LAYOUT = 5
 # a payment becomes known within this time
 LATEST = 86_400 * 10**9
 

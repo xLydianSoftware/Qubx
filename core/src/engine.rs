@@ -3,6 +3,8 @@
 //! A callback's commands leave when it returns and reach the venue one order delay later; what the venue does with them
 //! reaches the book, and the strategy, one answer delay after that. Callbacks are never nested.
 
+use serde::{Deserialize, Serialize};
+
 use crate::bars::Bars;
 use crate::book::Book;
 use crate::delay::Delays;
@@ -94,6 +96,15 @@ pub struct Transfers {
     pub flat: f64,
 }
 
+/// A command on its way to the venue.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Sent {
+    instrument: usize,
+    command: Command,
+    /// When, by a decision or on data. None: in answer to a fill or to news of an order.
+    decided: Option<i64>,
+}
+
 pub struct Engine {
     pub book: Book,
     pub desk: Desk,
@@ -111,8 +122,11 @@ pub struct Engine {
     quoted: Quoted,
     /// Per account, until when we know that it may send no quotes.
     frozen_until: Vec<i64>,
-    /// Commands on their way to the venue, with their instrument.
-    sent: Transit<(usize, Command)>,
+    sent: Transit<Sent>,
+    /// On bars: what reached the venue inside a bar and waits for its close.
+    waiting: Vec<Sent>,
+    /// The last callback was told of a fill or an order.
+    reacting: bool,
     /// Money between accounts, with the one it goes to.
     in_transit: Transit<(usize, f64)>,
     /// We heard of a fill since the book was last valued.
@@ -149,6 +163,8 @@ impl Engine {
             quoted: Quoted::new(n),
             frozen_until: vec![i64::MIN; accounts],
             sent: Transit::new(),
+            waiting: Vec::new(),
+            reacting: false,
             in_transit: Transit::new(),
             // so that the first callback finds its money
             unvalued: true,
@@ -192,6 +208,7 @@ impl Engine {
             return BAD_COMMAND;
         }
         let event = self.run();
+        self.reacting = event == FILL || event == ORDER;
         if self.unvalued {
             self.look();
         }
@@ -349,6 +366,11 @@ impl Engine {
         if matters {
             self.enforce();
         }
+        if matches!(&self.prices, Prices::Bars(bars) if bars.is_closed()) {
+            for sent in std::mem::take(&mut self.waiting) {
+                self.deliver(sent, true);
+            }
+        }
     }
 
     /// Closes accounts that no longer have the margin their positions need, and lets one without equity open nothing.
@@ -392,19 +414,28 @@ impl Engine {
     }
 
     fn on_arrival(&mut self) {
-        let Some((i, command)) = self.sent.take() else { return };
-        match command {
-            Command::Place(order) => self.arrive(i, order),
+        let Some(sent) = self.sent.take() else { return };
+        match (&self.prices, sent.decided) {
+            (Prices::Bars(bars), Some(decided)) if bars.hides(decided) => self.waiting.push(sent),
+            _ => self.deliver(sent, false),
+        }
+    }
+
+    /// `closed`: on bars, right after the close it waited for, at whose price it takes.
+    fn deliver(&mut self, sent: Sent, closed: bool) {
+        let i = sent.instrument;
+        match sent.command {
+            Command::Place(order) => self.arrive(i, order, closed),
             Command::Quote { buy, order } => {
                 if let Some(order) = self.venue.requote(i, buy, order) {
-                    self.arrive(i, order);
+                    self.arrive(i, order, closed);
                 }
             }
             Command::Cancel(which) => self.venue.cancel(i, which),
             Command::Amend(id, price) => {
                 if let Some(order) = self.venue.take(i, id) {
                     let price = self.venue.specs[i].round_price(price, order.is_buy() == (order.kind == Kind::Limit));
-                    self.arrive(i, Order { price, taking: false, ..order });
+                    self.arrive(i, Order { price, taking: false, ..order }, closed);
                 }
             }
         }
@@ -429,12 +460,12 @@ impl Engine {
         self.margin.objection(&self.venue, &mut self.prices, &self.book.mark, &self.book.deposits, (i, order))
     }
 
-    fn arrive(&mut self, i: usize, order: Order) {
+    fn arrive(&mut self, i: usize, order: Order, closed: bool) {
         if let Some(why) = self.objection(i, &order) {
             return self.venue.turn_away(i, order, why);
         }
         match &mut self.prices {
-            Prices::Bars(bars) => bars.arrive(&mut self.venue, i, order, self.book.mark[i]),
+            Prices::Bars(bars) => bars.arrive(&mut self.venue, i, order, self.book.mark[i], closed),
             Prices::Ticks(ticks) => ticks.arrive(&mut self.venue, i, order),
         }
         if self.settings.notify_orders && self.venue.orders[i].iter().any(|o| o.id == order.id) {

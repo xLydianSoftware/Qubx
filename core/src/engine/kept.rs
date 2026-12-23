@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Engine;
-use crate::order::{Command, Order};
+use super::{Engine, Sent};
+use crate::order::Order;
 use crate::quoted::Quoted;
 use crate::report::Fill;
 use crate::transit::Transit;
@@ -34,7 +34,7 @@ pub struct Kept {
     orders: Vec<Vec<Order>>,
     cash: Vec<f64>,
     // on the way
-    sent: Transit<(usize, Command)>,
+    sent: Transit<Sent>,
     answers: Transit<Answer>,
     /// Those that `answers` tells of.
     fills: Vec<Fill>,

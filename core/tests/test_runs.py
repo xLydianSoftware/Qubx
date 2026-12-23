@@ -301,9 +301,10 @@ def test_two_runs_side_by_side(walk, tmp_path):  # noqa: F811
 def test_a_delay_that_bars_cannot_show_warns(walk, caplog):  # noqa: F811
     at_once = qx.Run(Swing(), BOTH).simulate(START, STOP)
     assert not caplog.records
-    whole_bar = qx.Run(Swing(), BOTH, latency="1min").simulate(START, STOP)
-    assert "a latency of 0 days 00:01:00 is within a bar of 0 days 00:01:00" in caplog.text
-    assert whole_bar.equity.equals(at_once.equity)
-    caplog.clear()
+    for latency, same in (("20s", True), ("21s", False), ("1min", False)):
+        r = qx.Run(Swing(), BOTH, latency=latency).simulate(START, STOP)
+        assert "is within a bar of 0 days 00:01:00" in caplog.text
+        assert r.equity.equals(at_once.equity) == same
+        caplog.clear()
     later = qx.Run(Swing(), BOTH, latency="61s").simulate(START, STOP)
     assert not caplog.records and not later.equity.equals(at_once.equity)

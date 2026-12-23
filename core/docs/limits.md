@@ -9,7 +9,7 @@ Know these before you believe a result.
 - **Our orders move nobody.** On events the exchange's data goes on as recorded; on bars the impact is a cost of each order alone, so
   an order cut into pieces looks cheaper than it is.
 - **`impact=1` is only the usual order of magnitude.** For small coins it can decide whether a strategy earns at all. Fit it on your fills.
-- **On bars, a `latency` shorter than a bar is not felt by market orders.** A warning says so.
+- **On bars, a `latency` within a bar is only roughly shown:** what arrives in its first third gets the open, later the close. A warning says so.
 - **The place in the queue is estimated** from the data, which does not show whose orders are cancelled.
 - **Orders that only reduce differ by exchange.** Here each may be as large as the position, whatever the others add up to. OKX and Bybit
   shrink or cancel those furthest from the price until all together fit it, and Bybit refuses one while there is no position. Hyperliquid

@@ -1,6 +1,6 @@
 //! What becomes of the commands of a callback when it returns: checked, counted and sent, or refused.
 
-use super::Engine;
+use super::{Engine, Sent};
 use crate::desk::Written;
 use crate::order::{code, Command, Kind, Order, Refusal, Which};
 use crate::report::Refused;
@@ -76,7 +76,8 @@ impl Engine {
 
     fn dispatch(&mut self, i: usize, command: Command) {
         let arrives = self.delays.arrival(i, self.desk.now[0]);
-        self.sent.send(arrives, (i, command));
+        let decided = (!self.reacting).then_some(self.desk.now[0]);
+        self.sent.send(arrives, Sent { instrument: i, command, decided });
     }
 
     fn cancel(&mut self, i: usize, which: Which) {

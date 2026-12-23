@@ -1,7 +1,7 @@
 //! Matching on bars. A bar is walked open, low, high, close when it rose and open, high, low, close when it fell.
-//! There is no quote: an order that takes fills at the next open, or at the last price when `instant`. One that was
-//! decided inside a bar waits for its close: the order of the low and the high already says how the bar ends. For the
-//! same reason the marks show neither before the close.
+//! There is no quote: an order that takes fills at the next open, or at the last price when `instant`. The order of the
+//! low and the high says how the bar ends. So whatever is decided inside a bar, a cancel too, reaches the venue at its
+//! close, and the marks show neither before.
 
 use crate::market::{Costs, View};
 use crate::order::{Kind, Order, Refusal};
@@ -57,6 +57,12 @@ impl Bars {
         self.step == OPEN && self.from == 0
     }
 
+    /// Whether a command that arrives now and was decided then would meet a part of the bar only: the path is made up, so
+    /// a part of it says more than anybody knew.
+    pub fn hides(&self, decided: i64) -> bool {
+        self.step > OPEN + 1 || self.step != OPEN && decided > self.candles.start[self.row]
+    }
+
     /// Whether a fill interrupted the step to the next price.
     pub fn interrupted(&self) -> bool {
         self.from > 0
@@ -95,7 +101,7 @@ impl Bars {
         }
     }
 
-    pub fn arrive(&mut self, venue: &mut Venue, i: usize, mut order: Order, mark: f64) {
+    pub fn arrive(&mut self, venue: &mut Venue, i: usize, mut order: Order, mark: f64, closed: bool) {
         let last = if self.last_price(i).is_nan() { mark } else { self.last_price(i) };
         match order.kind {
             Kind::Stop => order.taking = order.better_by(last) <= 0.0,
@@ -111,6 +117,7 @@ impl Bars {
         let inside = under_way && order.sent > self.candles.start[self.row];
         let at = match order.kind {
             _ if !order.taking && order.kind != Kind::Market => f64::NAN,
+            _ if closed => last,
             Kind::Stop if self.instant => last,
             _ if inside => f64::NAN,
             _ if self.instant => last,

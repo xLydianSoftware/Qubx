@@ -3,6 +3,7 @@
 | Page | What it answers |
 |---|---|
 | this one | the parts, and what calls what |
+| [architecture.md](architecture.md) | diagrams of all of it, and in which order to read the code |
 | [time.md](time.md) | what a row's time means, what happens first, how to be sure that nothing sees the future |
 | [data.md](data.md) | how data is named, where it comes from, what is kept on disk |
 | [orders.md](orders.md) | all that `book` and `orders` have; what becomes of an order, on bars and on events |

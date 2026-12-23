@@ -57,10 +57,10 @@ end. One for the other side stays, so a stop can be sent together with its entry
 
 - **A market order fills at the next open** with `latency="0s"`, not at the price it was decided on. With `latency=None` it fills at once at
   the last price, which is kinder than any exchange.
-- **A `latency` shorter than a bar changes nothing for it:** it still gets that open. For limits and cancels it does. Finer `fills`
-  show it for all.
-- **Decided inside a bar it waits for the close.** Whether the low or the high came first says how the bar ends, so nothing may
-  use it. Prices finer than the decisions make this rare.
+- **A `latency` shorter than a third of a bar changes nothing for it:** it still gets that open. Finer `fills` show it for all.
+- **What is decided inside a bar, or arrives there later than that, waits for the close:** an order, a cancel, a new price. Whether the
+  low or the high came first says how the bar ends, so nothing may use it. What takes then gets the close. An answer to a fill
+  (`on_fill`, `on_order`) is no such decision and counts at once. Prices finer than the decisions make this rare.
 - **Limits and stops fill inside a bar,** at their own price or at the open if that is better for a limit and worse for a stop. A rising
   bar goes open, low, high, close, a falling one open, high, low, close. The time of such a fill is made up, as nobody knows it: the low
   and the high stand at one and two thirds of the bar, so in a daily bar at 08:00 and 16:00.

@@ -90,6 +90,49 @@ def test_what_is_decided_inside_a_bar_knows_nothing_of_its_low_and_high(latency)
     assert Inside.marks[5:12] == [100, 100, 100, 100, 100, 100, 110]
 
 
+def days(rng, n=3000):
+    """Daily bars of a random walk of 5-minute steps: whatever is done with them earns nothing on average."""
+    path = 100 * np.exp(np.cumsum(rng.normal(0, 0.02 / np.sqrt(288), n * 288))).reshape(n, 288)
+    opens = np.append(100, path[:-1, -1])
+    cells = np.array([opens, np.maximum(opens, path.max(1)), np.minimum(opens, path.min(1)), path[:, -1]]).T
+    end = START + 1440 * MIN * np.arange(1, n + 1)
+    columns = {c: Panel(cells[:, [j]], end, ("X:W",)) for j, c in enumerate(("open", "high", "low", "close"))}
+    px = Table("ohlc", columns, start=end - 1440 * MIN)
+    return Market((Instrument("X:W", tick=1e-6, lot=1e-6, maker=0.0, taker=0.0),), px, {"px": px})
+
+
+@dataclass(frozen=True)
+class Hourly(Strategy):
+    """Long for a day at a time, and at 10:00 it does something about its orders."""
+
+    what: int  # 0: sets a stop, 1: cancels its stop, 2: cancels its take
+
+    def schedule(self):
+        return Every("1h")
+
+    def decide(self, x, book, orders):
+        hour, p = (book.now() // 3_600_000_000_000) % 24, book.mark[0]
+        if hour == 0:
+            orders.cancel_all(0)
+            orders.target(0, 1000 / p)
+            if self.what:
+                orders.stop(0, -1000 / p, p * 0.98, 1)
+                orders.limit(0, -1000 / p, p * 1.02, 2, True)
+        if hour == 10 and self.what == 0 and book.qty[0] > 0:
+            orders.stop(0, -book.qty[0], p * 0.999)
+        if hour == 10 and self.what:
+            orders.cancel_tag(0, self.what)
+
+
+@pytest.mark.parametrize("what", [0, 1, 2])
+def test_orders_changed_inside_a_bar_earn_nothing_on_a_random_walk(what):
+    m = days(np.random.default_rng(1))
+    r = simulate(Hourly(what), m, "2024-01-01", str(pd.Timestamp(m.prices.end[-1])), report="1D", compile=False)
+    gains = r.equity.diff().dropna().to_numpy().ravel()
+    assert len(r.fills) > 3000
+    assert abs(gains.mean() / gains.std() * np.sqrt(len(gains))) < 3
+
+
 class Woken(Strategy):
     """No decisions: buys 1 at each row of its stream."""
 
@@ -183,7 +226,7 @@ def test_stop_fills_at_its_price_on_a_path_and_at_the_price_after_a_jump():
 def test_stop_beyond_the_market_on_arrival_sells_at_the_market():
     steps = {0: lambda b, o: o.market(0, 1.0), 1: lambda b, o: o.stop(0, -1.0, 105.0)}
     r = run(market(FLAT, FLAT, (100, 100, 98, 99)), steps, latency="21s")
-    assert fills(r)[1] == (141, -1.0, 100)
+    assert fills(r)[1] == (180, -1.0, 99)  # it arrives inside a bar, so it meets the close
 
 
 def test_reduce_orders_never_open_and_die_when_flat():
@@ -221,7 +264,7 @@ def test_a_position_that_turns_ends_the_orders_that_reduced_it_and_keeps_those_o
 def test_target_counts_orders_on_the_way():
     m = market(FLAT, FLAT, FLAT, FLAT, FLAT)
     aim = lambda b, o: o.target(0, 3.0)  # noqa: E731
-    assert fills(run(m, {0: aim, 1: aim, 2: aim}, latency="90s")) == [(150, 3.0, 100)]
+    assert fills(run(m, {0: aim, 1: aim, 2: aim}, latency="90s")) == [(180, 3.0, 100)]
 
 
 def test_funding_is_paid_by_longs_on_the_mark():
