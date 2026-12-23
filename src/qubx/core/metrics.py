@@ -436,10 +436,9 @@ def split_cumulative_pnl(pfl_log: pd.DataFrame) -> pd.DataFrame:
     if pl.shape[1] == 0:
         raise ValueError("PnL columns not found. Input frame must contain at least 1 column with '_PnL' suffix")
 
-    pl_diff = pl.diff()
-
-    # at first row we use first value of PnL
-    pl_diff.loc[pl.index[0]] = pl.iloc[0]
+    # - totals start from zero: the first value of an instrument that is logged later than the first row is a change too
+    totals = pl.ffill().fillna(0.0)
+    pl_diff = totals.diff().fillna(totals).where(pl.notna())
 
     # substitute new diff PL
     pfl_splitted = pfl_log.copy()
@@ -713,36 +712,45 @@ class TradingSessionResult:
                 return df
             return df.loc[start:stop]
 
-        def _rebase_cumulative_columns(pfl: pd.DataFrame) -> pd.DataFrame:
-            """Rebase cumulative counter columns (_Funding, _Commissions) so the slice starts from zero.
-            Note: _PnL is NOT rebased because it includes unrealized PnL which depends on current positions."""
-            if pfl is None or pfl.empty:
+        def _rebase_funding(pfl: pd.DataFrame, before: pd.DataFrame) -> pd.DataFrame:
+            """Funding is a running total, so what was paid before the slice is taken off.
+            _PnL and _Commissions are amounts per row already (see split_cumulative_pnl)."""
+            cols = [c for c in pfl.columns if c.endswith("_Funding")]
+            if not cols or before.empty:
                 return pfl
             pfl = pfl.copy()
-            for pattern in ["_Funding", "_Commissions"]:
-                cols = [c for c in pfl.columns if c.endswith(pattern)]
-                if cols:
-                    pfl[cols] = pfl[cols] - pfl[cols].iloc[0]
+            pfl[cols] = pfl[cols] - before[cols].ffill().iloc[-1].fillna(0.0)
             return pfl
 
         start = to_timestamp(key.start) if key.start is not None else None
         stop = to_timestamp(key.stop) if key.stop is not None else None
 
-        # Recompute capital at the cut, preserving the per-exchange split so
-        # get_equity_per_exchange keeps reconciling with get_equity after a slice.
+        # Recompute capital just before the cut (the row at `start` belongs to the slice),
+        # preserving the per-exchange split so get_equity_per_exchange keeps reconciling with get_equity after a slice.
         if start is not None and not self.portfolio_log.empty:
             if isinstance(self.capital, dict) and len(self.exchanges) > 1:
-                prior = self.get_equity_per_exchange().loc[:start]
+                prior = self.get_equity_per_exchange()
+                prior = prior[prior.index < start]
                 capital = {ex: float(prior[ex].iloc[-1]) for ex in prior.columns} if not prior.empty else self.capital
             else:
-                prior_equity = self.get_equity().loc[:start]
+                prior_equity = self.get_equity()
+                prior_equity = prior_equity[prior_equity.index < start]
                 capital = float(prior_equity.iloc[-1]) if not prior_equity.empty else self.capital
         else:
             capital = self.capital
 
         sliced_portfolio = _slice_df(self.portfolio_log)
         if start is not None and sliced_portfolio is not None and not sliced_portfolio.empty:
-            sliced_portfolio = _rebase_cumulative_columns(sliced_portfolio)
+            sliced_portfolio = _rebase_funding(sliced_portfolio, self.portfolio_log[self.portfolio_log.index < start])
+
+        # - a transfer counts from the first row at or after it, so one between the last row before the cut and
+        # - `start` is not in the capital yet
+        transfers = self.transfers_log
+        if transfers is not None and not transfers.empty:
+            before = self.portfolio_log.index[self.portfolio_log.index < start] if start is not None else []
+            transfers = transfers.sort_index().loc[:stop]
+            if len(before):
+                transfers = transfers[transfers.index > before[-1]]
 
         tsr = TradingSessionResult(
             id=self.id,
@@ -767,7 +775,7 @@ class TradingSessionResult:
             emitter_data=_slice_df(self.emitter_data.set_index("timestamp")).reset_index()
             if self.emitter_data is not None
             else None,
-            transfers_log=_slice_df(self.transfers_log) if self.transfers_log is not None else None,
+            transfers_log=transfers,
         )
         tsr.qubx_version = self.qubx_version
         tsr.description = self.description
