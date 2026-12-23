@@ -78,6 +78,7 @@ def test_how_often_to_decide_can_be_swept():
         assert row == asdict(run.metrics)
 
 
+@pytest.mark.skipif(numba.config.NUMBA_NUM_THREADS < 8, reason="needs 8 threads")
 def test_makers_share_numbas_threads():
     m = market(3000, 2)
     before = numba.get_num_threads()
