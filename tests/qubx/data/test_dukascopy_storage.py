@@ -267,6 +267,56 @@ class TestSides:
         assert len(stub2.paths) == 2 * one_side
         assert any("ASK" in p for p in stub2.paths) and any("BID" in p for p in stub2.paths)
 
+    def test_mid_of_a_list_averages_the_two_sides_of_each_symbol(self, tmp_path):
+        class PerSymbolFetcher:
+            # - (bid close, ask close) differ per symbol, so a mix-up between symbols shows
+            CLOSES = {"EURUSD": (108500, 108504), "GBPUSD": (127000, 127010)}
+
+            def get(self, path):
+                bid, ask = next(v for symbol, v in self.CLOSES.items() if symbol in path)
+                close = ask if "ASK_" in path else bid
+                return candle_body([(0, close, close, close - 5, close + 5, 1.0)])
+
+        st, _ = self._storage(tmp_path)
+        reader = st["DUKASCOPY", "FX"]
+        reader._inner._reader._fetcher = PerSymbolFetcher()  # type: ignore[attr-defined]
+        mid = reader.read(["EURUSD", "GBPUSD"], "ohlc(1Min)", "2024-03-05", "2024-03-06")
+
+        assert mid.get_data_ids() == ["EURUSD", "GBPUSD"]
+        for symbol, close in (("EURUSD", 1.08502), ("GBPUSD", 1.27005)):
+            row = mid[symbol].to_pd().iloc[0]
+            assert row["open"] == pytest.approx(close)
+            assert row["high"] == pytest.approx(close + 5e-5)
+            assert row["low"] == pytest.approx(close - 5e-5)
+            assert row["close"] == pytest.approx(close)
+            assert row["volume"] == pytest.approx(2.0)
+
+    @pytest.mark.parametrize("ids", ["EURUSD", ["EURUSD", "GBPUSD"]])
+    def test_a_chunked_mid_read_returns_mid(self, tmp_path, ids):
+        st, _ = self._storage(tmp_path)
+        chunks = list(st["DUKASCOPY", "FX"].read(ids, "ohlc(1Min)", "2024-03-05", "2024-03-06", chunksize=1000))
+        raws = [raw for chunk in chunks for raw in ([chunk] if isinstance(ids, str) else chunk)]
+
+        assert [raw.data_id for raw in raws] == ([ids] if isinstance(ids, str) else ids)
+        for raw in raws:
+            assert len(raw) == 60
+            assert raw.to_pd()["close"].iloc[0] == pytest.approx(1.08537)
+
+    def test_storage_side_is_the_default_of_its_reads(self, tmp_path):
+        st = StorageRegistry.get(f"dukascopy::{tmp_path}", side="bid", catalogue=NoCatalogue())
+        reader = st["DUKASCOPY", "FX"]
+        reader._inner._reader._fetcher = StubFetcher()  # type: ignore[attr-defined]
+        window = ("ohlc(1Min)", "2024-03-05", "2024-03-06")
+
+        assert reader.read("EURUSD", *window).to_pd()["close"].iloc[0] == pytest.approx(1.08535)
+        several = reader.read(["EURUSD", "GBPUSD"], *window)
+        assert several.get_data_ids() == ["EURUSD", "GBPUSD"]
+        for raw in several:
+            assert raw.to_pd()["close"].iloc[0] == pytest.approx(1.08535)
+
+        assert reader.read("EURUSD", *window, side="ask").to_pd()["close"].iloc[0] == pytest.approx(1.08539)
+        assert reader.read("EURUSD", *window, side="mid").to_pd()["close"].iloc[0] == pytest.approx(1.08537)
+
     def test_quotes_ignore_side(self, tmp_path):
         st, stub = self._storage(tmp_path)
         st["DUKASCOPY", "FX"].read("EURUSD", "quote", "2024-03-05T00:00", "2024-03-05T01:00")
