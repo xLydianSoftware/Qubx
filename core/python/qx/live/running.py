@@ -7,7 +7,6 @@ import numpy as np
 
 from qx._kernel import Kernel
 from qx.events import Events
-from qx.live.contract import NOTHING
 from qx.live.live import Does, Open, resting
 from qx.live.store import packed, unpacked
 from qx.market import Market
@@ -44,23 +43,14 @@ class Running:
         self._x, signals = in_rows(signals_at(strategy, market, np.array([now])), [])
         self.kernel = Kernel(
             instruments=market.instruments,
-            accounts=[0] * len(market.instruments),
             capital=[capital],
-            converter=[None],
-            prices=([], queue, kinds),
-            rows=[],
-            signals=[],
-            cashflows=NOTHING,
-            settlements=NOTHING,
-            decisions=NOTHING[0],
-            report_at=NOTHING[0],
+            events=[],
+            queue=queue,
+            wakes=kinds,
             start=np.iinfo(np.int64).max if signals else now,
             stop=now,
             latency=delays(latency, market.names),
             leverage=[leverage],
-            limits=[None],
-            protection=[None],
-            transfers=(0, 0.0, 0.0),
             notify_fills=has(strategy, "on_fill"),
             notify_orders=has(strategy, "on_order"),
         )

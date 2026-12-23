@@ -377,6 +377,13 @@ print(run.simulate("2024-02-01", "2024-07-01"))
 an order moves is measured on the `volume` of these prices; without that column say `impact=None`. A coin that a venue
 lists goes by its name, also when the prices are yours.
 
+## What `import qx` changes in your process
+
+- **numba** runs on 16 threads at most: `numba.set_num_threads` sets another number.
+- **`OMP_WAIT_POLICY`** is `passive` unless you have set it, so OpenMP threads that wait sleep. This holds for every library
+  that loads OpenMP after it.
+- **Freed memory** stays with the process and is used again, which makes reruns faster: `qx.memory.give_back()` returns it.
+
 ## Where to go next
 
 - `help(qx.ta)`, `help(qx.ops.ts)`, `help(qx.ops.cs)`: indicators, statistics over time, and across coins.

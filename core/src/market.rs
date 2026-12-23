@@ -65,6 +65,7 @@ impl Known {
 }
 
 /// Something that happens to one instrument at a time: a funding rate, a dividend, a settlement.
+#[derive(Default)]
 pub struct Dated {
     time: Vec<i64>,
     instrument: Vec<i64>,

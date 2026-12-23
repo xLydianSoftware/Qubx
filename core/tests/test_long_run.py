@@ -15,7 +15,7 @@ from qx.live.paper import Paper
 from qx.live.session import Session
 from qx.live.store import Store
 from qx.live.venue import Command
-from qx.orders import LIMIT, MARKET, REFUSALS
+from qx.orders import LIMIT, MARKET, REFUSALS, SETTLED
 from qx.schedule import Every
 from test_data import BOTH, fake, listing  # noqa: F401, a fixture
 from test_paper import MINUTE, NOW, PX, Anything, Flips, trade_all_day, walk  # noqa: F401, a fixture
@@ -73,7 +73,7 @@ def test_a_delisting_that_is_learned_late_still_ends_the_position(fake):  # noqa
     assert venue.contracts[A].qty == 20.0
     tail.gate.ends = {A: t + 10 * MINUTE, B: np.iinfo(np.int64).max}
     (paid_out,) = venue.advance(t + 41 * HOUR)
-    assert (paid_out.instrument, paid_out.qty, paid_out.price, paid_out.order) == (A, -20.0, 11.0, 0)
+    assert (paid_out.instrument, paid_out.qty, paid_out.price, paid_out.order) == (A, -20.0, 11.0, SETTLED)
     assert venue.account().equity["main"] == pytest.approx(1000 + 20.0 - 200 * 0.0005)
     assert not venue.waits and not venue.advance(t + 42 * HOUR)
     venue.send([Command(3, MARKET, A, 1.0, 0.0, 0)])

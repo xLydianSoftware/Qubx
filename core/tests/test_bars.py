@@ -208,11 +208,14 @@ def test_marketable_limit_takes_the_price_and_not_its_limit():
     assert not r.fills.maker[0]
 
 
-def test_only_an_auction_fills_a_resting_limit_at_the_open():
-    rows = FLAT, None, (95, 96, 94, 95)
-    bid = {0: lambda b, o: o.limit(0, 1.0, 98.0)}
-    assert fills(run(market(*rows), bid)) == [(120, 1.0, 98)]  # a quiet minute
-    assert fills(run(market(*rows, instrument=replace(BTC, auctions=True)), bid)) == [(120, 1.0, 95)]
+@pytest.mark.parametrize("between", [(), (None,)])
+def test_a_resting_limit_that_the_open_gaps_through_fills_at_the_open(between):
+    m = market(FLAT, *between, (90, 96, 89, 95))
+    r = run(m, {0: lambda b, o: o.limit(0, 1.0, 95.0)})
+    assert fills(r) == [(60 + 60 * len(between), 1.0, 90)]  # nobody traded at 95 before
+    assert r.fills.maker[0]
+    r = run(market(FLAT, *between, (110, 111, 99, 100)), {0: lambda b, o: o.limit(0, -1.0, 105.0)})
+    assert fills(r) == [(60 + 60 * len(between), -1.0, 110)]
 
 
 def test_stop_fills_at_its_price_on_a_path_and_at_the_price_after_a_jump():
@@ -259,6 +262,17 @@ def test_a_position_that_turns_ends_the_orders_that_reduced_it_and_keeps_those_o
     resting = []
     assert fills(run(m, steps)) == [(60, 1.0, 100), (120, -2.0, 100), (180, 2.0, 100)]
     assert resting == [1, 0]
+
+
+def test_a_cancel_or_an_amend_that_finds_no_order_is_told():
+    steps = {
+        0: lambda b, o: (o.limit(0, 1.0, 90.0), o.limit(0, 1.0, 100.0)),
+        1: lambda b, o: (o.cancel(0, 1), o.cancel(0, 2), o.amend(0, 7, 95.0), o.cancel_all(0), o.cancel_tag(0, 3)),
+    }
+    r = run(market(FLAT, FLAT, FLAT), steps)
+    assert len(r.fills) == 1  # the second one, so that its cancel comes too late
+    assert r.refused.tag.tolist() == [2, 7] and set(r.refused.why) == {"no such order"}
+    np.testing.assert_array_equal(r.refused.price, [np.nan, 95.0])
 
 
 def test_target_counts_orders_on_the_way():

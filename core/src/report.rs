@@ -35,6 +35,7 @@ pub struct Refused {
     pub instrument: usize,
     pub qty: f64,
     pub price: f64,
+    /// Of a transfer the receiving account, and of a cancel or an amend that found nothing the order it named.
     pub tag: i64,
     pub why: i64,
 }

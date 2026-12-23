@@ -17,30 +17,60 @@ type Way = tuple[list[int], list[tuple[np.ndarray, np.ndarray]]]
 # at once, nanoseconds until one more
 type Rate = tuple[int, int]
 
+# what a command does, and what is added to it
+MARKET: int
+LIMIT: int
+STOP: int
+TARGET: int
+CANCEL: int
+CANCEL_ALL: int
+CANCEL_TAG: int
+TRANSFER: int
+QUOTE_BID: int
+QUOTE_ASK: int
+AMEND: int
+OUTSIDE: int
+CANCEL_OPENING: int
+REDUCE_ONLY: int
+POST_ONLY: int
+IMMEDIATE: int
+# news of an order; a refusal is one too, by its number
+RESTING: int
+ENDED: int
+REFUSALS: dict[int, str]
+# order ids of fills that the venue made itself
+SETTLED: int
+LIQUIDATED: int
+
 class Kernel:
     def __init__(
         self,
         *,
         instruments: Sequence[Instrument],
-        accounts: list[int],
         capital: list[float],
-        converter: list[int | None],
-        prices: tuple[BarColumns, tuple[Known, Known] | None] | tuple[list[EventColumns], float | None, list[int]],
-        rows: list[tuple[np.ndarray, np.ndarray, list[bool]]],
-        cashflows: Dated,
-        settlements: Dated,
-        decisions: np.ndarray,
-        signals: list[tuple[np.ndarray, np.ndarray]],
-        report_at: np.ndarray,
         start: int,
         stop: int,
-        latency: tuple[Way, Way] | None,
-        leverage: list[float],
-        limits: list[tuple[Rate, tuple[Rate, int] | None] | None],
-        protection: list[tuple[float, int, int] | None],
-        transfers: tuple[int, float, float],
-        notify_fills: bool,
-        notify_orders: bool,
+        bars: BarColumns | None = None,
+        costs: tuple[Known, Known] | None = None,
+        instant: bool = False,
+        events: list[EventColumns] | None = None,
+        queue: float | None = None,
+        wakes: list[int] | None = None,
+        accounts: list[int] | None = None,
+        converter: list[int | None] | None = None,
+        rows: list[tuple[np.ndarray, np.ndarray, list[bool]]] | None = None,
+        cashflows: Dated | None = None,
+        settlements: Dated | None = None,
+        decisions: np.ndarray | None = None,
+        signals: list[tuple[np.ndarray, np.ndarray]] | None = None,
+        report_at: np.ndarray | None = None,
+        latency: tuple[Way, Way] | None = None,
+        leverage: list[float] | None = None,
+        limits: list[tuple[Rate, tuple[Rate, int] | None] | None] | None = None,
+        protection: list[tuple[float, int, int] | None] | None = None,
+        transfers: tuple[int, float, float] = (0, 0.0, 0.0),
+        notify_fills: bool = False,
+        notify_orders: bool = False,
     ) -> None: ...
     @property
     def address(self) -> int: ...

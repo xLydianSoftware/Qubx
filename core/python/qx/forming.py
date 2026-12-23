@@ -4,8 +4,9 @@ import numpy as np
 import pandas as pd
 from numba import njit, prange
 
+from qx.schedule import DAY
+
 RULES = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-DAY = pd.Timedelta("1D").value
 
 
 def bar_of(end: np.ndarray, every: str) -> np.ndarray:

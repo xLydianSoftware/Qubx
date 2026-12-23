@@ -15,7 +15,8 @@ decide ──▶ checked ──▶ on its way ──▶ exchange ──▶ fills
 5. **Filled, or it rests.** What fills is in `result.fills`, with what it paid over the price that was seen.
 6. **Heard of.** `on_fill` gets fills. `on_order` hears the rest: it rests, it ended, or why it was refused.
 
-Every refused order is in `result.refused` with its reason.
+Every refused order is in `result.refused` with its reason. So is a cancel or an amend of an order that is not there: some are normal, as
+a fill can come first, and many mean a wrong id.
 
 ## What a callback has
 
@@ -61,9 +62,9 @@ end. One for the other side stays, so a stop can be sent together with its entry
 - **What is decided inside a bar, or arrives there later than that, waits for the close:** an order, a cancel, a new price. Whether the
   low or the high came first says how the bar ends, so nothing may use it. What takes then gets the close. An answer to a fill
   (`on_fill`, `on_order`) is no such decision and counts at once. Prices finer than the decisions make this rare.
-- **Limits and stops fill inside a bar,** at their own price or at the open if that is better for a limit and worse for a stop. A rising
-  bar goes open, low, high, close, a falling one open, high, low, close. The time of such a fill is made up, as nobody knows it: the low
-  and the high stand at one and two thirds of the bar, so in a daily bar at 08:00 and 16:00.
+- **Limits and stops fill inside a bar** at their own price. Where the open is already beyond it they fill at the open, which is better
+  for a limit and worse for a stop. A rising bar goes open, low, high, close, a falling one open, high, low, close. The time of such a
+  fill is made up, as nobody knows it: the low and the high stand at one and two thirds of the bar, so in a daily bar at 08:00 and 16:00.
 - **Costs** are the fee, `spread_bps`, and an impact that grows with the square root of the size. An order whose spread or
   impact is unknown is refused.
 
@@ -94,6 +95,6 @@ What is loaded decides how orders are matched, and `result.fidelity` says it: `b
   change of `qty * worth`.
 - **An account kept in a coin** (`Market.rates`) counts at the mark of the instrument that prices the coin.
 - **Too little margin closes an account.** For instruments with `tiers`, when its equity is below what the positions need, all its
-  orders are cancelled and all positions closed at the last price, as fills with order id -1. Equity may end below zero.
-- **What expires is settled** at the price in `Market.settlements`, as a fill with order id 0. On bars, `load` settles what an exchange
+  orders are cancelled and all positions closed at the last price, as fills with order id `qx.orders.LIQUIDATED`. Equity may end below zero.
+- **What expires is settled** at the price in `Market.settlements`, as a fill with order id `qx.orders.SETTLED`. On bars, `load` settles what an exchange
   delists at its last close.

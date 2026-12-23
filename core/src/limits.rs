@@ -27,6 +27,7 @@ impl Bucket {
     }
 }
 
+#[derive(Clone)]
 pub struct Limit {
     pub orders: Bucket,
     /// Quotes of up to `batch` instruments travel as one message. Without it each side of a quote is an order.

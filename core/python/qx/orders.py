@@ -6,40 +6,34 @@ import llvmlite.binding as llvm
 import numpy as np
 from numba import njit, types
 
-from qx._kernel import addresses
+from qx._kernel import (  # noqa: F401  others take them from here
+    AMEND,
+    CANCEL,
+    CANCEL_ALL,
+    CANCEL_OPENING,
+    CANCEL_TAG,
+    ENDED,
+    IMMEDIATE,
+    LIMIT,
+    LIQUIDATED,
+    MARKET,
+    OUTSIDE,
+    POST_ONLY,
+    QUOTE_ASK,
+    QUOTE_BID,
+    REDUCE_ONLY,
+    REFUSALS,
+    RESTING,
+    SETTLED,
+    STOP,
+    TARGET,
+    TRANSFER,
+    addresses,
+)
 from qx.methods import compiled
 
-# order ids of fills the venue made itself, mirrored in src/venue.rs
-SETTLED, LIQUIDATED = 0, -1
 # the tag of fills that close what left the universe
 LEFT = -1
-# mirrored in src/order.rs
-MARKET, LIMIT, STOP, TARGET, CANCEL, CANCEL_ALL, CANCEL_TAG, TRANSFER, QUOTE_BID, QUOTE_ASK, AMEND = range(11)
-OUTSIDE, CANCEL_OPENING = 11, 12
-REDUCE_ONLY, POST_ONLY, IMMEDIATE = 16, 32, 64
-
-# news of an order; a refusal is one too
-RESTING, ENDED = 0, -1
-
-REFUSALS = {
-    1: "below lot",
-    2: "below min notional",
-    3: "no price",
-    4: "nothing to reduce",
-    5: "invalid price",
-    6: "invalid quantity",
-    7: "would take",
-    8: "no liquidity",
-    9: "expired",
-    10: "below the transfer fee",
-    11: "not enough money",
-    12: "no equity",
-    13: "beyond the leverage",
-    14: "no spread or impact",
-    15: "too many messages",
-    16: "frozen by the protection",
-    17: "not in the universe",
-}
 
 
 @compiled
@@ -190,6 +184,7 @@ class Orders(NamedTuple):
         return self.send(STOP + REDUCE_ONLY, i, qty, price, tag)
 
     def cancel(self, i: SupportsIndex, order: int) -> None:
+        """Of one that is over, or never was, `result.refused` says "no such order", with its id as `tag`."""
         self.send(CANCEL, i, 0.0, 0.0, order)
 
     def amend(self, i: SupportsIndex, order: int, price: float) -> None:

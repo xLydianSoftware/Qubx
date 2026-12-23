@@ -14,13 +14,13 @@ use crate::instrument::Instrument;
 use crate::limits::Limits;
 use crate::margin::Margin;
 use crate::market::{Agenda, Dated, Signal};
-use crate::order::{news, Command, Kind, Order, Refusal};
+use crate::order::{made, news, Command, Kind, Order, Refusal};
 use crate::quoted::Quoted;
 use crate::report::Report;
 use crate::rows::Rows;
 use crate::ticks::Ticks;
 use crate::transit::Transit;
-use crate::venue::{Answer, Venue, LIQUIDATED};
+use crate::venue::{Answer, Venue};
 
 /// What `advance` returns to the caller.
 pub const DONE: i64 = 0;
@@ -53,6 +53,7 @@ enum Next {
 }
 
 /// What orders are matched on.
+#[allow(clippy::large_enum_variant)] // there is one in a run
 pub enum Prices {
     Bars(Bars),
     Ticks(Box<Ticks>),
@@ -137,6 +138,7 @@ pub struct Engine {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         venue: Venue,
         book: Book,
@@ -400,7 +402,7 @@ impl Engine {
 
     /// At the last prices.
     fn liquidate(&mut self, account: usize) {
-        self.throughout(account, |venue, i, price| venue.close(i, price, venue.specs[i].liquidation, LIQUIDATED));
+        self.throughout(account, |venue, i, price| venue.close(i, price, venue.specs[i].liquidation, made::LIQUIDATED));
         self.margin.release(account);
     }
 
@@ -444,12 +446,13 @@ impl Engine {
                 }
             }
             Command::Cancel(which) => self.venue.cancel(i, which),
-            Command::Amend(id, price) => {
-                if let Some(order) = self.venue.take(i, id) {
+            Command::Amend(id, price) => match self.venue.take(i, id) {
+                Some(order) => {
                     let price = self.venue.specs[i].round_price(price, order.is_buy() == (order.kind == Kind::Limit));
                     self.arrive(i, Order { price, taking: false, ..order }, closed);
                 }
-            }
+                None => self.venue.miss(i, id, price),
+            },
         }
         let traded = self.margin.is_behind(&self.venue);
         self.reordered(i);

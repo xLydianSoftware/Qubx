@@ -73,6 +73,7 @@ def test_close_closes_at_the_decision_that_sees_it_leave():
     r = run("close", BUY)
     assert fills(r) == [(1, 5.0), (4, -5.0)]
     assert r.fills.tag.tolist() == [0, LEFT]
+    assert refused(r) == []  # it had no order to cancel
 
 
 def test_wait_and_change_leave_a_position_alone():
@@ -133,7 +134,7 @@ def test_an_entry_that_rests_ends_and_a_stop_stays(how, left):
         3: lambda b, o: seen.append(int(b.resting[A])),
         7: lambda b, o: seen.append(int(b.resting[A])),
     }
-    run(how, steps)
+    assert refused(run(how, steps)) == []
     assert seen == [2, left]
 
 

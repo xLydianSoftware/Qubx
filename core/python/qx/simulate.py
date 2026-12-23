@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Iterable
 from dataclasses import replace
+from inspect import get_annotations
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,7 @@ from qx.result import Result
 from qx.run import go_on, in_rows
 from qx.schedule import Schedule, Time, in_order, moment, schedule
 from qx.shown import Shown
-from qx.strategy import AnyStrategy, callbacks, has, named, remembered
+from qx.strategy import AnyStrategy, Ints, callbacks, has, named, remembered
 
 # since, value per instrument
 type Known = tuple[np.ndarray, np.ndarray]
@@ -71,7 +72,11 @@ def signals_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> dict
         rows = value.at(times)
         return _over(rows, names) if names else rows
 
-    read = named(strategy.signals(market)) if has(strategy, "signals") else {}
+    read = {}
+    if has(strategy, "signals"):
+        seen = strategy.signals(market)
+        read = named(seen)
+        _check_ints(seen)
     if has(strategy, "members"):
         read[MEMBERS] = strategy.members(market)
         if not isinstance(read[MEMBERS], Panel) or read[MEMBERS].values.dtype != bool:
@@ -79,10 +84,26 @@ def signals_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> dict
     return {name: aligned(name, value, market.names) for name, value in read.items()}
 
 
+def _check_ints(seen: Any, group: str = "") -> None:
+    """A Panel arrives as floats, so a field that promises whole numbers cannot be one."""
+    declared = get_annotations(type(seen))
+    for name, value in named(seen).items():
+        if isinstance(value, Panel) and declared.get(name) == Ints:
+            raise TypeError(
+                f"signal {group + name!r} is declared Ints and is a Panel, which is NaN where nothing is known, and no "
+                f"whole number is NaN: declare it Floats, and write int(x.{group}{name}[i]) where you need one"
+            )
+        if hasattr(value, "_asdict"):
+            _check_ints(value, f"{group}{name}.")
+
+
 def _check_fixed(name: str, value: np.ndarray, market: Market, times: np.ndarray) -> None:
-    """Refuses an array with a row per time that has lost its times, as from np.where."""
+    """
+    Refuses an array with a row per time that has lost its times, as from np.where. One value per instrument looks the
+    same when there are as many times; live, at a single time, it was already told apart by the simulation.
+    """
     n = len(market.names)
-    if value.ndim == 2 and value.shape[1] == n or value.ndim == 1 and len(value) != n:
+    if value.ndim == 2 and value.shape[1] == n or value.ndim == 1 and (len(value) != n or len(times) > 1):
         rows = {len(times), *(len(table.end) for table in market.data.values() if table.start is not None)} - {0, 1}
         if len(value) in rows:
             raise ValueError(
@@ -156,10 +177,11 @@ def simulate(
             f"no capital for the account {', '.join(sorted(missing))}; there is some for: {', '.join(capital)}"
         )
     costly = impact_bps is not None or isinstance(spread_bps, Panel) or spread_bps != 0.0
+    bars, costs, events = None, None, None
     if not isinstance(market.prices, Table):
         if costly or latency is None:
             raise ValueError("a run on events pays the spread it sees: no spread_bps, impact_bps or latency=None")
-        prices = ([columns_of(chunk) for chunk in market.events], queue, kinds)
+        events = [columns_of(chunk) for chunk in market.events]
     else:
         if queue is not None:
             raise ValueError("bars have no queue: give the market events to match on")
@@ -167,7 +189,7 @@ def simulate(
             raise ValueError("bars do not tell when quotes traded: a protection needs events to match on")
         if latency is not None:
             _check_latency(latency, market.bars)
-        prices = (_bars(market.bars), _costs(spread_bps, impact_bps, names) if costly else None)
+        bars, costs = _bars(market.bars), _costs(spread_bps, impact_bps, names) if costly else None
     flows, ends = market.cashflows, market.settlements
     listens = first.value
     shown, signals = in_rows(x, [of for of, _ in rows.values()])
@@ -179,7 +201,12 @@ def simulate(
         accounts=[accounts[i.account] for i in market.instruments],
         capital=list(capital.values()),
         converter=[names.index(market.rates[a]) if a in market.rates else None for a in capital],
-        prices=prices,
+        bars=bars,
+        costs=costs,
+        instant=latency is None,
+        events=events,
+        queue=queue,
+        wakes=kinds,
         rows=[(of.time, np.ascontiguousarray(of.instrument), whose) for of, whose in rows.values()],
         cashflows=(flows.time, flows.instrument, flows.rate),
         settlements=(ends.time, ends.instrument, ends.price),

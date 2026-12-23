@@ -18,7 +18,7 @@ from qx import memory
 from qx._kernel import big_arrays, most_in_arrays, room_for_arrays
 from qx.market import Market, Stream
 from qx.simulate import decision_times, signals_at, simulate
-from qx.strategy import AnyStrategy, only_known
+from qx.strategy import AnyStrategy, only_known, plain
 from qx.watched import alike, watched
 
 log = logging.getLogger(__name__)
@@ -92,7 +92,8 @@ def metrics_of(
 
 def variants(strategy: AnyStrategy, grid: dict[str, list[Any]]) -> list[AnyStrategy]:
     only_known(type(strategy), grid)
-    return [replace(strategy, **dict(zip(grid, values, strict=True))) for values in itertools.product(*grid.values())]
+    choices = [[plain(value) for value in values] for values in grid.values()]
+    return [replace(strategy, **dict(zip(grid, values, strict=True))) for values in itertools.product(*choices)]
 
 
 def by_data(strategies: list[AnyStrategy]) -> list[list[int]]:

@@ -12,7 +12,9 @@ class Fees(NamedTuple):
 BASE = {
     "BINANCE": Fees(0.0010, 0.0010),
     "BINANCE.UM": Fees(0.0002, 0.0005),
-    "HYPERLIQUID.F": Fees(0.0001, 0.00035),
+    # hyperliquid.gitbook.io/hyperliquid-docs/trading/fees, read on 2026-12-23
+    "HYPERLIQUID": Fees(0.0004, 0.0007),
+    "HYPERLIQUID.F": Fees(0.00015, 0.00045),
     "KRAKEN.F": Fees(0.0002, 0.0005),
     "OKX.F": Fees(0.0002, 0.0005),
 }

@@ -185,3 +185,26 @@ def test_short_and_empty_series():
     x = Panel(np.array([[1.0, np.nan], [2.0, np.nan]]), END[:2], ("X:A", "X:B"))
     for indicator in ROLLING:
         assert np.isnan(indicator(x, 20)[:]).all()
+
+
+def test_infinity_is_unknown(px):
+    """As in `qx.ops`: each indicator goes on as if the value were missing."""
+    columns = {}
+    for value in (np.inf, -np.inf, np.nan):
+        close = px.close.values.copy()
+        close[250, 0] = close[300, 1] = value
+        columns[value] = px.close.like(close)
+    walks = {
+        "rsi": ta.rsi,
+        "bollinger": ta.bollinger,
+        "previous": ta.previous,
+        "pewma": lambda x: ta.pewma(x, 0.95, 0.5),
+        "atr": lambda x: ta.atr(Table("ohlc", {"high": px.high, "low": px.low, "close": x}, start=END - 1), 5),
+    }
+    of_a_period = (ta.total, ta.sma, ta.std, ta.ema, ta.rma, ta.highest, ta.lowest, ta.ewm_std)
+    walks |= {f.__name__: lambda x, f=f: f(x, 5) for f in of_a_period}
+    for name, walk in walks.items():
+        gap = np.array(walk(columns[np.nan]), float)
+        assert np.isfinite(gap[..., -1, 0]).all(), name
+        for value in (np.inf, -np.inf):
+            np.testing.assert_array_equal(np.array(walk(columns[value]), float), gap, err_msg=name)

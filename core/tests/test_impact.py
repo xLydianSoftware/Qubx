@@ -43,6 +43,33 @@ def test_bars_of_sessions_have_gaps():
     assert not np.isnan(impact.square_root(sessions)[-1]).any()
 
 
+def test_later_bars_change_no_cost():
+    """Six bars a day on weekdays, and after 45 days on all days."""
+    px = candles(24 * 120)
+    hour = np.arange(len(px.end))
+    rows = np.flatnonzero((hour % 24 < 6) & ((hour // 24 % 7 < 5) | (hour > 45 * 24)))
+    start = px.end[rows] - HOUR
+    cut = lambda k: Table(
+        "ohlc", {c: Panel(p.values[rows[:k]], px.end[rows[:k]], NAMES) for c, p in px.columns.items()}, start=start[:k]
+    )
+    early = np.searchsorted(rows, 45 * 24)
+    np.testing.assert_array_equal(impact.square_root(cut(early))[:], impact.square_root(cut(None))[:early])
+
+
+def test_volume_and_moves_are_those_of_the_window_that_just_ended():
+    rng = np.random.default_rng(0)
+    px = candles()
+    close, volume = (px.close.like(rng.uniform(1, 2, px.close.shape)) for _ in range(2))
+    cost = impact.square_root(
+        Table("ohlc", px.columns | {"close": close, "volume": volume}, start=px.start), window="5D"
+    )
+    k = 500
+    last = slice(k + 1 - 120, k + 1)
+    a_day = (close.values * volume.values)[last].sum(axis=0) / 5
+    moves = (close.values[1:] / close.values[:-1] - 1)[k - 120 : k]
+    np.testing.assert_allclose(cost[k], 1e4 * moves.std(axis=0, ddof=1) * np.sqrt(24) / np.sqrt(a_day))
+
+
 class BuyOnce(Strategy):
     def schedule(self):
         return Every("1h")

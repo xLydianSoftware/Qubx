@@ -626,7 +626,7 @@ def test_amending_an_order_that_is_filled_does_nothing():
     events = [BOOK, trade(2, -1, 98, 50)]
     script = {1: lambda b, o: o.limit(0, 3.0, 99), 3: lambda b, o: o.amend(0, 1, 98)}
     r, news = heard(events, script)
-    assert len(r.fills) == 1 and news == [(1.0, 1, RESTING)] and len(r.refused) == 0
+    assert len(r.fills) == 1 and news == [(1.0, 1, RESTING)] and list(r.refused.why) == ["no such order"]
 
 
 def test_the_depth_of_the_book_as_we_see_it():

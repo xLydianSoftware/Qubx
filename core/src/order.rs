@@ -106,53 +106,84 @@ impl Which {
     }
 }
 
-/// Command codes, mirrored in `qx/orders.py`.
+/// Numbers that Python has under the same names, and the list of them.
+macro_rules! numbers {
+    ($($name:ident = $value:expr),+ $(,)?) => {
+        $(pub const $name: i64 = $value;)+
+        pub const ALL: &[(&str, i64)] = &[$((stringify!($name), $name)),+];
+    };
+}
+
+/// What a command does, and from `REDUCE_ONLY` on what is added to it.
 pub mod code {
-    pub const MARKET: i64 = 0;
-    pub const LIMIT: i64 = 1;
-    pub const STOP: i64 = 2;
-    pub const TARGET: i64 = 3;
-    pub const CANCEL: i64 = 4;
-    pub const CANCEL_ALL: i64 = 5;
-    pub const CANCEL_TAG: i64 = 6;
-    pub const TRANSFER: i64 = 7;
-    pub const QUOTE_BID: i64 = 8;
-    pub const QUOTE_ASK: i64 = 9;
-    pub const AMEND: i64 = 10;
-    /// Written over an order of an instrument that is no member: it is refused.
-    pub const OUTSIDE: i64 = 11;
-    pub const CANCEL_OPENING: i64 = 12;
-    // added to the others
-    pub const REDUCE_ONLY: i64 = 16;
-    pub const POST_ONLY: i64 = 32;
-    pub const IMMEDIATE: i64 = 64;
+    numbers! {
+        MARKET = 0,
+        LIMIT = 1,
+        STOP = 2,
+        TARGET = 3,
+        CANCEL = 4,
+        CANCEL_ALL = 5,
+        CANCEL_TAG = 6,
+        TRANSFER = 7,
+        QUOTE_BID = 8,
+        QUOTE_ASK = 9,
+        AMEND = 10,
+        // written over an order of an instrument that is no member: it is refused
+        OUTSIDE = 11,
+        CANCEL_OPENING = 12,
+        REDUCE_ONLY = 16,
+        POST_ONLY = 32,
+        IMMEDIATE = 64,
+    }
 }
 
-/// News of an order beside its fills, mirrored in `qx/orders.py`. A refusal is news too, by its number.
+/// News of an order beside its fills. A refusal is news too, by its number, so these are far from those.
 pub mod news {
-    pub const RESTING: i64 = 0;
-    pub const ENDED: i64 = -1;
+    numbers! {
+        RESTING = 101,
+        ENDED = 102,
+    }
 }
 
-/// Why an order did not trade; counted and logged, never silent.
-#[derive(Clone, Copy, Debug)]
-#[repr(i64)]
-pub enum Refusal {
-    BelowLot = 1,
-    BelowMinNotional = 2,
-    NoPrice = 3,
-    NothingToReduce = 4,
-    InvalidPrice = 5,
-    InvalidQuantity = 6,
-    WouldTake = 7,
-    NoLiquidity = 8,
-    Expired = 9,
-    BelowFee = 10,
-    NotEnoughMoney = 11,
-    NoEquity = 12,
-    BeyondLeverage = 13,
-    NoCost = 14,
-    TooManyMessages = 15,
-    Frozen = 16,
-    Outside = 17,
+/// Order ids of fills that no order of ours made: ours count from 1, and a trade of somebody else's order has 0.
+pub mod made {
+    numbers! {
+        SETTLED = -1,
+        LIQUIDATED = -2,
+    }
+}
+
+macro_rules! refusals {
+    ($($name:ident = $value:literal $text:literal),+ $(,)?) => {
+        /// Why an order did not trade; counted and logged, never silent.
+        #[derive(Clone, Copy, Debug)]
+        #[repr(i64)]
+        pub enum Refusal {
+            $($name = $value),+
+        }
+
+        /// What Python says of each.
+        pub const REFUSALS: &[(i64, &str)] = &[$(($value, $text)),+];
+    };
+}
+
+refusals! {
+    BelowLot = 1 "below lot",
+    BelowMinNotional = 2 "below min notional",
+    NoPrice = 3 "no price",
+    NothingToReduce = 4 "nothing to reduce",
+    InvalidPrice = 5 "invalid price",
+    InvalidQuantity = 6 "invalid quantity",
+    WouldTake = 7 "would take",
+    NoLiquidity = 8 "no liquidity",
+    Expired = 9 "expired",
+    BelowFee = 10 "below the transfer fee",
+    NotEnoughMoney = 11 "not enough money",
+    NoEquity = 12 "no equity",
+    BeyondLeverage = 13 "beyond the leverage",
+    NoCost = 14 "no spread or impact",
+    TooManyMessages = 15 "too many messages",
+    Frozen = 16 "frozen by the protection",
+    Outside = 17 "not in the universe",
+    NoSuchOrder = 18 "no such order",
 }

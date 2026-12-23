@@ -150,10 +150,9 @@ impl Bars {
                         venue.orders[i][k].taking = false;
                     }
                 }
-                // resting: filled at its own price once traded through, except by an opening auction
+                // resting: filled at its own price once traded through
                 Kind::Limit if order.better_by(price) >= venue.specs[i].tick.half() => {
-                    let at = if opens && venue.specs[i].auctions && self.reopens(i) { price } else { order.price };
-                    self.trade(venue, i, k, at, true);
+                    self.trade(venue, i, k, if opens { price } else { order.price }, true);
                 }
                 Kind::Stop if order.better_by(price) <= 0.0 => {
                     self.trade(venue, i, k, if opens { price } else { order.price }, false);
@@ -202,11 +201,5 @@ impl Bars {
             (row, OPEN) => self.price(row - 1, CLOSE, i),
             (row, step) => self.price(row, step - 1, i),
         }
-    }
-
-    /// Nothing traded right before the bar being opened.
-    fn reopens(&self, i: usize) -> bool {
-        let row = self.row;
-        row == 0 || self.candles.end[row - 1] != self.candles.start[row] || self.candles.close.row(row - 1)[i].is_nan()
     }
 }

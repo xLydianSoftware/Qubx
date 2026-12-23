@@ -46,8 +46,7 @@ replace-imports-with-any = ["pyarrow.compute"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["examples", "tests"]
-# numba only warns when it cannot keep code on disk
-filterwarnings = ["error:Cannot cache:numba.NumbaWarning"]
+filterwarnings = ["error", "ignore::ResourceWarning"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

@@ -3,16 +3,12 @@
 use crate::bits::Bits;
 use crate::delay::Delays;
 use crate::instrument::Instrument;
-use crate::order::{news, Kind, Order, Refusal, Which};
+use crate::order::{made, news, Kind, Order, Refusal, Which};
 use crate::protection::Guard;
 use crate::report::{Fill, Refused, UNHEARD};
 use crate::transit::Transit;
 
 use serde::{Deserialize, Serialize};
-
-/// Order ids of fills that no order of ours made.
-pub const SETTLED: i64 = 0;
-pub const LIQUIDATED: i64 = -1;
 
 pub struct Venue {
     pub specs: Vec<Instrument>,
@@ -123,12 +119,22 @@ impl Venue {
     }
 
     pub fn cancel(&mut self, i: usize, which: Which) {
-        for k in 0..self.orders[i].len() {
+        let before = self.orders[i].len();
+        for k in 0..before {
             if which.includes(&self.orders[i][k]) {
                 self.finish(i, k);
             }
         }
         self.sweep(i);
+        if let (Which::Order(id), true) = (which, self.orders[i].len() == before) {
+            self.miss(i, id, f64::NAN);
+        }
+    }
+
+    /// A command named an order that is not there: it is over, or never was.
+    pub fn miss(&mut self, i: usize, id: i64, price: f64) {
+        let nothing = Order::new(id, Kind::Limit, 0.0, price, id);
+        self.refused.push(Refused::new(self.now, i, &nothing, Refusal::NoSuchOrder));
     }
 
     /// The signed quantity order `k` may trade: a reduce-only order never more than the position.
@@ -182,7 +188,7 @@ impl Venue {
     /// The contract ends: its position is paid out at `price`.
     pub fn settle(&mut self, i: usize, price: f64) {
         self.expired[i] = true;
-        self.close(i, price, self.specs[i].delivery, SETTLED);
+        self.close(i, price, self.specs[i].delivery, made::SETTLED);
     }
 
     /// The venue cancels our orders and ends the position itself.
