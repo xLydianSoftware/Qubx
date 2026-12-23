@@ -432,12 +432,13 @@ impl Engine {
                 }
             }
             Command::Cancel(which) => self.venue.cancel(i, which),
-            Command::Amend(id, price) => {
-                if let Some(order) = self.venue.take(i, id) {
+            Command::Amend(id, price) => match self.venue.take(i, id) {
+                Some(order) => {
                     let price = self.venue.specs[i].round_price(price, order.is_buy() == (order.kind == Kind::Limit));
                     self.arrive(i, Order { price, taking: false, ..order }, closed);
                 }
-            }
+                None => self.venue.miss(i, id, price),
+            },
         }
         let traded = self.margin.is_behind(&self.venue);
         self.reordered(i);

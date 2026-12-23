@@ -35,6 +35,7 @@ REFUSALS = {
     14: "no spread or impact",
     15: "too many messages",
     16: "frozen by the protection",
+    17: "no such order",
 }
 
 
@@ -186,6 +187,7 @@ class Orders(NamedTuple):
         return self.send(STOP + REDUCE_ONLY, i, qty, price, tag)
 
     def cancel(self, i: SupportsIndex, order: int) -> None:
+        """Of one that is over, or never was, `result.refused` says "no such order", with its id as `tag`."""
         self.send(CANCEL, i, 0.0, 0.0, order)
 
     def amend(self, i: SupportsIndex, order: int, price: float) -> None:

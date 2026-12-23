@@ -1,6 +1,6 @@
 """Money in several accounts, and signals over groups of instruments."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -119,3 +119,27 @@ def test_a_transfer_that_makes_no_sense_is_refused_and_recorded(amount, why):
     np.testing.assert_equal((r.refused["tag"][0], r.refused["qty"][0], r.refused["why"][0]), expected)
     sent = 600.0 if why else 500.0
     np.testing.assert_allclose(r.equities.iloc[-1], [1000 + sent - 1, 1000 - sent])
+
+
+@dataclass(frozen=True)
+class Withdraws(Hedged):
+    amount: float = 0.0
+
+    def decide(self, x, book, orders, state):
+        if book.now() == FIRST:
+            orders.target(0, 80.0)
+        elif book.now() == FIRST + HOUR:
+            orders.transfer(0, 1, self.amount)
+
+
+@pytest.mark.parametrize("amount", [599.0, 601.0])
+@pytest.mark.parametrize("holds", ["leverage", "tiers"])
+def test_money_that_positions_need_cannot_be_moved(amount, holds):
+    m, leverage = market(), 2.0  # 80 at 10 need half of 800
+    if holds == "tiers":
+        tiers = ((0.0, 0.25), (400.0, 0.75))  # 100 of the first 400 and 300 of the others
+        m, leverage = replace(m, instruments=tuple(replace(i, tiers=tiers) for i in m.instruments)), None
+    capital = {"X": 1000.0, "Y": 1000.0}
+    r = simulate(Withdraws(amount=amount), m, "2024-01-01", "2024-01-01 06:00", capital, leverage=leverage)
+    assert r.refused.why.tolist() == ["not enough money"] * (amount > 600)
+    assert r.cells.qty.iloc[-1, 0] == 80.0 and r.fills.why.tolist() == ["order"]

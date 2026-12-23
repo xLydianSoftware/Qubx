@@ -123,12 +123,22 @@ impl Venue {
     }
 
     pub fn cancel(&mut self, i: usize, which: Which) {
-        for k in 0..self.orders[i].len() {
+        let before = self.orders[i].len();
+        for k in 0..before {
             if which.includes(&self.orders[i][k]) {
                 self.finish(i, k);
             }
         }
         self.sweep(i);
+        if let (Which::Order(id), true) = (which, self.orders[i].len() == before) {
+            self.miss(i, id, f64::NAN);
+        }
+    }
+
+    /// A command named an order that is not there: it is over, or never was.
+    pub fn miss(&mut self, i: usize, id: i64, price: f64) {
+        let nothing = Order::new(id, Kind::Limit, 0.0, price, id);
+        self.refused.push(Refused::new(self.now, i, &nothing, Refusal::NoSuchOrder));
     }
 
     /// The signed quantity order `k` may trade: a reduce-only order never more than the position.

@@ -65,7 +65,7 @@ impl Engine {
         if lands <= 0.0 {
             return Err(Refusal::BelowFee);
         }
-        if amount > self.book.equity[source] {
+        if amount > self.book.equity[source] - self.margin.used(&self.book, &self.venue.specs, source) {
             return Err(Refusal::NotEnoughMoney);
         }
         self.book.deposits[source] -= amount;

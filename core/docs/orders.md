@@ -15,7 +15,8 @@ decide ──▶ checked ──▶ on its way ──▶ exchange ──▶ fills
 5. **Filled, or it rests.** What fills is in `result.fills`, with what it paid over the price that was seen.
 6. **Heard of.** `on_fill` gets fills. `on_order` hears the rest: it rests, it ended, or why it was refused.
 
-Every refused order is in `result.refused` with its reason.
+Every refused order is in `result.refused` with its reason. So is a cancel or an amend of an order that is not there: some are normal, as
+a fill can come first, and many mean a wrong id.
 
 ## What a callback has
 

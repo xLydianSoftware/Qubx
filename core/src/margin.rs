@@ -2,7 +2,9 @@
 //! that moved, so a price or an order costs the same however many are held.
 
 use crate::bits::Bits;
+use crate::book::Book;
 use crate::engine::Prices;
+use crate::instrument::Instrument;
 use crate::order::{Kind, Order, Refusal};
 use crate::venue::Venue;
 
@@ -163,6 +165,18 @@ impl Margin {
             0.0 => 0.0,
             size => venue.specs[i].notional(size, self.mark[i]),
         }
+    }
+
+    /// What the positions we know of keep from being moved out, at the prices we see.
+    pub fn used(&self, book: &Book, specs: &[Instrument], account: usize) -> f64 {
+        let (mut required, mut size) = (0.0, 0.0);
+        for (i, spec) in specs.iter().enumerate() {
+            if self.account[i] == account && book.qty[i] != 0.0 {
+                required += spec.maintenance(book.qty[i], book.mark[i]);
+                size += spec.notional(book.qty[i], book.mark[i]);
+            }
+        }
+        f64::max(required, size / self.leverage[account])
     }
 
     pub fn equity(&self, account: usize, deposits: &[f64]) -> f64 {

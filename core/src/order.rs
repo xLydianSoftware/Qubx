@@ -148,4 +148,5 @@ pub enum Refusal {
     NoCost = 14,
     TooManyMessages = 15,
     Frozen = 16,
+    NoSuchOrder = 17,
 }

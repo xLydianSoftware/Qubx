@@ -264,6 +264,17 @@ def test_a_position_that_turns_ends_the_orders_that_reduced_it_and_keeps_those_o
     assert resting == [1, 0]
 
 
+def test_a_cancel_or_an_amend_that_finds_no_order_is_told():
+    steps = {
+        0: lambda b, o: (o.limit(0, 1.0, 90.0), o.limit(0, 1.0, 100.0)),
+        1: lambda b, o: (o.cancel(0, 1), o.cancel(0, 2), o.amend(0, 7, 95.0), o.cancel_all(0), o.cancel_tag(0, 3)),
+    }
+    r = run(market(FLAT, FLAT, FLAT), steps)
+    assert len(r.fills) == 1  # the second one, so that its cancel comes too late
+    assert r.refused.tag.tolist() == [2, 7] and set(r.refused.why) == {"no such order"}
+    np.testing.assert_array_equal(r.refused.price, [np.nan, 95.0])
+
+
 def test_target_counts_orders_on_the_way():
     m = market(FLAT, FLAT, FLAT, FLAT, FLAT)
     aim = lambda b, o: o.target(0, 3.0)  # noqa: E731
