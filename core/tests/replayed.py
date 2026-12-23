@@ -52,6 +52,7 @@ class Replayed:
         monkeypatch.setattr(pd.Timestamp, "now", now, raising=False)
         monkeypatch.setattr("qx.live.loop._now", lambda: self.now)
         monkeypatch.setattr("qx.live.beside.time_ns", lambda: self.now)
+        monkeypatch.setattr("qx.live.beside.LOOK", 0.001)  # real seconds, in which hours go by here
 
 
 @dataclass
@@ -69,7 +70,7 @@ class Telling:
             for act in plan[time]:
                 act()
             news()
-            while news.__self__.is_set():  # the run has not looked yet  # ty: ignore[unresolved-attribute]
+            while news.__self__.is_set():  # the run has not looked yet  # ty: ignore[missing-attribute]
                 await asyncio.sleep(0)
         await asyncio.sleep(3600)
 
