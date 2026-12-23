@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from qx.data import Tail
+from qx.data.naming import interval_of
 from qx.live.rest import Rest
 from qx.live.socket import Socket
 from qx.market import Stream
@@ -40,15 +41,11 @@ def symbol(instrument: str) -> str:
 
 
 class Feed:
-    """Fills the tail's gaps and keeps it up to date. All streams must be bars, of the intervals the venue has."""
+    """Fills the tail's gaps and keeps it up to date. All streams must be prices, of the intervals the venue has."""
 
     def __init__(self, tail: Tail, streams: Mapping[str, Stream]):
         self.tail = tail
-        self.steps = {
-            name: INTERVALS[s.every] for name, s in streams.items() if s.name == "ohlc" and isinstance(s.every, str)
-        }
-        if len(self.steps) < len(streams) or not all(n.startswith(EXCHANGE + ":") for n in tail.names):
-            raise ValueError(f"this feed has only bars of {EXCHANGE}")
+        self.steps = {name: _interval(name, s) for name, s in streams.items()}
         self.asked = tail.first  # when funding was last asked for
 
     async def run(self, news: Callable[[], None]) -> None:
@@ -109,6 +106,13 @@ class Feed:
         if traded.any():
             self.tail.add(stream, instrument, end[traded], {c: v[traded] for c, v in values.items()})
         self.tail.quiet(stream, instrument, start, int(end[-1]))
+
+
+def _interval(name: str, stream: Stream) -> str:
+    every = stream.every or interval_of(stream.name)
+    if not isinstance(every, str) or every not in INTERVALS or stream.how:
+        raise ValueError(f"{name}: {EXCHANGE} sends bars of {', '.join(INTERVALS)} and no others, nor with a `how`")
+    return INTERVALS[every]
 
 
 def _until_free(headers: Mapping[str, str]) -> float:

@@ -3,14 +3,15 @@
 import asyncio
 import contextlib
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import pandas as pd
 
-from qx.data import Tail
+from qx.data import Source, Tail
+from qx.data.catalog import LAKE
 from qx.live.beside import Beside
-from qx.live.binance import FIELDS, Feed
+from qx.live.feed import Feed, LiveData, live_data
 from qx.live.live import Does, Open, Pulse
 from qx.live.paper import LATEST, LAYOUT, Paper
 from qx.live.session import Session
@@ -28,8 +29,8 @@ PAPER = "paper"  # what the account of a run is saved as
 
 def paper(
     strategy: AnyStrategy,
-    universe: Iterable[str],
-    capital: float,
+    universe: str | Iterable[str],
+    capital: float | dict[str, float],
     beside: Beside,
     duration: str,
     read_only: bool = False,
@@ -46,10 +47,13 @@ def paper(
     every = strategy.schedule()
     if every is None:
         raise ValueError(f"{type(strategy).__name__}.schedule() is None: on bars it decides on a schedule")
+    if isinstance(capital, dict) and (lacking := exchanges_of(universe) - capital.keys()):
+        there = ", ".join(capital)
+        raise ValueError(f"no capital for the account {', '.join(sorted(lacking))}; there is some for: {there}")
     with beside.store() as store:
         kept = left_in(store, PAPER, capital)
         known = min(c["clock"] for c in kept["contracts"].values()) if kept else None
-        tail, feed = listen(strategy, universe, known, **data)
+        tail, feed = listen(live_data(), strategy, universe, known, apart=isinstance(capital, dict), **data)
         venue = Paper(tail, capital, kept)
         session = Session(strategy, tail.window, venue, store, read_only=read_only)
         with store.step():
@@ -58,7 +62,7 @@ def paper(
         beside.run(Deciding(session, tail, feed, venue, every), tail.began + pd.Timedelta(duration).value)
 
 
-def left_in(store: Store, kind: str, capital: float) -> dict[str, Any] | None:
+def left_in(store: Store, kind: str, capital: float | dict[str, float]) -> dict[str, Any] | None:
     """What the last run of this kind left, to go on from there; None in an empty journal."""
     kept = store.load_state(kind)
     if kept is None and store.journal("start"):
@@ -73,8 +77,25 @@ def left_in(store: Store, kind: str, capital: float) -> dict[str, Any] | None:
     return kept
 
 
-def listen(strategy: AnyStrategy, universe: Iterable[str], known: int | None = None, **data: Any) -> tuple[Tail, Feed]:
+def exchanges_of(universe: str | Iterable[str]) -> set[str]:
+    """Of names, and of exchanges that stand for all they list."""
+    return {name.partition(":")[0] for name in ([universe] if isinstance(universe, str) else universe)}
+
+
+def listen(
+    live: LiveData,
+    strategy: AnyStrategy,
+    universe: str | Iterable[str],
+    known: int | None = None,
+    sources: Mapping[str, Source] | None = None,
+    **data: Any,
+) -> tuple[Tail, Feed]:
     """The streams of a strategy up to now, and what keeps them there. `known`: up to when an earlier run had them."""
+    if lacking := exchanges_of(universe) - live.exchanges():
+        there = ", ".join(sorted(live.exchanges()))
+        raise LookupError(f"there are no live data of {', '.join(sorted(lacking))}; there are of: {there}")
+    if history := live.history():
+        sources = {**(sources or {}), LAKE: history}
     now = pd.Timestamp.now("UTC").tz_localize(None)
     # a decision reads the last row of its signals; what they look back on is in the streams' history
     streams = {name: stream(asked) for name, asked in strategy.data().items()}
@@ -82,8 +103,8 @@ def listen(strategy: AnyStrategy, universe: Iterable[str], known: int | None = N
     first = None
     if known is not None:
         first, span = known - LATEST, max(span, now.value - known + DAY)
-    tail = Tail(streams, universe, f"{span}ns", now, offers=FIELDS, first=first, **data)
-    return tail, Feed(tail, tail.pushed)
+    tail = Tail(streams, universe, f"{span}ns", now, sources=sources, offers=live.offers, first=first, **data)
+    return tail, live.feed(tail, tail.pushed)
 
 
 def next_due(every: Schedule, tail: Tail, since: int) -> int:

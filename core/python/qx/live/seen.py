@@ -15,15 +15,18 @@ UNKNOWN = ("instrument_leverage", "max_instrument_leverage", "max_notional", "in
 
 
 def state(live: Live, t: int) -> dict[str, Any]:
-    """Money and margin are those of one account: with several exchanges, the first one has them."""
+    """The money of an account for all exchanges is with the first one."""
     account, heard = live.standing(t), live.pulse(t)["heard"]
+    accounts = account["accounts"]
     exchanges: dict[str, Any] = {}
     for name, p in account["positions"].items():
         exchange, _, symbol = name.partition(":")
         if exchange not in exchanges:
-            exchanges[exchange] = _exchange(0.0 if exchanges else account["equity"], instrument(name)["quote"])
-        its = exchanges[exchange]
-        leverage = p["worth"] / account["equity"] if account["equity"] > 0 else 0.0
+            whole = p["account"] == exchange or not exchanges
+            money = accounts[p["account"]]["equity"] if whole else 0.0
+            exchanges[exchange] = _exchange(p["account"], money, instrument(name)["quote"])
+        its, equity = exchanges[exchange], accounts[p["account"]]["equity"]
+        leverage = p["worth"] / equity if equity > 0 else 0.0
         its["positions"][symbol] = _position(p, leverage)
         its["net_leverage"] += leverage
         its["gross_leverage"] += abs(leverage)
@@ -65,10 +68,10 @@ def finite(value: Any) -> Any:
     return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
-def _exchange(equity: float, currency: str) -> dict[str, Any]:
+def _exchange(account: str, equity: float, currency: str) -> dict[str, Any]:
     money = {"total": equity, "free": equity, "locked": 0.0}
     return {
-        "account": "main",
+        "account": account,
         "capital": {"total": equity, "available": equity},
         "balances": {currency: money} if equity else {},
         "net_leverage": 0.0,

@@ -34,7 +34,7 @@ class Trades(Live):
         await asyncio.sleep(0 if self.then is None else 30)
 
     def standing(self, t):
-        return standing(1000.0, {})
+        return standing({"main": 1000.0}, {})
 
     def pulse(self, t):
         return Pulse(waiting=0, late=[], delay=None, heard={})

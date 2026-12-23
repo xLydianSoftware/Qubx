@@ -28,7 +28,7 @@ def resting(name: str, order: tuple[int, int, float, float, bool]) -> Open:
 
 
 class Pulse(TypedDict):
-    waiting: int  # events that the engine has not taken yet
+    waiting: int  # events that came since the engine last took some, when it did
     late: list[str]  # streams with data that should be here
     delay: float | None  # seconds from when the last decision was due until it was made
     heard: dict[str, dict[str, int]]  # by exchange and stream, up to when it is known

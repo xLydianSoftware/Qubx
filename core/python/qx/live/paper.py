@@ -1,4 +1,4 @@
-"""An account that exists only here. Its orders meet the bars of a tail as they would in a simulation."""
+"""Accounts that exist only here. Their orders meet the bars of a tail as they would in a simulation."""
 
 from collections import defaultdict
 from dataclasses import replace
@@ -25,11 +25,13 @@ class Paper:
     """
     A `Venue` for linear contracts that trade all day. It charges fees and the funding the tail was told of, and does
     not liquidate. An instrument whose bars are late trades later, at the time and price it would have.
+    `capital`: of one account, or by account, for a tail whose instruments name theirs.
     With what `kept` returned it goes on from there; the tail must have the bars and payments since.
     """
 
-    def __init__(self, tail: Tail, capital: float, kept: dict[str, Any] | None = None):
+    def __init__(self, tail: Tail, capital: float | dict[str, float], kept: dict[str, Any] | None = None):
         self.tail, self.capital, self.funding = tail, capital, dict.fromkeys(tail.names, 0.0)
+        self.deposits = capital if isinstance(capital, dict) else {"main": capital}
         self.now = tail.began
         if odd := [s.name for s in tail.instruments if s.inverse or s.auctions]:
             raise ValueError(f"paper trading knows only linear contracts without sessions, not {', '.join(odd)}")
@@ -71,8 +73,12 @@ class Paper:
         return any(c.open_orders for c in self.contracts.values())
 
     @property
-    def equity(self) -> float:
-        return self.capital + sum(self.funding.values()) + sum(c.equity for c in self.contracts.values())
+    def equity(self) -> dict[str, float]:
+        """By account."""
+        made = dict.fromkeys(self.deposits, 0.0)
+        for name, contract in self.contracts.items():
+            made[contract.spec.account] += contract.equity + self.funding[name]
+        return {name: paid_in + made[name] for name, paid_in in self.deposits.items()}
 
     def advance(self, t: int) -> list[Trade]:
         """Time passes to `t`: what the orders did."""
@@ -99,21 +105,21 @@ class Paper:
             fees={name: float(c.book["fees"][0]) for name, c in each},
             funding=dict(self.funding),
             orders={name: c.open_orders for name, c in each},
-            equity={"main": self.equity},
-            deposits={"main": self.capital},
+            equity=self.equity,
+            deposits=dict(self.deposits),
         )
 
     def orders(self) -> list[Open]:
         return [order for contract in self.contracts.values() for order in contract.orders()]
 
     def standing(self, t: int) -> Standing:
-        """The account at the last prices known at `t`."""
+        """The accounts at the last prices known at `t`."""
         prices, positions = self._marks(t), {}
         for name, c in self.contracts.items():
             avg, fees, paid = float(c.book["avg_price"][0]), float(c.book["fees"][0]), self.funding[name]
             made = c.equity_at(prices[name]) + paid
-            positions[name] = position(c.qty, prices[name], avg, c.spec.multiplier, made, fees, paid)
-        return standing(self.capital, positions)
+            positions[name] = position(c.spec.account, c.qty, prices[name], avg, c.spec.multiplier, made, fees, paid)
+        return standing(self.deposits, positions)
 
     def trades(self, since: int) -> list[Trade]:
         """None that the journal lacks: it is written together with the account."""
@@ -121,7 +127,7 @@ class Paper:
 
     def send(self, commands: list[Command]) -> None:
         if any(c.code % REDUCE_ONLY == TRANSFER for c in commands):
-            raise NotImplementedError("paper trading has one account, so there is no transfer")
+            raise NotImplementedError("paper trading moves no money between accounts")
         by_name = defaultdict(list)
         for c in commands:
             by_name[c.instrument].append(c)
@@ -133,10 +139,10 @@ class Paper:
         return set()
 
     def _share(self) -> None:
-        """Every contract stands on all the money of the account."""
+        """Every contract stands on all the money of its account."""
         equity = self.equity
         for contract in self.contracts.values():
-            contract.back(equity - contract.equity)
+            contract.back(equity[contract.spec.account] - contract.equity)
 
     def _price(self) -> None:
         """The lake may end before the start: what the feed has filled in since is known now."""

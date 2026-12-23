@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
@@ -207,6 +207,11 @@ class Market:
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(i.name for i in self.instruments)
+
+    def apart(self) -> Self:
+        """The same with an account for each exchange, called like it; an instrument that names one keeps it."""
+        own = (replace(i, account=i.exchange) if i.account == Instrument.account else i for i in self.instruments)
+        return replace(self, instruments=tuple(own))
 
     def places(self, names: Iterable[str]) -> np.ndarray:
         """Where these instruments stand in the book, for a `decide` that goes through pairs or groups."""

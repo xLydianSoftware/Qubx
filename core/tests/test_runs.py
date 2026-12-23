@@ -222,7 +222,7 @@ def test_a_run_says_what_to_write_instead():
         qx.Run(Swing, BOTH)  # ty: ignore[invalid-argument-type]  the error is the test
     with pytest.raises(ValueError, match="names no data"):
         qx.Run(qx.Strategy(), BOTH)
-    with pytest.raises(ValueError, match="capital as a number"):
+    with pytest.raises(ValueError, match="no capital for the account"):
         qx.Run(Swing(), BOTH, capital={"a": 1.0}).paper("x.db", "1h")
     with pytest.raises(ValueError, match="live there are these events"):
         qx.Run(Swing(), BOTH, fills=("quotes",)).paper("x.db", "1h")

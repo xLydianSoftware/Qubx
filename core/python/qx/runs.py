@@ -186,7 +186,8 @@ class Run:
         seen: str | None = None,
     ) -> None:
         """
-        Trades live prices with paper money for `duration` and writes a journal to `path`. Orders meet what `fills`
+        Trades live prices with paper money for `duration` and writes a journal to `path`. The machine's settings say
+        where the prices come from: `live_data` in ~/.qubx/config.json, see docs/live.md. Orders meet what `fills`
         names, bars or events, as in a simulation, and pay fees and funding; a warning names what else the run sets,
         which paper does not have.
 
@@ -201,8 +202,6 @@ class Run:
         from qx.live.loop import paper  # needs packages that only live runs have
         from qx.live.ticking import paper_on_events
 
-        if isinstance(self.capital, dict):
-            raise ValueError("paper trading has one account; give capital as a number")
         if callable(self.universe):
             raise ValueError("paper trading does not know its stop: give universe as names")
         names = self.universe if isinstance(self.universe, str) else [x for x in self.universe if isinstance(x, str)]
@@ -218,19 +217,23 @@ class Run:
         if unused := [name for name, value in used.items() if value]:
             logger.warning("paper trading does without: %s", ", ".join(unused))
         beside = Beside(path, name or _name(self.strategy), copy, sinks, control)
-        what = (self.strategy, names, self.capital, beside, duration)
         if on_bars and seen:
             raise ValueError("on bars a run hears no events, which `seen` would keep")
         if on_bars:
-            paper(*what, read_only, fills=self.fills, fees=self.fees, sources=self.sources)
+            data = {"fills": self.fills, "fees": self.fees, "sources": self.sources}
+            paper(self.strategy, names, self.capital, beside, duration, read_only, **data)
         elif read_only:
             raise ValueError("on events a strategy hears what its orders do, so read_only is for runs on bars")
+        elif isinstance(self.capital, dict):
+            raise ValueError("on events paper trading has one account; give capital as a number")
         elif isinstance(self.fills, Mapping):
             raise ValueError("paper trading takes the same events of every exchange; give fills as a tuple")
         elif self.latency is None:
             raise ValueError("on events an order has a way to go: give latency a time, such as '50ms'")
         else:
-            paper_on_events(*what, self.fills, self.latency, seen, fees=self.fees, sources=self.sources)
+            events = (self.fills, self.latency, seen)
+            own = {"fees": self.fees, "sources": self.sources}
+            paper_on_events(self.strategy, names, self.capital, beside, duration, *events, **own)
 
     def save(self, path: str | Path) -> None:
         """As a yaml file, for `Run.load`."""
@@ -257,10 +260,7 @@ class Run:
         if not isinstance(names, Iterable):
             names = dict.fromkeys(name for strategy in alike for name in names(strategy, start, stop))
         market = load(alike[0].data(), names, start, stop, self.fills, self.fees, self.sources)
-        if not isinstance(self.capital, dict):
-            return market
-        own = (replace(i, account=i.exchange) if i.account == Instrument.account else i for i in market.instruments)
-        return replace(market, instruments=tuple(own))
+        return market.apart() if isinstance(self.capital, dict) else market
 
     def _unsettled(self, market: Market, start: str, stop: str, times: np.ndarray) -> list[str]:
         """The signals that the first decision would read differently if the streams had more history."""

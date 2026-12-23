@@ -12,8 +12,7 @@ import pandas as pd
 from qx.data import Tail
 from qx.events import Keeper
 from qx.live.beside import Beside
-from qx.live.binance import Feed
-from qx.live.binance_events import EventFeed
+from qx.live.feed import EventFeed, Feed, live_data
 from qx.live.live import Does, Open, Pulse
 from qx.live.loop import left_in, listen, next_due
 from qx.live.paper import LATEST, LAYOUT
@@ -39,14 +38,14 @@ FILLS: dict[tuple[str, ...], bool] = {("quotes", "trades"): False, ("orderbook_u
 
 def paper_on_events(
     strategy: AnyStrategy,
-    universe: Iterable[str],
+    universe: str | Iterable[str],
     capital: float,
     beside: Beside,
     duration: str,
     fills: Sequence[str],
     latency: Latency,
     seen: str | None = None,
-    **data: object,
+    **data: Any,
 ) -> None:
     """
     Trades live events with paper money from now on. `latency` begins when we hear of something, so it should hold the
@@ -59,8 +58,9 @@ def paper_on_events(
     with beside.store() as store:
         kept = left_in(store, PAPER, capital)
         known = begins(kept["time"], kept["decided"]) if kept else None
-        tail, bars = listen(strategy, universe, known, **data)
-        events = EventFeed(tail.names, deep=FILLS[tuple(fills)])
+        live = live_data()
+        tail, bars = listen(live, strategy, universe, known, **data)
+        events = live.events(tail.names, deep=FILLS[tuple(fills)])
         running = Running(strategy, _on_events(tail, tail.began), tail.began, capital, latency)
         paper = Ticking(strategy, tail, bars, events, running, store, Keeper(seen) if seen else None)
         if kept:
@@ -93,7 +93,8 @@ class Ticking:
         self._written = {"fills": 0, "refused": 0}
         self._held = dict.fromkeys(running.names, 0.0)  # by the fills written so far
         self._multipliers = [i.multiplier for i in running.instruments]
-        self.began = self.now = tail.began
+        self.began = self.now = self._heard = tail.began
+        self._came = 0
 
     def save(self) -> None:
         engine = self.running.kept()
@@ -126,6 +127,9 @@ class Ticking:
                     if task.done():
                         task.result()
                 happened, self.now = self.events.take()
+                if came := len(happened):
+                    self._heard = int(happened.time[-1])
+                self._came = came
                 if self.keeper:
                     self.keeper.add(happened)
                 with self.store.step():
@@ -165,11 +169,11 @@ class Ticking:
 
     def pulse(self, t: int) -> Pulse:
         late, heard = self.tail.gate.late(t), self.tail.heard()
-        if t - self.events.heard > QUIET:
+        if t - self._heard > QUIET:
             late = [*late, "events"]
         for exchange in {name.partition(":")[0] for name in self.names}:
-            heard.setdefault(exchange, {})["events"] = self.events.heard
-        return Pulse(waiting=len(self.events.rows), late=late, delay=self._delay, heard=heard)
+            heard.setdefault(exchange, {})["events"] = self._heard
+        return Pulse(waiting=self._came, late=late, delay=self._delay, heard=heard)
 
     def orders(self) -> list[Open]:
         return self.running.orders()
@@ -190,8 +194,8 @@ class Ticking:
             qty, price, avg, fees, paid = (float(book[c][i]) for c in ("qty", "mark", "avg_price", "fees", "funding"))
             worth = qty * price * self._multipliers[i] if qty else 0.0
             made = traded[i] + worth + fees + paid
-            positions[name] = position(qty, price, avg, self._multipliers[i], made, fees, paid)
-        return standing(float(book["deposits"][0]), positions)
+            positions[name] = position("main", qty, price, avg, self._multipliers[i], made, fees, paid)
+        return standing({"main": float(book["deposits"][0])}, positions)
 
     def _write(self) -> None:
         kernel, names, written = self.running.kernel, self.running.names, self._written

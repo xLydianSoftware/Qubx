@@ -73,7 +73,6 @@ class EventFeed:
         self.place = {symbol(name): i for i, name in enumerate(names)}
         self.rows: list[tuple[int, int, int, int, float, float]] = []
         self.holes = 0
-        self.heard = time_ns()  # when the last message came
         self._books = {name: _Book() for name in self.place}
         self._time = 0
         self._wanted: asyncio.Queue[str] = asyncio.Queue()
@@ -114,7 +113,6 @@ class EventFeed:
 
     def hear(self, message: bytes, received: int) -> None:
         self._pass(received)
-        self.heard = received
         match self._read(message).data:
             case Trade() as t:
                 self._tell(t.s, TRADE, BID if not t.m else ASK, [(t.p, t.q)])

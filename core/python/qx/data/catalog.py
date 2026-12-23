@@ -144,6 +144,12 @@ class Found:
     def full(self) -> str:
         return f"{self.namespace}.{self.stem}" if self.namespace else self.stem
 
+    @property
+    def bare(self) -> str:
+        """Without its venue and the length of its bars, as live data are asked for it."""
+        stem = stem_of(self.stem)
+        return next((alias for alias, own in ALIASES.items() if own == stem), stem)
+
 
 class Catalog:
     """

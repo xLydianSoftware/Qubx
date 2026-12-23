@@ -19,6 +19,7 @@ from qx import Stream
 from qx.data import Frames, Tail
 from qx.live import binance, loop
 from qx.live.beside import Beside
+from qx.live.binance_data import Binance
 from qx.live.contract import Contract
 from qx.live.paper import LATEST, Paper
 from qx.live.session import Session
@@ -381,6 +382,12 @@ def test_the_feed_fills_the_gap_and_reads_messages(fake, monkeypatch):  # noqa: 
     assert np.isnan(tail.window(t + MINUTE).px.volume.values[-1, 1])
 
 
+@pytest.mark.parametrize("asked", [Stream("ohlc", "2h"), Stream("ohlc", "1h", how="last"), Stream("candles_3m")])
+def test_bars_that_the_venue_does_not_send_are_refused(fake, asked):  # noqa: F811
+    with pytest.raises(ValueError, match="px: BINANCE.UM sends bars of 1min, 5min"):
+        binance.Feed(Tail(Flips().data(), BOTH, "1D", NOW), {"px": asked})
+
+
 def test_every_new_connection_fills_the_gap_before_it(fake, monkeypatch):  # noqa: F811
     opened, caught_up = [], []
 
@@ -445,9 +452,9 @@ def test_a_coin_whose_bars_come_late_trades_at_its_own_time(fake):  # noqa: F811
     assert sum(venue.funding.values()) == pytest.approx(-0.1), "of the price of its time"
 
 
-def test_paper_has_one_account_and_no_transfer(fake):  # noqa: F811
+def test_paper_moves_no_money(fake):  # noqa: F811
     venue = Paper(Tail(Flips().data(), BOTH, "1D", NOW), 1000.0)
-    with pytest.raises(NotImplementedError, match="one account"):
+    with pytest.raises(NotImplementedError, match="no money between accounts"):
         venue.send([Command(1, TRANSFER, BOTH[0], 1.0, 0.0, 0)])
 
 
@@ -556,7 +563,9 @@ def test_a_new_name_that_nobody_trades_is_told_live(fake, caplog):  # noqa: F811
 
 def test_bars_that_only_fill_orders_are_fed_too(fake, tmp_path, monkeypatch):  # noqa: F811
     fed = []
-    monkeypatch.setattr(loop, "Feed", lambda tail, streams: fed.append({n: s.every for n, s in streams.items()}))
+    monkeypatch.setattr(
+        Binance, "feed", lambda self, tail, streams: fed.append({n: s.every for n, s in streams.items()})
+    )
     monkeypatch.setattr(loop.Deciding, "trade", lambda self, stop: asyncio.sleep(0))
     monkeypatch.setattr(pd.Timestamp, "now", classmethod(lambda cls, tz=None: NOW.tz_localize("UTC")), raising=False)
     loop.paper(Flips(), BOTH, 1000.0, Beside(tmp_path / "s.db", "x"), "1h", fills="5min")

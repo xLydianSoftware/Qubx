@@ -146,7 +146,13 @@ def test_wrong_rows_are_refused(minutes):
 
 
 def test_a_stream_without_columns_has_those_that_can_be_pushed(fake):  # noqa: F811
-    tail = Tail({"px": bars("1min")}, BOTH, "1D", NOW, offers=("open", "high", "low", "close", "trades"))
+    tail = Tail(
+        {"px": bars("1min")},
+        BOTH,
+        "1D",
+        NOW,
+        offers=lambda table: frozenset(("open", "high", "low", "close", "trades")),
+    )
     tail.add("px", A, NOW.value + MINUTE, dict.fromkeys(("open", "high", "low", "close", "trades"), 1.0))
     px = tail.window(NOW.value + MINUTE).px
     assert px.close[-1, 0] == 1

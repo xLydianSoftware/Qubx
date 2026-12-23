@@ -1,12 +1,12 @@
 """The market up to now: history from the lake, then the rows that the caller pushes."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
 
-from qx.data.catalog import Catalog
+from qx.data.catalog import LAKE, Catalog, about
 from qx.data.fees import Fees
 from qx.data.loader import Columns, again, load
 from qx.data.source import Source
@@ -19,6 +19,8 @@ OHLC = {"open", "high", "low", "close"}
 # a window can be asked for this long after newer bars came
 LATE = 3600 * 10**9
 
+type Offers = Callable[[str], frozenset[str] | None]
+
 
 class Tail:
     """
@@ -26,11 +28,13 @@ class Tail:
 
     What is known has no gaps: a series counts for the gate up to its first hole, however much came after it. After the
     start, `since` says where the caller has to begin for each instrument, which is where the lake's rows end.
-    `offers`: the columns the caller can push. A stream that names no columns has those of the lake's; None: all.
+    `offers`: the columns the caller can push of a table, by its name without venue and length, or None; see `LiveData`.
+    What it lacks is refused at once. A stream that names no columns has those of the lake's. Without `offers`: all.
     `streams` are bars; the table that fills orders is the stream `prices` when `fills` asks for one of its own. Without
     either there are none, for a strategy that lives on events alone.
     `first`: the earliest window that will be asked for, and from when on payments count; without it, `now`.
     A table of a source of one's own without `every` is read again for every window, and no decision waits for it.
+    `apart`: each exchange has an account of its own.
     """
 
     def __init__(
@@ -44,25 +48,31 @@ class Tail:
         wait: str = "20s",
         sources: Mapping[str, Source] | None = None,
         catalog: Catalog | None = None,
-        offers: Iterable[str] | None = None,
+        offers: Offers | None = None,
         first: int | None = None,
+        apart: bool = False,
     ):
         self.reach, self.began = pd.Timedelta(span).value, moment(now).value
         self.first = self.began if first is None else first
-        self._market = load(streams, universe, self.first - self.reach, self.began, fills, fees, sources, catalog)
+        catalog = catalog or Catalog(sources=sources)
         asked = {name: stream(what) for name, what in streams.items()}
-        own = catalog.sources if catalog else sources or {}
-        eventful = [name for name, table in self._market.data.items() if table.start is None]
-        self._again = {name: asked.pop(name) for name in eventful if asked[name].name.partition(":")[0] in own}
-        self._sources = own
-        self.fills = next((n for n, table in self._market.data.items() if table is self._market.prices), "prices")
-        if self.fills == "prices" and self._market.prices is not None:
+        # rows of one's own, which are no bars
+        rows = [name for name, what in asked.items() if _is_own(what, catalog) and not _has_bars(what, catalog)]
+        self._again, self._sources = {name: asked.pop(name) for name in rows}, catalog.sources
+        if offers:
+            universe = [universe] if isinstance(universe, str) else list(universe)
+            _refuse(asked, offers, {name.partition(":")[0] for name in universe}, catalog)
+        market = load(streams, universe, self.first - self.reach, self.began, fills, fees, catalog=catalog)
+        self._market = market.apart() if apart else market
+        self.fills = next((n for n, table in market.data.items() if table is market.prices), "prices")
+        if self.fills == "prices" and market.prices is not None:
             asked["prices"] = Stream("ohlc", fills)
         self.pushed = asked  # what the caller has to keep up to date
         self._series = {}
         for name, what in asked.items():
             table = self._market.bars if name == self.fills else self._market.data[name]
-            columns = set(table.named or [c for c in table.columns if offers is None or c in offers])
+            offered = offers(catalog.find(what.name).bare) if offers else None
+            columns = set(table.named or [c for c in table.columns if offered is None or c in offered])
             columns |= OHLC if name == self.fills else set()
             self._series[name] = _Rows(table, what, self.reach, self.began - self.first + LATE, columns)
         self.names, self.instruments = self._market.names, self._market.instruments
@@ -223,3 +233,35 @@ def _runs(places: np.ndarray) -> Iterator[tuple[int, int]]:
     if len(places):
         cuts = np.flatnonzero(np.diff(places) > 1)
         yield from zip(places[np.append(0, cuts + 1)], places[np.append(cuts, -1)], strict=True)
+
+
+def _is_own(what: Stream, catalog: Catalog) -> bool:
+    return catalog.find(what.name).source != LAKE
+
+
+def _has_bars(what: Stream, catalog: Catalog) -> bool:
+    return bool(what.every or catalog.tables(catalog.find(what.name), None)[0].step)
+
+
+def _refuse(asked: Mapping[str, Stream], offers: Offers, exchanges: set[str], catalog: Catalog) -> None:
+    """Raises for all that nobody would push."""
+    lacks = {name: why for name, what in asked.items() if (why := _lacking(what, offers, exchanges, catalog))}
+    if lacks:
+        raise LookupError("a live run cannot have:\n" + "\n".join(f"  {name}: {why}" for name, why in lacks.items()))
+
+
+def _lacking(what: Stream, offers: Offers, exchanges: set[str], catalog: Catalog) -> str | None:
+    if _is_own(what, catalog):
+        return (
+            f"{what.name!r} is a table of your own with bars, which nobody goes on with; rows are read again for every "
+            "decision: no `every`, and stamps='end'"
+        )
+    found = catalog.find(what.name)
+    space = found.namespace or catalog.shared(found.stem)
+    if space and {about(space).exchange} != exchanges:
+        return f"{what.name!r} is not a table of {', '.join(sorted(exchanges))}"
+    if (offered := offers(found.bare)) is None:
+        return f"{what.name!r} is not among the live data"
+    if lacking := {found.column, *(what.columns or ())} - offered - {None}:
+        return f"{what.name!r} has live no {', '.join(sorted(map(str, lacking)))}; it has: {', '.join(sorted(offered))}"
+    return None
