@@ -1,0 +1,51 @@
+[project]
+name = "qubx-core"
+version = "0.1.0"
+description = "Qubx's new core: one engine for research, simulation and live"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0", "numba>=0.68,<0.69", "pandas>=2.2", "pyarrow>=18", "pyyaml>=6", "typing_extensions>=4.12"]
+
+[project.optional-dependencies]
+sessions = ["exchange_calendars>=4.5"]
+live = ["aiohttp>=3.11", "msgspec>=0.19", "picows>=1.12"]
+redis = ["redis>=5"]
+postgres = ["psycopg[binary]>=3.2"]
+plot = ["matplotlib>=3.9"]
+lake = ["pyiceberg[pyarrow]>=0.9", "duckdb>=1.1"]
+
+[dependency-groups]
+dev = ["aiohttp>=3.11", "msgspec>=0.19", "picows>=1.12", "redis>=5", "psycopg[binary]>=3.2", "pytest>=8", "ruff>=0.8", "ty==1.5.0", "maturin>=1.7"]
+
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[tool.uv]
+# uv builds again, also for a project that depends on this one, when one of these has changed
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.*" }, { file = "src/**/*.rs" }, { file = "python/**/*.py" }]
+
+[tool.maturin]
+python-source = "python"
+module-name = "qx._kernel"
+features = ["pyo3/extension-module"]
+profile = "release"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ty.environment]
+extra-paths = ["python", "examples", "tests"]
+
+[tool.ty.analysis]
+# its functions are made when it is imported
+replace-imports-with-any = ["pyarrow.compute"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["examples", "tests"]
+# numba only warns when it cannot keep code on disk
+filterwarnings = ["error:Cannot cache:numba.NumbaWarning"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E731"]

@@ -1,0 +1,226 @@
+"""Live on paper with quotes or the order book: the engine of a simulation, fed with what happens as it happens."""
+
+import asyncio
+import logging
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from time import time_ns
+from typing import Any
+
+import pandas as pd
+
+from qx.data import Tail
+from qx.events import Keeper
+from qx.live.beside import Beside
+from qx.live.binance import Feed
+from qx.live.binance_events import EventFeed
+from qx.live.live import Does, Open, Pulse
+from qx.live.loop import left_in, listen, next_due
+from qx.live.paper import LATEST, LAYOUT
+from qx.live.running import Running
+from qx.live.session import tell
+from qx.live.standing import Standing, position, standing
+from qx.live.store import Store
+from qx.market import Market
+from qx.orders import REFUSALS
+from qx.schedule import after
+from qx.simulate import Latency
+from qx.strategy import AnyStrategy
+
+logger = logging.getLogger(__name__)
+
+# seconds; events keep their own times however long they wait for the engine
+PIECE = 0.05
+QUIET = 60 * 10**9  # without any event for so long, something is wrong
+PAPER = "paper on events"  # what a run is saved as
+# what the lake calls them, and whether they have all levels
+FILLS: dict[tuple[str, ...], bool] = {("quotes", "trades"): False, ("orderbook_updates_l2", "trades"): True}
+
+
+def paper_on_events(
+    strategy: AnyStrategy,
+    universe: Iterable[str],
+    capital: float,
+    beside: Beside,
+    duration: str,
+    fills: Sequence[str],
+    latency: Latency,
+    seen: str | None = None,
+    **data: object,
+) -> None:
+    """
+    Trades live events with paper money from now on. `latency` begins when we hear of something, so it should hold the
+    whole way to the venue and back. A decision with late bars is left out. With the journal of a run that ended,
+    however it did, it goes on, as after a lost connection: what happened in between nobody saw. `seen`: a folder for
+    the events, as `Run.paper` says.
+    """
+    if tuple(fills) not in FILLS:
+        raise ValueError(f"live there are these events: {', '.join(map(str, FILLS))}; not {tuple(fills)}")
+    with beside.store() as store:
+        kept = left_in(store, PAPER, capital)
+        known = begins(kept["time"], kept["decided"]) if kept else None
+        tail, bars = listen(strategy, universe, known, **data)
+        events = EventFeed(tail.names, deep=FILLS[tuple(fills)])
+        running = Running(strategy, _on_events(tail, tail.began), tail.began, capital, latency)
+        paper = Ticking(strategy, tail, bars, events, running, store, Keeper(seen) if seen else None)
+        if kept:
+            paper.resume(kept)
+        with store.step():
+            store.record(tail.began, "start", capital=capital)
+            paper.save()
+        beside.run(paper, tail.began + pd.Timedelta(duration).value)
+
+
+class Ticking:
+    """The feeds, the engine and the journal of one run."""
+
+    def __init__(
+        self,
+        strategy: AnyStrategy,
+        tail: Tail,
+        bars: Feed,
+        events: EventFeed,
+        running: Running,
+        store: Store,
+        keeper: Keeper | None = None,
+    ):
+        self.tail, self.bars, self.events, self.running, self.store = tail, bars, events, running, store
+        self.keeper = keeper
+        self.strategy, self.names, self.every = strategy, running.names, strategy.schedule()
+        self.paused = False
+        self._delay: float | None = None
+        self._paid: set[tuple[int, str]] = set()
+        self._written = {"fills": 0, "refused": 0}
+        self._held = dict.fromkeys(running.names, 0.0)  # by the fills written so far
+        self._multipliers = [i.multiplier for i in running.instruments]
+        self.began = self.now = tail.began
+
+    def save(self) -> None:
+        engine = self.running.kept()
+        since = begins(self.now, engine["decided"]) - LATEST
+        own = {
+            "layout": LAYOUT,
+            "began": self.began,
+            "time": self.now,
+            "capital": float(self.running.book["deposits"][0]),
+            "held": self._held,
+            "paid": [p for p in self._paid if p[0] > since],
+        }
+        self.store.save_state(PAPER, self.now, own | engine)
+
+    def resume(self, kept: dict[str, Any]) -> None:
+        self.running.resume(kept, lambda t: _on_events(self.tail, t))
+        self.began, self.now = kept["began"], kept["time"]
+        self._paid = {(time, name) for time, name in kept["paid"]}
+        self._held = kept["held"]
+        # those on their way to us are in the journal
+        self._written["fills"] = len(self.running.kernel.fills()["time"])
+
+    async def trade(self, stop: int) -> None:
+        due = next_due(self.every, self.tail, self.now) if self.every else None
+        listening = [asyncio.create_task(run) for run in (self.bars.run(lambda: None), self.events.run())]
+        try:
+            while self.now < stop:
+                await asyncio.sleep(rest(self.tail, due))
+                for task in listening:
+                    if task.done():
+                        task.result()
+                happened, self.now = self.events.take()
+                if self.keeper:
+                    self.keeper.add(happened)
+                with self.store.step():
+                    self._pay(self.now)
+                    self.running.meet(happened, self.now)
+                    if self.every and due is not None and self.tail.gate.ready(due, self.now):
+                        self._decide(due, self.now)
+                        due = after(self.every, due)
+                    self._write()
+                    self.save()
+        finally:
+            for task in listening:
+                task.cancel()
+            await asyncio.wait(listening)  # until the connections are closed
+            if self.keeper:
+                self.keeper.flush()
+
+    def _decide(self, due: int, now: int) -> None:
+        late = sorted(map(list, self.tail.gate.open(due)))
+        if self.paused:
+            self.store.record(due, "hold", late=late, paused=True)
+            return
+        if late:
+            logger.warning("%s: no decision, late are %s", pd.Timestamp(due), late)
+        elif shown := self.running.decide(_on_events(self.tail, due), due, now):
+            tell(self.store, due, self.strategy, shown, self.names)
+        self._delay = (now - due) / 1e9
+        book = self.running.book
+        held = {name: qty for name, qty in zip(self.running.names, book["qty"].tolist(), strict=True) if qty}
+        self.store.record(due, "decision", late=late, at=now, equity=float(book["worth"][0]), qty=held)
+
+    def _pay(self, now: int) -> None:
+        """A payment is for what is held when we hear of it, a minute after its time."""
+        news = {payment for payment in self.tail.payments if payment[0] > self.began} - self._paid
+        self._paid |= news
+        self.running.pay(now, {name: self.tail.payments[time, name] for time, name in news})
+
+    def pulse(self, t: int) -> Pulse:
+        late, heard = self.tail.gate.late(t), self.tail.heard()
+        if t - self.events.heard > QUIET:
+            late = [*late, "events"]
+        for exchange in {name.partition(":")[0] for name in self.names}:
+            heard.setdefault(exchange, {})["events"] = self.events.heard
+        return Pulse(waiting=len(self.events.rows), late=late, delay=self._delay, heard=heard)
+
+    def orders(self) -> list[Open]:
+        return self.running.orders()
+
+    def act(self, does: Does, note: dict[str, Any] | None) -> Any:
+        if note is None:
+            return self.running.act(self.now, does, look=True)
+        with self.store.step():
+            answer = self.running.act(self.now, does)
+            self.store.record(self.now, "action", **note)
+            self._write()
+            self.save()
+        return answer
+
+    def standing(self, t: int) -> Standing:
+        book, traded, positions = self.running.book, self.running.kernel.traded, {}
+        for i, name in enumerate(self.running.names):
+            qty, price, avg, fees, paid = (float(book[c][i]) for c in ("qty", "mark", "avg_price", "fees", "funding"))
+            worth = qty * price * self._multipliers[i] if qty else 0.0
+            made = traded[i] + worth + fees + paid
+            positions[name] = position(qty, price, avg, self._multipliers[i], made, fees, paid)
+        return standing(float(book["deposits"][0]), positions)
+
+    def _write(self) -> None:
+        kernel, names, written = self.running.kernel, self.running.names, self._written
+        for kind, news in (("fills", kernel.fills), ("refused", kernel.refused)):
+            columns = news(written[kind])
+            written[kind] += len(columns["time"])
+            for values in zip(*(column.tolist() for column in columns.values()), strict=True):
+                row = dict(zip(columns, values, strict=True))
+                row["instrument"] = names[row["instrument"]]
+                if kind == "refused":
+                    row["why"] = REFUSALS[row["why"]]
+                else:
+                    self._held[row["instrument"]] += row["qty"]
+                    row |= {"held": self._held[row["instrument"]], "equity": float(self.running.book["worth"][0])}
+                self.store.record(row.pop("time"), {"fills": "fill", "refused": "refused"}[kind], **row)
+
+
+def begins(time: int, decided: int | None) -> int:
+    """From when a next run needs the streams, if this one ends at `time`: it computes the last decision again."""
+    return min(time, decided or time)
+
+
+def rest(tail: Tail, due: int | None) -> float:
+    """Seconds until the next piece, or the next decision if that waits for no row and comes first."""
+    if due is None or tail.gate.open(due):
+        return PIECE
+    return min(max((due - time_ns()) / 1e9, 0.0), PIECE)
+
+
+def _on_events(tail: Tail, t: int) -> Market:
+    """What the strategy looks back on. Its orders meet events, not the bars of the window."""
+    return replace(tail.window(t), prices=[])

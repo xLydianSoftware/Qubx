@@ -1,0 +1,201 @@
+"""Live on paper: wait for the data of a decision, or for its deadline, and decide."""
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Iterable
+from typing import Any
+
+import pandas as pd
+
+from qx.data import Tail
+from qx.live.beside import Beside
+from qx.live.binance import FIELDS, Feed
+from qx.live.live import Does, Open, Pulse
+from qx.live.paper import LATEST, LAYOUT, Paper
+from qx.live.session import Session
+from qx.live.standing import Standing
+from qx.live.store import Store
+from qx.live.venue import Command
+from qx.market import stream
+from qx.schedule import DAY, Schedule, after
+from qx.strategy import AnyStrategy, has
+
+logger = logging.getLogger(__name__)
+
+PAPER = "paper"  # what the account of a run is saved as
+
+
+def paper(
+    strategy: AnyStrategy,
+    universe: Iterable[str],
+    capital: float,
+    beside: Beside,
+    duration: str,
+    read_only: bool = False,
+    **data: Any,
+) -> None:
+    """
+    Trades live prices with paper money from now on. `data`: what else `load` takes. With the journal of a run that
+    ended, however it did, it goes on: orders meet the bars since then, and a decision is made if its time to wait for
+    data is not over.
+    """
+    for name in ("on_data", "on_fill", "on_order"):
+        if has(strategy, name):
+            raise ValueError(f"{type(strategy).__name__}: on bars nothing calls {name}; give Run fills of events")
+    every = strategy.schedule()
+    if every is None:
+        raise ValueError(f"{type(strategy).__name__}.schedule() is None: on bars it decides on a schedule")
+    with beside.store() as store:
+        kept = left_in(store, PAPER, capital)
+        known = min(c["clock"] for c in kept["contracts"].values()) if kept else None
+        tail, feed = listen(strategy, universe, known, **data)
+        venue = Paper(tail, capital, kept)
+        session = Session(strategy, tail.window, venue, store, read_only=read_only)
+        with store.step():
+            session.start()
+            store.save_state(PAPER, venue.now, venue.kept())
+        beside.run(Deciding(session, tail, feed, venue, every), tail.began + pd.Timedelta(duration).value)
+
+
+def left_in(store: Store, kind: str, capital: float) -> dict[str, Any] | None:
+    """What the last run of this kind left, to go on from there; None in an empty journal."""
+    kept = store.load_state(kind)
+    if kept is None and store.journal("start"):
+        raise ValueError("the journal is that of another run, whose positions this one would not have")
+    if kept and kept.get("layout") != LAYOUT:
+        raise ValueError(
+            f"the journal has layout {kept.get('layout')} and this version of qx goes on from {LAYOUT}: "
+            "end the run with the version that wrote it, or begin with a new journal"
+        )
+    if kept and kept["capital"] != capital:
+        raise ValueError(f"the run began with {kept['capital']} and not with {capital}")
+    return kept
+
+
+def listen(strategy: AnyStrategy, universe: Iterable[str], known: int | None = None, **data: Any) -> tuple[Tail, Feed]:
+    """The streams of a strategy up to now, and what keeps them there. `known`: up to when an earlier run had them."""
+    now = pd.Timestamp.now("UTC").tz_localize(None)
+    # a decision reads the last row of its signals; what they look back on is in the streams' history
+    streams = {name: stream(asked) for name, asked in strategy.data().items()}
+    span = max([DAY, *(2 * pd.Timedelta(s.every).value for s in streams.values() if isinstance(s.every, str))])
+    first = None
+    if known is not None:
+        first, span = known - LATEST, max(span, now.value - known + DAY)
+    tail = Tail(streams, universe, f"{span}ns", now, offers=FIELDS, first=first, **data)
+    return tail, Feed(tail, tail.pushed)
+
+
+def next_due(every: Schedule, tail: Tail, since: int) -> int:
+    """The first decision after `since` whose data can still be waited for."""
+    due = after(every, since)
+    if tail.gate.deadline(due) >= (now := _now()):
+        return due
+    logger.warning("no decision from %s on, nothing ran then", pd.Timestamp(due))
+    return after(every, now - pd.Timedelta(tail.gate.wait).value - 1)
+
+
+def step(session: Session, venue: Paper, due: int, late: frozenset[tuple[str, str]] = frozenset()) -> list[Command]:
+    """What the orders did up to `due`, and its decision: all is in the journal, or nothing. Then its orders go out."""
+    with session.store.step():
+        _pass(session, venue, due)
+        orders = session.decide(due, late)
+        session.store.save_state(PAPER, due, venue.kept())
+    send(session, venue)
+    return orders
+
+
+def send(session: Session, venue: Paper) -> None:
+    """The account that exists only here has the orders when it is saved with them."""
+    with session.store.step():
+        session.send()
+        _refusals(session, venue)
+        session.store.save_state(PAPER, venue.now, venue.kept())
+
+
+def hear(session: Session, tail: Tail, venue: Paper, due: int) -> None:
+    """Fills go into the journal when their bars are known, not only at the next decision: others may follow it."""
+    known = min(tail.since(tail.fills, name).value for name in tail.names)
+    if venue.waits and venue.now < known < due:
+        with session.store.step():
+            _pass(session, venue, known)
+            session.store.save_state(PAPER, known, venue.kept())
+
+
+def _pass(session: Session, venue: Paper, t: int) -> None:
+    for trade in venue.advance(t):
+        session.on_fill(trade)
+    _refusals(session, venue)
+
+
+def _refusals(session: Session, venue: Paper) -> None:
+    for time, instrument, qty, why in venue.refused():
+        session.store.record(time, "refused", instrument=instrument, qty=qty, why=why)
+
+
+class Deciding:
+    """A run on bars."""
+
+    def __init__(self, session: Session, tail: Tail, feed: Feed, venue: Paper, every: Schedule):
+        self.session, self.tail, self.feed, self.venue, self.every = session, tail, feed, venue, every
+        self.strategy, self.names = session.strategy, tail.names
+        self.due = next_due(every, tail, venue.now)
+        self._delay: float | None = None
+
+    @property
+    def paused(self) -> bool:
+        return self.session.paused
+
+    @paused.setter
+    def paused(self, paused: bool) -> None:
+        self.session.paused = paused
+
+    async def trade(self, stop: int) -> None:
+        """Decides at every time of the schedule from now until `stop`."""
+        news, gate = asyncio.Event(), self.tail.gate
+        listening = asyncio.create_task(self.feed.run(news.set))
+        listening.add_done_callback(lambda task: news.set())  # so that its end is seen at once
+        try:
+            while self.due <= stop:
+                while not gate.ready(self.due, now := _now()):
+                    until = self.due if now < self.due else gate.deadline(self.due)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(news.wait(), (until - now) / 1e9 + 0.001)
+                    news.clear()
+                    if listening.done():
+                        listening.result()
+                    hear(self.session, self.tail, self.venue, self.due)
+                late = gate.open(self.due)
+                sent = step(self.session, self.venue, self.due, late)
+                self._delay = (_now() - self.due) / 1e9
+                logger.info("%s: %d orders, %d late", pd.Timestamp(self.due), len(sent), len(late))
+                self.due = after(self.every, self.due)
+        finally:
+            listening.cancel()
+            await asyncio.wait([listening])  # until its connection is closed
+
+    def standing(self, t: int) -> Standing:
+        return self.venue.standing(t)
+
+    def pulse(self, t: int) -> Pulse:
+        return Pulse(waiting=0, late=self.tail.gate.late(t), delay=self._delay, heard=self.tail.heard())
+
+    def orders(self) -> list[Open]:
+        return self.venue.orders()
+
+    def act(self, does: Does, note: dict[str, Any] | None) -> Any:
+        if note is None:
+            return self.session.act(self.venue.now, does, None)
+        # not later than a decision that still waits for its data
+        t, store = min(_now(), self.due - 1), self.session.store
+        with store.step():
+            _pass(self.session, self.venue, t)
+            store.save_state(PAPER, t, self.venue.kept())
+        with store.step():
+            answer = self.session.act(t, does, note)
+        send(self.session, self.venue)
+        return answer
+
+
+def _now() -> int:
+    return pd.Timestamp.now("UTC").value
