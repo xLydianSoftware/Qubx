@@ -88,9 +88,14 @@ class Short(Hold):
             orders.target(0, -1000.0)
 
 
-def test_a_result_says_when_all_was_lost():
-    result = run(Short(), [100, 110, 250, 250, 250])
-    assert result.metrics.return_pa == -1 and "all lost     at" in repr(result)
+@pytest.mark.parametrize("after", [250.0, 50.0])
+def test_a_run_that_lost_all_is_ruined_also_when_it_comes_back(after):
+    result = run(Short(), [100, 110, 250, after, after])
+    m = result.metrics
+    assert (m.return_pa, m.max_drawdown) == (-1, -1) and np.isnan(m.sharpe)
+    # 100,000 and 90,000 were left before, with 1,000 held at 100 and 110
+    assert m.leverage == pytest.approx((1 + 110 / 90) / 2)
+    assert result.ruined == pd.Timestamp("2024-01-01 00:03") and "ruined       on 2024-01-01 00:03:00" in repr(result)
 
 
 def test_rebalance_trades_outside_the_band_and_closes_without_a_weight():

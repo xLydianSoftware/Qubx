@@ -22,7 +22,6 @@ from qx.shown import each, load, save
 from qx.trips import trips
 
 YEAR = pd.Timedelta("365D")
-DAY = pd.Timedelta("1D")
 UNKNOWN_COST = REFUSALS[14]
 OF_INSTRUMENTS = ("price", "slippage", "funding", "fees")
 OF_ACCOUNTS = ("transfers", "currency")
@@ -47,7 +46,11 @@ class Cells:
 
 @dataclass(frozen=True)
 class Metrics:
-    """Of a whole result. Money is in the reporting currency; the last six add up to the change of the equity."""
+    """
+    Of a whole result. Money is in the reporting currency; the last six add up to the change of the equity. Once the
+    equity is zero or below, all is lost whatever comes after: a return and drawdown of -100% and no Sharpe ratio. The
+    averages are of the time before.
+    """
 
     return_pa: float  # compounded
     sharpe: float  # of the returns from row to row, a year
@@ -219,20 +222,29 @@ class Result:
     @cached_property
     def metrics(self) -> Metrics:
         curve = np.concatenate([[self.capital.sum()], self.equity.to_numpy()])
+        ruined = self.ruined is not None
+        solvent = self.equity.index < self.ruined if ruined else slice(None)
+        equity = self.equity[solvent]
         returns = np.diff(curve) / curve[:-1]
         span = self.equity.index[-1] - self.start
         a_year, spread = len(returns) * (YEAR / span), returns.std()
         parts = self.pnl().sum().to_dict()
         return Metrics(
-            return_pa=float((max(curve[-1], 0.0) / curve[0]) ** (YEAR / span) - 1),
-            sharpe=float(returns.mean() / spread * np.sqrt(a_year)) if spread else np.nan,
-            max_drawdown=float((curve / np.maximum.accumulate(curve) - 1).min()),
-            leverage=float((self.gross / self.equity).mean()),
-            turnover=float(self.fills.notional.sum() / (span / DAY) / self.equity.mean()),
+            return_pa=-1.0 if ruined else float((curve[-1] / curve[0]) ** (YEAR / span) - 1),
+            sharpe=float(returns.mean() / spread * np.sqrt(a_year)) if spread and not ruined else np.nan,
+            max_drawdown=-1.0 if ruined else float((curve / np.maximum.accumulate(curve) - 1).min()),
+            leverage=float((self.gross[solvent] / equity).mean()),
+            turnover=float(self.fills.notional.sum() / (span / pd.Timedelta("1D")) / equity.mean()),
             fills=len(self.fills),
             refused=len(self.refused),
             **{str(name): float(value) for name, value in parts.items()},
         )
+
+    @cached_property
+    def ruined(self) -> pd.Timestamp | None:
+        """The first row that ended with nothing left."""
+        lost = self.equity.index[self.equity <= 0]
+        return lost[0] if len(lost) else None
 
     @cached_property
     def gross(self) -> pd.Series:
@@ -255,8 +267,8 @@ class Result:
             if terms := {name: value for name, value in terms.items() if value is not None}:
                 lines.append(f"terms        {_said(terms)}")
         lines.append(f"period       {self.start} to {ended}, filled on {self.fidelity}")
-        if len(lost := self.equity.index[self.equity <= 0]):
-            lines.append(f"all lost     at {lost[0]}")
+        if self.ruined is not None:
+            lines.append(f"ruined       on {self.ruined}")
         first, last = self.capital.sum(), self.equity.iloc[-1]
         lines.append(f"equity       {first:,.0f} to {last:,.0f}, {last / first - 1:+.1%}")
         a_year, positions = str(m).splitlines()
