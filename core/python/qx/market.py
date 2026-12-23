@@ -59,6 +59,9 @@ class Instrument:
     """
     `EXCHANGE:SYMBOL` and its trading rules. Fees are shares of the notional; a run does not begin without them.
 
+    `listed`, `delisted`: since when and until when the exchange lists it, in ns; None: not known, or not ended. That it
+    will be delisted is the future until it is announced, so a signal may compare it with its own time only:
+    `delisted <= now` is honest, `delisted <= now + a week` is not, and `check` finds it.
     `base`, `quote`: what is traded and what its price is in, by the exchange's names, such as BTC and USDT.
     `lot`: the smallest step of a quantity. Quantities are coins; with a `multiplier`, contracts of so many.
     `account`: the account that holds it, in the currency it settles in.
@@ -89,6 +92,8 @@ class Instrument:
     right: int = 0  # 1 a call, -1 a put
     base: str = ""
     quote: str = ""
+    listed: int | None = None
+    delisted: int | None = None
 
     @property
     def exchange(self) -> str:

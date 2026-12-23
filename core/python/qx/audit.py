@@ -90,6 +90,7 @@ def until(market: Market, time: int) -> Market:
     paid, ended = flows.time <= time, ends.time <= time
     return replace(
         market,
+        instruments=tuple(replace(x, delisted=None) if (x.delisted or 0) > time else x for x in market.instruments),
         prices=None if market.prices is None else _until(market.prices, time),
         data={name: _until(table, time) for name, table in market.data.items()},
         cashflows=replace(flows, time=flows.time[paid], instrument=flows.instrument[paid], rate=flows.rate[paid]),

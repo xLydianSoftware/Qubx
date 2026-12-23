@@ -117,3 +117,20 @@ def test_events_in_chunks_and_later_settlements_are_cut_too():
     found = audit(Known(), replace(market(), prices=chunks, settlements=ends), "2024-02-01", "2024-03-20", times=3)
     at_first = found[found.time == found.time.min()]
     assert at_first.with_future.tolist() == [60, 1] and at_first.without.iloc[0] < 60 and at_first.without.iloc[1] == 0
+
+
+@pytest.mark.parametrize("ahead, honest", [("0D", True), ("7D", False)])
+def test_that_an_instrument_will_be_delisted_is_the_future(ahead, honest):
+    gone = pd.Timestamp("2024-04-01").value
+    m = market()
+    m = replace(m, instruments=(replace(m.instruments[0], delisted=gone), *m.instruments[1:]))
+
+    @dataclass(frozen=True)
+    class Leaves(Strategy):
+        def signals(self, d):
+            ends = np.array([np.inf if x.delisted is None else x.delisted for x in d.instruments])
+            close = d.px.close
+            return given(ending=close.like(ends <= close.end[:, None] + pd.Timedelta(ahead).value))
+
+    found = audit(Leaves(), m, "2024-03-24", "2024-03-31")
+    assert found.empty == honest and set(found.instrument) <= {"X:C0"}

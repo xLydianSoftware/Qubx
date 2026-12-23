@@ -82,6 +82,8 @@ class Listing:
             maker=fees.maker,
             base=self.base,
             quote=self.quote,
+            listed=self.listed or None,
+            delisted=None if self.delisted == FOREVER else self.delisted,
         )
 
 
