@@ -2,7 +2,7 @@
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,6 +37,22 @@ def tell(store: Store, t: int, strategy: AnyStrategy, shown: Any, names: tuple[s
 def with_last(prices: np.ndarray, names: Sequence[str], before: Mapping[str, float]) -> np.ndarray:
     """`prices`, and where nobody has traded for so long that there is none, the last one `before`."""
     return np.where(np.isnan(prices), [before.get(name, np.nan) for name in names], prices)
+
+
+def checked(strategy: AnyStrategy) -> None:
+    """Raises when a strategy cannot run live."""
+    strategy.check()
+    name = type(strategy).__name__
+    if strategy.late() not in ("skip", "hold"):
+        raise ValueError(f"{name}.late() gives {strategy.late()!r}; it can be 'skip' or 'hold'")
+    if has(strategy, "axes") and strategy.late() == "skip":
+        raise ValueError(f"{name} remembers more than instruments: with late bars it can only 'hold'")
+
+
+def without_orders(late: Iterable[tuple[str, str]], names: tuple[str, ...]) -> set[str]:
+    """The instruments that a decision sends nothing for: all, if what is late is one value for all."""
+    stale = {instrument for _, instrument in late}
+    return stale if stale <= set(names) else set(names)
 
 
 class Unexplained(RuntimeError):
@@ -75,11 +91,7 @@ class Session:
         Saved state plus the account as it is. No trading is replayed. The record may lack its end, if it is a copy and
         the machine was lost: then the venue's trades of our orders say how we came to what we hold.
         """
-        self.strategy.check()
-        if self.strategy.late() not in ("skip", "hold"):
-            raise ValueError(f"{self.name}.late() gives {self.strategy.late()!r}; it can be 'skip' or 'hold'")
-        if has(self.strategy, "axes") and self.strategy.late() == "skip":
-            raise ValueError(f"{self.name} remembers more than instruments: with late bars it can only 'hold'")
+        checked(self.strategy)
         saved = self.store.load_state(self.name) or {}
         account = self.venue.account()
         held = {i: q for i, q in account.qty.items() if q}
@@ -121,10 +133,7 @@ class Session:
         decide, *_, shows = callbacks(self.strategy)
         assert decide is not None
         decide(self.strategy.params, x, book, orders, *state)
-        stale = {instrument for _, instrument in late}
-        if stale - set(names):
-            # what is late is one value for all
-            stale = set(names)
+        stale = without_orders(late, names)
         commands = [c for c in self._commands(orders, names) if c.instrument not in stale]
         self._remember(state, called, stale)
         if account.qty != self._shown:

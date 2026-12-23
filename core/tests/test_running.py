@@ -131,7 +131,7 @@ def test_funding_is_paid_on_what_is_held():
     running.meet(piece(market.events[0], START - 1, START + S), START + S)
     running.decide(market, START, START + S)
     running.meet(piece(market.events[0], START + S, START + 5 * S), START + 5 * S)
-    running.pay(START + 5 * S, {"X:B": 0.01, "X:A": 0.001})
+    running.pay(START + 5 * S, [("X:B", 0.01), ("X:A", 0.0004), ("X:A", 0.0006)])
     running.meet(piece(market.events[0], START + 5 * S, START + 6 * S), START + 6 * S)
     assert running.book["qty"].tolist() == [2.0, 0.0]
     assert running.book["funding"][0] == pytest.approx(-2.0 * 0.001 * 100, rel=0.05) and running.book["funding"][1] == 0
@@ -206,3 +206,34 @@ def test_a_state_of_records_is_kept_too():
     kept = json.loads(json.dumps(one.kept()))
     other.resume(kept, lambda t: market)
     assert other.kept() == one.kept() and max(kept["state"]["heard"]["times"][0]) > 0
+
+
+class Counts(StatefulStrategy):
+    """Wants one more of each with every decision, and after a fill bids for the second far below."""
+
+    def schedule(self):
+        return Every("10s")
+
+    def state(self, d):
+        return given(calls=np.zeros(len(d.names)))
+
+    def decide(self, x, book, orders, state):
+        for i in range(len(book.qty)):
+            state.calls[i] += 1
+            orders.target(i, 2.0 * state.calls[i])
+
+    def on_fill(self, fill, x, book, orders, state):
+        orders.limit(1, 1.0, 50.0)
+
+
+def test_a_late_instrument_gets_no_orders_and_keeps_its_state():
+    market = a_market(0)
+    running = Running(Counts(), market, START, 10_000.0)
+    running.meet(piece(market.events[0], START - 1, START + S), START + S)
+    running.decide(market, START, START + S, late=["X:B"])
+    running.meet(piece(market.events[0], START + S, START + 2 * S), START + 2 * S)
+    assert running.book["qty"].tolist() == [2.0, 0.0] and running.kept()["state"]["calls"] == [1.0, 0.0]
+    assert {order["instrument"] for order in running.orders()} == {"X:B"}, "what a fill calls for goes out"
+    running.decide(market, START + S, START + 2 * S)
+    running.meet(piece(market.events[0], START + 2 * S, START + 3 * S), START + 3 * S)
+    assert running.book["qty"].tolist() == [4.0, 2.0]

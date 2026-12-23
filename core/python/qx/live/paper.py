@@ -48,12 +48,13 @@ class Paper:
     def kept(self) -> dict[str, Any]:
         # a next run hears again of what was paid since then: it begins where the bars of the slowest end
         since = min(c.clock for c in self.contracts.values()) - LATEST
+        self._charged = {p for p in self._charged if p[0] > since}
         return {
             "layout": LAYOUT,
             "time": self.now,
             "capital": self.capital,
             "funding": self.funding,
-            "charged": [p for p in self._charged if p[0] > since],
+            "charged": list(self._charged),
             "contracts": {name: c.kept(since) for name, c in self.contracts.items()},
         }
 
@@ -166,12 +167,12 @@ class Paper:
         """A payment that becomes known later is still for the position and the last close of its time."""
         due = [p for p in self.tail.payments.keys() - self._charged if p[0] <= self.contracts[p[1]].clock]
         self._charged.update(due)
+        rates = {p: self.tail.payments.pop(p) for p in due}
         marks = {time: self._marks(time) for time in {time for time, _ in due}}
         for time, name in due:
             contract = self.contracts[name]
             if held := contract.held(time):
-                rate = self.tail.payments[time, name]
-                self.funding[name] -= held * marks[time][name] * contract.spec.multiplier * rate
+                self.funding[name] -= held * marks[time][name] * contract.spec.multiplier * rates[time, name]
 
     def _marks(self, t: int) -> dict[str, float]:
         met = {name: c.mark for name, c in self.contracts.items()}

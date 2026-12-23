@@ -21,6 +21,9 @@ impl Engine {
         if i >= places {
             return false;
         }
+        if self.deciding && code != code::TRANSFER && self.late[i] {
+            return true;
+        }
         let now = self.desk.now[0];
         let order = |kind| Order {
             sent: now,

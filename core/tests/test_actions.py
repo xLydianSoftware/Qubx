@@ -300,7 +300,7 @@ def test_people_talk_to_a_run_over_http(served, tmp_path):
 def test_a_silent_feed_is_late():
     run: Any = SimpleNamespace(
         tail=SimpleNamespace(gate=Gate(frozenset({("px", COIN)}), "1s"), heard=lambda: {}),
-        _heard=0, _came=0, names=(COIN,), _delay=None,
+        _heard=0, _came=0, names=(COIN,), _delay=None, now=0,
     )  # fmt: skip
     assert Ticking.pulse(run, ticking.QUIET + 1)["late"] == ["px", "events"]
     run.tail.gate.closed("px", COIN, ticking.QUIET)

@@ -77,7 +77,7 @@ class Tail:
             columns |= OHLC if name == self.fills else set()
             self._series[name] = _Rows(table, what, self.reach, self.began - self.first + LATE, columns)
         self.names, self.instruments = self._market.names, self._market.instruments
-        # funding since `first`: (time, instrument) -> rate
+        # funding since `first` that nobody has taken yet: (time, instrument) -> rate
         self.payments: dict[tuple[int, str], float] = {}
         # a table with one value for all has one series, `all`
         series = frozenset((s, i) for s, rows in self._series.items() for i in rows.instruments)
@@ -118,7 +118,10 @@ class Tail:
         self._tell(stream, rows, i)
 
     def pay(self, instrument: str, time: int, rate: float) -> None:
-        """What a perpetual paid. A window does not show it; it is for who keeps the account."""
+        """
+        What a perpetual paid. A window does not show it; it is for who keeps the account, who takes it out of
+        `payments`. It may be told again, for a day.
+        """
         if time > self.first:
             self.payments[time, instrument] = rate
 
