@@ -21,6 +21,8 @@ Know these before you believe a result.
 - **Margin tiers are the same for the whole run,** those you give the instruments.
 - **What an exchange delists stays open in runs on events.** On bars it is settled at its last close.
 - **What was listed twice under one name** has the ticks, lots and fees of the listing at the run's end.
+- **Missing funding is told only if there is none at all** for a perpetual that trades for a day or more. A gap in the middle, or a shorter
+  run, says nothing.
 
 ## Strategies
 
@@ -33,7 +35,10 @@ Know these before you believe a result.
 ## Live
 
 - **No real orders.** See [live.md](live.md).
-- **Paper trades on Binance only,** with one account.
+- **Paper trades where the machine has live data for,** which without any setting is Binance, prices only. On events it has one account.
+- **No money moves between accounts live.** `orders.transfer` ends a paper run with an error.
+- **A table of another exchange,** or one for all exchanges such as market caps, cannot be read live.
+- **A column that nobody sends is told late,** when `signals` first reads it, unless `data()` names it.
 - **A funding payment is known about a minute after its time.** A decision at that very moment does not see it in `book.funding` and in
   the equity; in a simulation it does.
 - **What happens while a connection is lost, or a run is stopped, nobody sees.** On events, orders that take are refused with "no liquidity"

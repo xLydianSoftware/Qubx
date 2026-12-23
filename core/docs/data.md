@@ -22,6 +22,8 @@ A stream is `[source:]table[.column]`. With a column, `d.x` is its `Panel`; with
   Names that match no instrument are told in a warning, and if no instrument has a row it is an error.
 - **Columns are read when they are first used.** `columns` reads some together at the start, which is faster.
 
+- **Live, a table has to be offered** by the machine's live data, see [live.md](live.md). It must be one of the run's own exchanges.
+
 `print(qx.tables())` lists the tables there are, and `qx.tables()["binance_perp.funding_1h"]` says what one holds, whose its rows are and
 from when to when.
 
@@ -29,12 +31,18 @@ from when to when.
 
 | Source | For | `stamps` |
 |---|---|---|
-| the lake | everything without `name:` before it | known by the table's name |
+| the lake | everything without `name:` before it. A live run may read a fresher copy, see [live.md](live.md) | known by the table's name |
 | `qx.Parquet(folder, stamps)` | a file or folder of parquet per table | `"1D"`: a row is dated by the start of its day; `"end"`: by when it was known |
 | `qx.Frames({"scores": frame}, stamps)` | pandas frames | the same |
 | your own | anything else | see [extend.md](extend.md) |
 
 There is no default for `stamps`, as the wrong one shows a strategy the future.
+
+**Live, a table of your own** without `every` is read again for every decision, and none waits for it. One with bars (an `every`, or a
+length as its `stamps`) is refused, as nobody would go on with it.
+
+**Funding is not a stream you have to name.** `load` reads the payments of every perpetual, from `funding_payment` of its exchange. One that
+trades for a day or more and has no row there is told in a warning: the run goes on as if it paid nothing.
 
 **What takes long is made outside:** a model is fitted by a program of its own, which calls `Parquet("models", "end").add("fits", frame)`.
 The strategy reads that table like any other, live and in a simulation, and no decision waits.

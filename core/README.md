@@ -194,7 +194,8 @@ hindsight. With `"BINANCE.UM"` instead of a list you get everything that was lis
 RUN.paper("paper.db", duration="6h")
 ```
 
-This connects to Binance's public feed, no account needed, and decides every hour for six hours. Every decision, order
+This connects to Binance's public feed, no account needed (or to what `live_data` in your settings names, see
+[live.md](docs/live.md)), and decides every hour for six hours. Every decision, order
 and fill goes into `paper.db`:
 
 ```python

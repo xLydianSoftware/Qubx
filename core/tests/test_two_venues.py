@@ -1,14 +1,17 @@
 """One book over two exchanges with an account on each: paper does what a simulation of the same hours does."""
 
+import shutil
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 import qx
-from qx.data import Fees, instruments
+from qx.data import About, Fees, Wanted, instruments, settings
+from qx.data import lake as lake_files
 from qx.live import loop
 from qx.live.store import Store
 from qx.ops import ts
@@ -211,3 +214,39 @@ def test_an_exchange_or_an_account_that_is_missing_is_named(truth, tmp_path, mon
         replace(RUN, capital={HERE: 1.0}).paper(str(tmp_path / "b.db"), "1h")
     with pytest.raises(ValueError, match="on events paper trading has one account"):
         replace(RUN, fills=("quotes", "trades")).paper(str(tmp_path / "c.db"), "1h")
+
+
+class Recent:
+    """What the lake had, from elsewhere."""
+
+    def __init__(self, about):
+        self.about = dict(about)
+
+    def tables(self) -> list[str]:
+        return sorted(self.about)
+
+    def describe(self, table: str, version: int | str | None) -> About:
+        return self.about[table]
+
+    def read(self, table: str, part: str, columns: list[str], wanted: Wanted) -> pa.Table:
+        return lake_files.read(table, part, columns, wanted)
+
+
+def test_history_stands_in_the_lakes_place_and_only_on_paper(truth, fake, tmp_path, monkeypatch):  # noqa: F811
+    whole = on_paper(monkeypatch, tmp_path / "lake.db", truth, "1D")
+    recent = Recent(fake.about)
+    fake.about.clear()
+    shutil.rmtree(settings.cache_dir())
+    monkeypatch.setattr(Replayed, "history", lambda self: recent)
+    assert told(on_paper(monkeypatch, tmp_path / "recent.db", truth, "1D")) == told(whole) != []
+    with pytest.raises(LookupError, match="the lake has nothing for 'BINANCE.UM'"):
+        RUN.simulate(str(START), str(STOP))
+
+
+def test_a_simulation_asks_no_live_data(lake, monkeypatch):
+    def asked():
+        raise AssertionError("a simulation asked for live data")
+
+    monkeypatch.setattr(settings, "live_data", asked)
+    assert len(RUN.simulate(str(START), str(START + pd.Timedelta("1D"))).fills)
+    RUN.check(str(START), str(STOP))

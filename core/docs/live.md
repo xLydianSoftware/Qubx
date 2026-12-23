@@ -1,6 +1,25 @@
 # Live and paper
 
-`RUN.paper("paper.db", "6h")` trades live prices of Binance with paper money. The strategy is the one of the simulation, unchanged.
+`RUN.paper("paper.db", "6h")` trades live prices with paper money. The strategy is the one of the simulation, unchanged.
+
+## Where the data come from
+
+The strategy names tables and never says where they come from. The machine it runs on does, in `~/.qubx/config.json`, next to the lake:
+
+```json
+{"live_data": {"provider": "some_name", "stream": "wss://...", "token": "env:STREAM_TOKEN"}}
+```
+
+- **`provider`** is what an installed package calls its live data. The other keys are that package's, and it refuses those it does not
+  know. Without `live_data` it is `binance`: the public endpoints of Binance, prices only, no account and no settings.
+- **In the environment** the same is `QUBX_LIVE_DATA__PROVIDER`, `QUBX_LIVE_DATA__STREAM` and so on, which go before the file.
+- **`env:NAME`** stands for what the variable `NAME` has, so that no secret is in the file.
+- **History** comes from the lake, or from the provider if it has a fresher one under the same table names.
+- **A simulation reads the lake only,** whatever is set here.
+
+What the provider does not offer, an exchange, a table or a column that `data()` names, is refused by name before the run starts. No
+other source takes over: while a connection is lost the run connects again and its data are late, and an error of the provider ends the
+run. To write a provider, see [extend.md](extend.md).
 
 ## Two ways of paper
 
@@ -20,6 +39,14 @@ come late while the others go on. Real orders will go that way too.
 without their row get no new orders this time, and with `late() == "hold"` in the strategy nothing is decided at all. On events
 such a decision is left out. There its orders leave when it is made, `at` in the journal: within a millisecond or so when there is no
 row to wait for, where a simulation has no delay at all.
+
+**Any table, not only prices.** `qx.Stream("funding_1h", "1h", history="10D")` works live where the provider offers it, and a decision waits
+for its rows as for those of the prices.
+
+**Several exchanges.** On bars, `capital={"A": 50_000, "B": 50_000}` gives each its own account, as in a simulation: an order is refused
+when its own account has no equity. A strategy with a leg on each should say `late() == "hold"`, or one leg trades alone when the
+other exchange is late. A funding payment changes the equity when the run hears of it. Is that after the decision of the same hour, the
+sizes of that decision differ a little from those of a simulation.
 
 **The same again as a simulation:** `RUN.paper("paper.db", "6h", seen="seen")` keeps every event in the folder `seen`, about 100 MB an
 hour for quotes and trades of a busy coin. On these a simulation does what paper did, order by order:
@@ -50,7 +77,7 @@ together or not at all, so a run may die at any moment. Started again with the s
 | `decision`, `hold` | at each decision, or when none was made |
 | `order`, `fill`, `refused` | for each. `order` on bars only |
 | `book` | the positions, when a decision finds others than the last one did. On bars only |
-| `account`, `health` | once a minute: positions with their P&L; what is behind, and why |
+| `account`, `health` | once a minute: positions with their P&L, and of each account its equity, leverage and what prices, fees and funding made; what is behind, and why |
 | `shown`, `message` | what the strategy's `shows` and `says` give, after each decision. Also a `message`: orders that were too old to send |
 | `action` | when somebody called one |
 
@@ -78,7 +105,7 @@ Trading waits for none of these.
 
 - **Spread and impact on bars.** Orders fill at the bar's price. A warning says so.
 - **Settings of the run,** such as `limits`, `protection` and `leverage`. A warning names those that were given.
-- **More than one account,** and other exchanges than Binance for events and bars.
+- **More than one account on events,** and money that moves between accounts.
 
 ## Real orders
 

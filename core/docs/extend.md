@@ -114,11 +114,24 @@ class Large:
 
 ## An exchange
 
-For paper on another exchange, write its feeds like `live/binance.py` (bars) and `live/binance_events.py` (events). For real orders,
-write what `live/exchange.py` lists; `live/ledger.py` keeps the orders on it. Between the ledger and a run a `Venue` is still missing,
-as `live/venue.py` describes it: mind that after a restart a cancel may come twice, and must end only orders older than itself. Neither
-has a switch in `Run` yet. Quantities are coins on our side: where a venue counts contracts, only this code divides by their size, and
-multiplies what comes back.
+**Its data, for paper:** a class with the methods of `LiveData` in `live/feed.py`. `live/binance_data.py` is the shortest example, with its
+feeds in `live/binance.py` (bars) and `live/binance_events.py` (events). A package offers it by a name of its choice:
+
+```toml
+[project.entry-points."qx.live_data"]
+some_name = "some_package:SomeData"  # called with the other settings as a dict of texts
+```
+
+- **`offers("funding")`** is asked with a table's name without venue, length and column; prices are always `ohlc`.
+- **`feed`** gets the streams as the strategy wrote them, so it also makes the bars that `every` and `how` ask for, as `load` would.
+- **What a feed tells the tail:** `add` for rows that are final, `quiet` for a time without any, `pay` for funding. It begins where
+  `tail.since` says, and with payments at `tail.first`, which lies before the start when a run goes on. Rows may come twice and in any order.
+- **`history`** is a source as above, with the lake's table names. A part that still grows, such as today's, says `settled=False`.
+
+**Real orders:** write what `live/exchange.py` lists; `live/ledger.py` keeps the orders on it. Between the ledger and a run a `Venue` is
+still missing, as `live/venue.py` describes it: mind that after a restart a cancel may come twice, and must end only orders older than
+itself. Neither has a switch in `Run` yet. Quantities are coins on our side: where a venue counts contracts, only this code divides by
+their size, and multiplies what comes back.
 
 ## The engine
 
