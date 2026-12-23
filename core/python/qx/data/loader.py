@@ -2,7 +2,7 @@
 
 import logging
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from functools import cached_property
 
 import numpy as np
@@ -19,14 +19,17 @@ from qx.data.rows import read_rows
 from qx.data.source import Source
 from qx.data.store import encoded
 from qx.data.ticks import chunks
+from qx.events import Events
 from qx.market import Cashflows, Instrument, Market, Settlements, Stream, bars, stream
 from qx.panel import Panel, Rows, Table
-from qx.schedule import Every, Time, in_order, moment, schedule
+from qx.schedule import DAY, Every, Time, in_order, moment, schedule
 
 logger = logging.getLogger(__name__)
 
 NEVER = np.iinfo(np.int64).max
 FOR_ALL = ("all",)
+# every perpetual pays within this time
+LONGEST_UNPAID = DAY
 
 # bars, a stream or a table with bars, raw tables, or raw tables by exchange
 Fills = str | tuple[str, ...] | Mapping[str, tuple[str, ...]] | None
@@ -130,6 +133,22 @@ def load(
     return loader.market(streams, fills, fees or {})
 
 
+def load_data(
+    streams: Mapping[str, Stream],
+    universe: Iterable[str | Instrument],
+    start: Time,
+    stop: Time,
+    sources: Mapping[str, Source] | None = None,
+) -> Market:
+    """The streams alone, to compute with: nothing fills orders, and nobody pays fees or funding."""
+    first, last = in_order(start, stop)
+    history = max((pd.Timedelta(s.history).value for s in streams.values()), default=0)
+    loader = _Loader(universe, first.value, last.value, history, Catalog(sources=sources))
+    data = {name: loader.table(s) for name, s in streams.items()}
+    instruments = tuple(x.instrument(last.value, Fees(np.nan, np.nan)) for x in loader.listings)
+    return Market(instruments, None, data, snapshots=loader.catalog.snapshots)
+
+
 def again(
     streams: Mapping[str, Stream], names: tuple[str, ...], start: int, stop: int, sources: Mapping[str, Source]
 ) -> dict[str, Table]:
@@ -191,7 +210,7 @@ class _Loader:
             assert isinstance(prices.columns, Columns)
             prices.columns.read(PRICES)
         if prices is not None:
-            flows = self.funding()
+            flows = self.funding(prices)
         # where nothing is traded, fees that nobody knows are no mistake
         priced = lambda x: prices is not None or x.exchange in own.keys() | fees.BASE.keys()
         fee = lambda x: fees.of(x.exchange, own) if priced(x) and not isinstance(x, Own) else Fees(np.nan, np.nan)
@@ -355,13 +374,28 @@ class _Loader:
             self.told.add(what)
             logger.warning(what)
 
-    def funding(self) -> Cashflows:
+    def funding(self, prices: Table | Sequence[Events]) -> Cashflows:
         """What perpetuals paid; nothing for spot."""
         perps = [i for i, x in enumerate(self.listings) if x.kind == "SWAP"]
         if not perps:
             return Cashflows()
         parts, _ = self.answers(Stream("funding_payment"), among=perps)
-        return Cashflows(*Query(parts, len(self.names), self.start, self.stop).events("funding_rate"))
+        flows = Cashflows(*Query(parts, len(self.names), self.start, self.stop).events("funding_rate"))
+        silent = sorted(set(perps) - set(flows.instrument.tolist()))
+        if lacking := [self.names[i] for i in silent if self.traded(prices, i) >= LONGEST_UNPAID]:
+            logger.warning(
+                f"no funding is known for {len(lacking)} of {len(perps)} perpetuals that trade ({_some(lacking)}): "
+                "the run goes on as if they paid and got none"
+            )
+        return flows
+
+    def traded(self, prices: Table | Sequence[Events], i: int) -> int:
+        """For how long, in ns: from the first price to the last one, or on events, while it was listed."""
+        if not isinstance(prices, Table):
+            return min(self.stop, self.listings[i].delisted) - max(self.start, self.listings[i].listed)
+        first = np.searchsorted(prices.end, self.start, side="right")
+        known = first + np.flatnonzero(np.isfinite(prices.close.values[first:, i]))
+        return int(prices.end[known[-1]] - prices.starts[known[0]]) if len(known) else 0
 
 
 def _what(listing: Listing, holds: str) -> str | None:

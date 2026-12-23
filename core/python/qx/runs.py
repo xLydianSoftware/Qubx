@@ -13,7 +13,7 @@ import yaml
 
 from qx.audit import audit, unsettled
 from qx.data import Fees, load
-from qx.data.loader import Columns, Fills
+from qx.data.loader import Columns, Fills, load_data
 from qx.data.source import Source
 from qx.impact import square_root
 from qx.live.sinks import Sink
@@ -292,7 +292,7 @@ class Run:
         px = self._own_bars()
         asked = replace(DAILY, name=px.name, where=px.where, by=px.by) if px else DAILY
         try:
-            daily = load({"px": asked}, self._same(market), start, stop, fees=self.fees, sources=self.sources)
+            daily = load_data({"px": asked}, self._same(market), start, stop, self.sources)
         except LookupError as why:
             raise LookupError(
                 f"{why}. What an order moves is measured on daily volume; impact=None leaves it out"

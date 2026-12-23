@@ -511,3 +511,47 @@ def test_a_run_begins_with_the_books_at_its_start(fake):
     assert chunk.seen[:5].tolist() == [noon + 3] * 5, "one of the rows was seen only then"
     with pytest.raises(ValueError, match="fills are for BINANCE.UM, the universe is on BINANCE.UM, FOO.F"):
         qx.load({}, names, "2024-01-30", "2024-01-31", fees=more["fees"], fills={"BINANCE.UM": ("levels",)})
+
+
+def unpaid(fake, rows):
+    """The lake with these payments only, which are a month's."""
+    del fake.about["binance_perp.funding_payment"]
+    fake.write("binance_perp.funding_payment", rows, monthly=True)
+
+
+def test_a_perpetual_that_trades_and_has_no_funding_is_told(fake, caplog):
+    pay = rows(["AUSDT"], "2024-01-30", "2024-02-03", "8h", names=("funding_rate",))
+    unpaid(fake, pay)
+    m = load({})
+    assert set(m.cashflows.instrument) == {0}
+    assert caplog.messages == [
+        "no funding is known for 1 of 2 perpetuals that trade (BINANCE.UM:1000BUSDT): "
+        "the run goes on as if they paid and got none"
+    ]
+
+
+def test_funding_that_may_not_be_due_yet_is_not_missed(fake, caplog):
+    load({}, start="2024-01-30 01:00", stop="2024-01-30 07:00")
+    load({})
+    bars = rows(["AUSDT"], "2024-01-30", "2024-02-03", "1min", names=("open", "high", "low", "close"))
+    del fake.about["binance_perp.candles_1m"]
+    fake.write("binance_perp.candles_1m", bars, monthly=False)
+    unpaid(fake, rows(["AUSDT"], "2024-01-30", "2024-02-03", "8h", names=("funding_rate",)))
+    load({})  # the other one does not trade
+    assert not caplog.messages
+
+
+def test_a_simulation_tells_once_that_funding_is_missing(fake, caplog):
+    class Idle(qx.Strategy):
+        def data(self):
+            return {"px": qx.bars("1min")}
+
+        def schedule(self):
+            return Every("1h")
+
+        def decide(self, x, book, orders):
+            pass
+
+    unpaid(fake, rows(["AUSDT"], "2024-01-30", "2024-02-03", "8h", names=("funding_rate",)))
+    qx.Run(Idle(), BOTH).simulate("2024-01-31", "2024-02-02")
+    assert len([m for m in caplog.messages if "no funding is known" in m]) == 1
