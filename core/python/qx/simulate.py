@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Iterable
 from dataclasses import replace
+from inspect import get_annotations
 from typing import Any
 
 import numpy as np
@@ -17,7 +18,7 @@ from qx.result import Result
 from qx.run import go_on, in_rows
 from qx.schedule import Schedule, Time, in_order, moment, schedule
 from qx.shown import Shown
-from qx.strategy import AnyStrategy, callbacks, has, named, remembered
+from qx.strategy import AnyStrategy, Ints, callbacks, has, named, remembered
 
 # since, value per instrument
 type Known = tuple[np.ndarray, np.ndarray]
@@ -70,14 +71,34 @@ def signals_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> dict
         rows = value.at(times)
         return _over(rows, names) if names else rows
 
-    read = named(strategy.signals(market)) if has(strategy, "signals") else {}
+    if not has(strategy, "signals"):
+        return {}
+    seen = strategy.signals(market)
+    read = named(seen)
+    _check_ints(seen)
     return {name: aligned(name, value, market.names) for name, value in read.items()}
 
 
+def _check_ints(seen: Any, group: str = "") -> None:
+    """A Panel arrives as floats, so a field that promises whole numbers cannot be one."""
+    declared = get_annotations(type(seen))
+    for name, value in named(seen).items():
+        if isinstance(value, Panel) and declared.get(name) == Ints:
+            raise TypeError(
+                f"signal {group + name!r} is declared Ints and is a Panel, which is NaN where nothing is known, and no "
+                f"whole number is NaN: declare it Floats, and write int(x.{group}{name}[i]) where you need one"
+            )
+        if hasattr(value, "_asdict"):
+            _check_ints(value, f"{group}{name}.")
+
+
 def _check_fixed(name: str, value: np.ndarray, market: Market, times: np.ndarray) -> None:
-    """Refuses an array with a row per time that has lost its times, as from np.where."""
+    """
+    Refuses an array with a row per time that has lost its times, as from np.where. One value per instrument looks the
+    same when there are as many times; live, at a single time, it was already told apart by the simulation.
+    """
     n = len(market.names)
-    if value.ndim == 2 and value.shape[1] == n or value.ndim == 1 and len(value) != n:
+    if value.ndim == 2 and value.shape[1] == n or value.ndim == 1 and (len(value) != n or len(times) > 1):
         rows = {len(times), *(len(table.end) for table in market.data.values() if table.start is not None)} - {0, 1}
         if len(value) in rows:
             raise ValueError(
