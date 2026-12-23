@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 TIME = "time"
 # raise the number when what the files hold changes: branches share the folder
 BLOCKS = "lake-2"
+# the periods of parts that still grow are called so; an old copy of one goes when nobody has read it for so long, in s
+GROWING, UNUSED = "growing-", 3600.0
 # bytes; a panel of fewer is in memory, and so is any while there is room for `AT_LEAST` like it: signals need some too
 BIG, AT_LEAST = 16 << 20, 8
 
@@ -132,6 +134,17 @@ def blank(shape: tuple[int, int]) -> np.ndarray:
         out = np.memmap(file, np.float64, "w+", shape=shape)
     out[:] = np.nan
     return np.asarray(out)
+
+
+def drop_outgrown(name: str) -> None:
+    """Deletes the copies of a table's growing parts that nobody reads any more: each change leaves one behind."""
+    for home in (cache_dir() / BLOCKS / name).glob(f"{GROWING}*"):
+        blocks = list(home.glob("*.arrow"))
+        if blocks and all(time.time() - block.stat().st_mtime > UNUSED for block in blocks):
+            for block in blocks:
+                block.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # not empty: somebody writes
+                home.rmdir()
 
 
 def evict() -> None:

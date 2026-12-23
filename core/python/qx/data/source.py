@@ -22,6 +22,8 @@ class Part:
     """
     Rows that are read together, such as a file. `id` changes when they do: what is kept on disk goes by it.
     `first`, `last`: the range of their times in ns. `keys`: the range of their symbols, if it is known.
+    `settled`: False for one that still grows, such as today's. It is kept on disk by itself, so that nothing else is
+    read again when it changes.
     """
 
     id: str
@@ -29,6 +31,7 @@ class Part:
     first: int
     last: int
     keys: tuple[str, str] | None = None
+    settled: bool = True
 
 
 @dataclass(frozen=True)

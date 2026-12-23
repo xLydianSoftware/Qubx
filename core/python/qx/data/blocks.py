@@ -35,14 +35,19 @@ class Rows:
         return self.table.about.whole and self.table.key not in self.where
 
     def periods(self) -> list[tuple[str, list[Part]]]:
-        """The parts to read, by the month they start in, or by the year for a small table. No two periods overlap."""
+        """
+        The parts to read, by the month they start in, or by the year for a small table; one that is not settled is a
+        period of its own. No two periods overlap.
+        """
         if not len(self.symbols):
             return []
         low, high = min(self.symbols).decode(), max(self.symbols).decode()
         parts = [p for p in self.table.parts if self.whole or not p.keys or (p.keys[0] <= high and p.keys[1] >= low)]
         parts.sort(key=lambda p: (p.first, p.id))
-        small = self.table.about.whole and sum(p.rows for p in parts) < SMALL * len(parts)
-        period = lambda p: str(np.datetime64(p.first, "ns").astype("M8[Y]" if small else "M8[M]"))
+        settled = [p.rows for p in parts if p.settled]
+        length = "M8[Y]" if self.table.about.whole and sum(settled) < SMALL * len(settled) else "M8[M]"
+        began = lambda p, unit: str(np.datetime64(p.first, "ns").astype(unit))
+        period = lambda p: began(p, length) if p.settled else store.GROWING + began(p, "M8[D]")
         ends = [None, *accumulate((p.last for p in parts), max)]
         name, names = "", []
         for part, end in zip(parts, ends, strict=False):
@@ -65,6 +70,8 @@ class Rows:
                 fresh = pool.map(lambda k: self._fetch(*homes[k], self._missing(found[k], columns)), missing)
                 for k, blocks in zip(missing, fresh, strict=True):
                     found[k] = blocks
+            if any(not part.settled for k in missing for part in homes[k][1]):
+                store.drop_outgrown(self.table.name)
             store.evict()
         return found
 

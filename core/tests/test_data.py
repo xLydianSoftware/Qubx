@@ -1,5 +1,6 @@
 """`qx.load` over a small lake of local parquet files."""
 
+import shutil
 from dataclasses import replace
 from typing import Any
 
@@ -11,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 import qx
 from qx import Session, Stream, events
-from qx.data import Catalog, fees, instruments, lake, store
+from qx.data import Catalog, fees, instruments, lake, settings, store
 from qx.data.naming import interval_of
 from qx.data.source import About, Part
 from qx.schedule import Every
@@ -102,6 +103,7 @@ def fake(tmp_path, monkeypatch):
         listing("FOO.F", "A-PERP", "A", "A"),
     ]
     monkeypatch.setattr(instruments, "_snapshot", lambda: listings)
+    monkeypatch.setattr(settings, "live_data", dict)  # whatever this machine has set
     bar = rows(
         ["AUSDT", "1000BUSDT"], "2024-01-30", "2024-02-03", "1min", names=("open", "high", "low", "close", "volume")
     )
@@ -555,3 +557,37 @@ def test_a_simulation_tells_once_that_funding_is_missing(fake, caplog):
     unpaid(fake, rows(["AUSDT"], "2024-01-30", "2024-02-03", "8h", names=("funding_rate",)))
     qx.Run(Idle(), BOTH).simulate("2024-01-31", "2024-02-02")
     assert len([m for m in caplog.messages if "no funding is known" in m]) == 1
+
+
+def test_a_part_that_still_grows_is_kept_apart(fake, monkeypatch):
+    """What is on disk of the days before stays, and is what a simulation reads. Of the day itself old copies go."""
+    streams, name, today = {"f": Stream("flow", "1min", ("level",))}, "binance_perp.flow_1m", pd.Timestamp("2024-02-02")
+    whole = fake.about[name]
+    files = lambda: {p for p in settings.cache_dir().glob("lake*/binance_perp.flow_1m/*/*.arrow")}
+
+    def read_at(until: str) -> tuple[int, np.ndarray]:
+        """How many files were read, and the table with the day up to then."""
+        fake.about[name] = replace(whole, version=pd.Timestamp(until).value)  # each has files of its own
+        fake.write(name, fake.flow[fake.flow.timestamp.between(today, until)], monthly=False, rules=RULES)
+        parts = [p for p in fake.about[name].parts if p.first <= today.value]
+        parts = tuple(replace(p, settled=p.first < today.value) for p in parts)
+        fake.about[name] = replace(fake.about[name], parts=parts)
+        shutil.rmtree(settings.cache_dir() / "catalog-3", ignore_errors=True)
+        before = fake.reads
+        flow = load(streams).f.level
+        assert np.isfinite(flow[flow.end == pd.Timestamp(until).value + 60 * 10**9]).any()
+        return fake.reads - before, flow.values
+
+    fake.about[name] = replace(whole, parts=tuple(p for p in whole.parts if p.first < today.value))
+    simulated = load(streams, stop="2024-02-02").f.level.values
+    settled = files()
+    fake.about[name] = whole
+    first, flow = read_at("2024-02-02 05:01")
+    second, later = read_at("2024-02-02 05:02")
+    assert (first, second) == (1, 1), "the day that goes on, and none of those before"
+    np.testing.assert_array_equal(flow[: len(simulated)], simulated)
+    np.testing.assert_array_equal(later[: len(simulated)], simulated)
+    assert settled < files() and len(files() - settled) == 2, "another run may be about to read the first"
+    monkeypatch.setattr(store, "UNUSED", -1.0)
+    read_at("2024-02-02 05:03")
+    assert files() == settled
