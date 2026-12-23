@@ -36,7 +36,7 @@ class Streams:
 def messages(record: Record) -> list[tuple[str, dict[str, Any]]]:
     if record.kind not in ("fill", "order"):
         return []
-    body, of = record.body, rows.instrument(record.body["instrument"])
+    body, of = record.body, rows.where(record.body["instrument"])
     whose = {"timestamp": rows.iso(record.time), "symbol": of["symbol"], "exchange": of["exchange"]}
     if record.kind == "fill":
         leverage = body["held"] * body["price"] / body["equity"] if body["equity"] else 0.0

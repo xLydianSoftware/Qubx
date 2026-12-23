@@ -1,6 +1,7 @@
 """What stands beside a live run: its copy, its sinks, and how it ends. Trading waits for none of them."""
 
 import asyncio
+import fcntl
 import logging
 import signal
 import sqlite3
@@ -16,7 +17,7 @@ from qx.live import seen
 from qx.live.control import Actions, Control
 from qx.live.live import Live
 from qx.live.sinks import Delivery, Exports, Sink
-from qx.live.store import Store
+from qx.live.store import Record, Store
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,12 @@ LOOK = 0.25  # seconds
 EVERY = 60 * 10**9  # between two records of the account
 OFTEN = 5 * 10**9  # between two looks at how it is
 STUCK = 30 * 10**9  # without a look for so long, it is not ready
+DEAD = 300 * 10**9  # nor for so long, alive: the first decision may have to compile
+GROWS = ("account", "health")  # records that nobody needs for long
+KEPT = 7 * 86_400 * 10**9  # how long they stay
+
+
+NEVER = 2**62  # the id of a record that is in no journal
 
 
 class Beside:
@@ -50,14 +57,21 @@ class Beside:
         self.deliveries = [Delivery(path, sink) for sink in sinks]
         self.control = Control(control, name) if control else None
         if self.control:
-            self.control.ready = self.ready
+            self.control.ready, self.control.alive = self.ready, self.alive
         self._why = "its time is over"
         self._ready = (0, False)  # when it looked, and what it found
         self._broken: Exception | None = None
 
     @contextmanager
     def store(self) -> Generator[Store]:
-        """The journal of the run, with everything beside it at work, until the run has ended and all has arrived."""
+        """
+        The journal of the run, with everything beside it at work, until the run has ended and all has arrived. No other
+        run can have it meanwhile.
+        """
+        with _alone(self.path):
+            yield from self._at_work()
+
+    def _at_work(self) -> Generator[Store]:
         if self.control:
             self.control.start()
         if self.copy:
@@ -67,13 +81,19 @@ class Beside:
             one.start()
         if self.copy:
             self.copy.start(self.path)
+        unwritten = None
         try:
             yield store
         except KeyboardInterrupt:
             store.record(time_ns(), "stop", why="a person ended it")
             raise
         except Exception as why:
-            store.record(time_ns(), "error", error=type(why).__name__, message=str(why))
+            about = {"error": type(causes(why)[0]).__name__, "message": "; ".join(map(str, causes(why)))}
+            try:
+                store.record(time_ns(), "error", **about)
+            except sqlite3.Error:
+                logger.exception("the journal cannot say how the run ended")
+                unwritten = Record(NEVER, time_ns(), "error", about)
             raise
         else:
             store.record(time_ns(), "stop", why=self._why)
@@ -82,6 +102,7 @@ class Beside:
                 self.control.stop()
             store.close()
             for one in self.deliveries:
+                one.last = unwritten
                 one.stop()
             if self.copy:
                 self.copy.stop()  # the last, so that it knows how far the sinks are
@@ -117,6 +138,9 @@ class Beside:
                     written = now // EVERY
                     store.record(now, "account", **live.standing(now))
                     store.record(now, "health", **health)
+                    places = [store.place(one.sink.name) or 0 for one in self.deliveries]
+                    places += [self.copy.place] if self.copy else []
+                    store.forget(GROWS, now - KEPT, min(places, default=store.newest()))
             if why := self._broken or (self.copy.overtaken if self.copy else None):
                 task.cancel()
                 await asyncio.wait([task])
@@ -139,6 +163,11 @@ class Beside:
         looked, fine = self._ready
         return fine and time_ns() - looked < STUCK
 
+    def alive(self) -> bool:
+        """The thread that trades goes on. While a run starts it has not begun to."""
+        looked, _ = self._ready
+        return not looked or time_ns() - looked < DEAD
+
     def _exports(self) -> dict[str, list[str]]:
         return next((sink.exports for sink in (d.sink for d in self.deliveries) if isinstance(sink, Exports)), {})
 
@@ -159,3 +188,19 @@ class Beside:
 
         loop.call_soon_threadsafe(run)
         return future
+
+
+@contextmanager
+def _alone(path: str | Path) -> Generator[None]:
+    """The lock is on a file of its own: SQLite loses its own when one who has the journal open opens it once more."""
+    with Path(f"{path}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as why:
+            raise RuntimeError(f"another run is using {path}") from why
+        yield
+
+
+def causes(why: BaseException) -> list[BaseException]:
+    """The errors that a group is made of, or the one itself."""
+    return [one for each in why.exceptions for one in causes(each)] if isinstance(why, BaseExceptionGroup) else [why]

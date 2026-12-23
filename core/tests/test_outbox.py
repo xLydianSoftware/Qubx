@@ -18,6 +18,8 @@ from qx.orders import AMEND, CANCEL_ALL, CANCEL_TAG, LIMIT
 from test_engine import market
 from test_live import PaperVenue, window
 
+LOTS = {f"X:C{i}": 0.001 for i in range(9)}
+
 SECOND = 10**9
 FINE, BAD = Network(slow=1.0), Network(lost=0.2, doubled=0.3, slow=4.0)
 M = market(100, 2)
@@ -113,7 +115,7 @@ class Desk:
     def __init__(self, loop, exchange):
         self.loop, self.exchange = loop, exchange
         self.hear: Callable[[Trade], None] = lambda trade: None
-        self.ledger = Ledger(exchange, loop.clock, on_trade=lambda trade: self.hear(trade), on_end=self._over)
+        self.ledger = Ledger(exchange, loop.clock, LOTS, on_trade=lambda trade: self.hear(trade), on_end=self._over)
         self.why: dict[int, str] = {}
         loop.run_until_complete(self.ledger.start())
         self.running = loop.create_task(self.ledger.run())
@@ -135,7 +137,7 @@ class Desk:
         async def answered():
             for c in commands:
                 while self.why.get(c.id, "never arrived") == "never arrived":
-                    self.ledger.place(Placed(c.id, c.instrument, c.qty - self.ledger.qty[c.instrument], None))
+                    self.ledger.place(Placed(c.id, c.instrument, c.qty - self.ledger.qty.get(c.instrument, 0.0), None))
                     while self.ledger.working:
                         await asyncio.sleep(0.1)
 

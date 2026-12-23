@@ -18,6 +18,7 @@ from given import given
 from qx import Stream
 from qx.data import Frames, Tail
 from qx.live import binance, loop
+from qx.live.begun import about
 from qx.live.beside import Beside
 from qx.live.binance_data import Binance
 from qx.live.contract import Contract
@@ -150,7 +151,7 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
     def begin(tail, path, kept=None):
         venue = Paper(tail, 100_000.0, kept)
         session = Session(strategy, tail.window, venue, Dies(path, cuts))
-        session.start()
+        session.start(about(strategy, tail.instruments))
         return tail, venue, session
 
     tail, venue, session = begin(tail, path)
@@ -383,12 +384,15 @@ def test_the_feed_fills_the_gap_and_reads_messages(fake, monkeypatch):  # noqa: 
     feed = binance.Feed(tail, Flips().data())
     start = NOW.value // 10**6
 
-    async def bars_since(rest, symbol, step, since):
-        opened = np.arange(max(start, since // 10**6), start + 5 * 60_000, 60_000)[:2]  # two bars an answer
+    async def bars_since(rest, symbol, step, since, until, count):
+        opened = np.arange(since // 10**6, until // 10**6, 60_000)
+        assert len(opened) == count <= 2
         row = lambda t: [t, 10, 12, 9, 11, 5, t + 59_999, 50, 0 if t == start + 60_000 else 3, 1, 10, 0]
         return np.array([row(t) for t in opened], dtype=float).reshape(-1, 12)
 
     monkeypatch.setattr(binance, "_bars", bars_since)
+    monkeypatch.setattr(binance, "MOST", 2)
+    monkeypatch.setattr(binance, "_now", lambda: NOW.value + 6 * MINUTE + 9 * 10**9)  # the sixth is not settled yet
     asyncio.run(feed.catch_up(NOBODY))
     t = NOW.value + 5 * MINUTE
     assert not tail.gate.open(t) and tail.gate.open(t + MINUTE)
@@ -511,7 +515,7 @@ def test_the_connection_is_closed_when_the_run_ends(fake, monkeypatch):  # noqa:
 
     async def trade():
         slow: Any = Slow()
-        session: Any = SimpleNamespace(strategy=None)
+        session: Any = SimpleNamespace(strategy=None, store=None)
         venue: Any = SimpleNamespace(now=time_ns(), waits=False)
         tail = Tail(Flips().data(), BOTH, "1D", NOW, wait="0s")
         await loop.Deciding(session, tail, slow, venue, Every("1s")).trade(time_ns() + 1_100_000_000)

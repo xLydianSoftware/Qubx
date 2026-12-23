@@ -3,7 +3,9 @@
 from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, TypedDict
 
+from qx.live.feed import Counts
 from qx.live.standing import Standing
+from qx.market import Instrument
 from qx.strategy import AnyStrategy
 
 # gets the book, the orders and, if the strategy has one, the state
@@ -31,12 +33,14 @@ class Pulse(TypedDict):
     waiting: int  # events that came since the engine last took some, when it did
     late: list[str]  # streams with data that should be here
     delay: float | None  # seconds from when the last decision was due until it was made
+    connections: Counts  # since the start
     heard: dict[str, dict[str, int]]  # by exchange and stream, up to when it is known
 
 
 class Live(Protocol):
     strategy: AnyStrategy
     names: tuple[str, ...]
+    instruments: tuple[Instrument, ...]
     paused: bool  # it makes no decisions; what it holds and its open orders stay
 
     def trade(self, stop: int) -> Coroutine[Any, Any, None]:

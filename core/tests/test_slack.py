@@ -68,3 +68,33 @@ def test_people_are_told_once_and_nothing_is_lost(slack, tmp_path):
         ("#runs", ":checkered_flag: [bot] Strategy has stopped in test"),
     ]
     assert "*Error Message*: `no network`" in came[-2][2]["blocks"][0]["text"]["text"]
+
+
+def test_trouble_is_told_and_what_happens_every_day_is_not(slack, tmp_path):
+    url, came, _ = slack
+    path = tmp_path / "a.db"
+    one = Delivery(path, Slack("token", "bot", "#runs", errors="#errors", environment="test", url=url), (0.05,))
+    one.start()
+    store = Store(path)
+    for k in range(5):
+        store.record(k * MINUTE, "decision", late=[["px", f"X:{n:02}"] for n in range(12)])
+        store.record(k * MINUTE, "refused", instrument="X:A", qty=2.0, why="invalid quantity")
+        store.record(k * MINUTE, "refused", instrument="X:A", qty=2.0, why="below lot")
+    store.record(5, "message", text="no decisions from 1 until 2", trouble="missed")
+    fine = {"waiting": 0, "delay": None, "paused": False, "behind": {}}
+    for k, (trouble, raised) in enumerate([({"copy": "no answer"}, 0), ({}, 1), ({"copy": "no answer"}, 2)]):
+        store.record(k * MINUTE, "health", **fine, late=[], trouble=trouble, connections={"bars": {"raised": raised}})
+    store.record(3 * MINUTE, "health", **fine, late=["events"], trouble={"copy": "gone"}, connections={})
+    until(lambda: store.place("slack") == store.newest())
+    one.stop()
+    assert [body["text"].partition("[bot] ")[2] for _, _, body in came] == [
+        "No orders for what is late",
+        "An order was refused: invalid quantity",
+        "no decisions from 1 until 2",
+        "Something is wrong for more than a minute",
+        "Something is wrong for more than a minute",
+    ]
+    assert {body["channel"] for _, _, body in came} == {"#errors"}
+    said = [body["blocks"][0]["text"]["text"] for _, _, body in came]
+    assert "X:09 and 2 more" in said[0] and "*bars*: `sends messages that cannot be read`" in said[3]
+    assert "*copy*: `gone`" in said[4] and "events" not in said[4]

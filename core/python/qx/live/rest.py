@@ -12,6 +12,11 @@ import msgspec
 logger = logging.getLogger(__name__)
 
 
+def passes(status: int) -> bool:
+    """Whether what was refused with it may work later. Venues say 403 also to an address that asked too much."""
+    return status in (403, 408, 418, 429) or status >= 500
+
+
 class Refused(Exception):
     """The venue answered, and not with what was asked for. `body` says why."""
 
@@ -22,7 +27,7 @@ class Refused(Exception):
     @property
     def passing(self) -> bool:
         """Whether the same request may work later."""
-        return self.status in (418, 429) or self.status >= 500
+        return passes(self.status)
 
 
 class Rest:

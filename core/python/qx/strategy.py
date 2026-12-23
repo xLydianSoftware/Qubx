@@ -119,6 +119,13 @@ class Base(Generic[Seen]):
         """Live, when bars are late: "skip" leaves out the late instruments, "hold" the whole decision, for pairs."""
         return "skip"
 
+    def saved_as(self) -> str:
+        """
+        Live, the name that a journal has for this strategy and its state: that of its class. A class that is renamed
+        or moved and should go on with its journal gives the old name here.
+        """
+        return type(self).__name__
+
     def says(self, shown: Any, names: tuple[str, ...]) -> str | None:
         """
         Live, after each decision: a message to people about what `shows` returned, or nothing. It is not compiled, and

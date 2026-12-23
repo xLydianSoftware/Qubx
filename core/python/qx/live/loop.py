@@ -10,8 +10,9 @@ import pandas as pd
 
 from qx.data import Source, Tail
 from qx.data.catalog import LAKE
+from qx.live.begun import begin
 from qx.live.beside import Beside
-from qx.live.feed import Feed, LiveData, live_data
+from qx.live.feed import Feed, LiveData, connections, live_data
 from qx.live.live import Does, Open, Pulse
 from qx.live.paper import LATEST, LAYOUT, Paper
 from qx.live.session import Session
@@ -24,6 +25,8 @@ from qx.strategy import AnyStrategy, has
 
 logger = logging.getLogger(__name__)
 
+HELD_UP = 10 * 10**9  # a decision that is made so long after its time to wait is over is left out
+LISTINGS = 3600.0  # seconds between two looks at the listings
 PAPER = "paper"  # what the account of a run is saved as
 
 
@@ -57,7 +60,7 @@ def paper(
         venue = Paper(tail, capital, kept)
         session = Session(strategy, tail.window, venue, store, read_only=read_only)
         with store.step():
-            session.start()
+            session.start(begin(store, venue.now, strategy, tail.instruments))
             store.save_state(PAPER, venue.now, venue.kept())
         beside.run(Deciding(session, tail, feed, venue, every), tail.began + pd.Timedelta(duration).value)
 
@@ -107,13 +110,29 @@ def listen(
     return tail, live.feed(tail, tail.pushed)
 
 
-def next_due(every: Schedule, tail: Tail, since: int) -> int:
-    """The first decision after `since` whose data can still be waited for."""
+def next_due(every: Schedule, tail: Tail, since: int, store: Store) -> int:
+    """
+    The first decision after `since` whose data can still be waited for. That those before are left out is a `message`:
+    the run was stopped, or it or its machine stood still.
+    """
     due = after(every, since)
     if tail.gate.deadline(due) >= (now := _now()):
         return due
-    logger.warning("no decision from %s on, nothing ran then", pd.Timestamp(due))
-    return after(every, now - pd.Timedelta(tail.gate.wait).value - 1)
+    following = after(every, now - pd.Timedelta(tail.gate.wait).value - 1)
+    text = f"no decisions from {pd.Timestamp(due)} until {pd.Timestamp(following)}: it was too late for them"
+    logger.warning(text)
+    store.record(now, "message", text=text, trouble="missed")
+    return following
+
+
+async def follow_listings(tail: Tail) -> None:
+    """Until it is cancelled: which instruments an exchange has taken off since the start, or says that it will."""
+    while True:
+        await asyncio.sleep(LISTINGS)
+        try:
+            tail.gate.ends = await asyncio.to_thread(tail.listing_ends, _now())
+        except (LookupError, OSError) as why:
+            logger.warning("the listings are not known anew, those from before stay: %r", why)
 
 
 def step(session: Session, venue: Paper, due: int, late: frozenset[tuple[str, str]] = frozenset()) -> list[Command]:
@@ -159,8 +178,8 @@ class Deciding:
 
     def __init__(self, session: Session, tail: Tail, feed: Feed, venue: Paper, every: Schedule):
         self.session, self.tail, self.feed, self.venue, self.every = session, tail, feed, venue, every
-        self.strategy, self.names = session.strategy, tail.names
-        self.due = next_due(every, tail, venue.now)
+        self.strategy, self.names, self.instruments = session.strategy, tail.names, tail.instruments
+        self.due = next_due(every, tail, venue.now, session.store)
         self._delay: float | None = None
 
     @property
@@ -176,6 +195,7 @@ class Deciding:
         news, gate = asyncio.Event(), self.tail.gate
         listening = asyncio.create_task(self.feed.run(news.set))
         listening.add_done_callback(lambda task: news.set())  # so that its end is seen at once
+        looking = asyncio.create_task(follow_listings(self.tail))
         try:
             while self.due <= stop:
                 while not gate.ready(self.due, now := _now()):
@@ -186,20 +206,30 @@ class Deciding:
                     if listening.done():
                         listening.result()
                     hear(self.session, self.tail, self.venue, self.due)
+                if now > gate.deadline(self.due) + HELD_UP:
+                    self.due = next_due(self.every, self.tail, self.due - 1, self.session.store)
+                    continue
                 late = gate.open(self.due)
                 sent = step(self.session, self.venue, self.due, late)
                 self._delay = (_now() - self.due) / 1e9
                 logger.info("%s: %d orders, %d late", pd.Timestamp(self.due), len(sent), len(late))
-                self.due = after(self.every, self.due)
+                self.due = next_due(self.every, self.tail, self.due, self.session.store)
         finally:
-            listening.cancel()
-            await asyncio.wait([listening])  # until its connection is closed
+            for task in (listening, looking):
+                task.cancel()
+            await asyncio.wait([listening, looking])  # until the connection is closed
 
     def standing(self, t: int) -> Standing:
         return self.venue.standing(t)
 
     def pulse(self, t: int) -> Pulse:
-        return Pulse(waiting=0, late=self.tail.gate.late(t), delay=self._delay, heard=self.tail.heard())
+        return Pulse(
+            waiting=0,
+            late=self.tail.gate.late(t),
+            delay=self._delay,
+            connections=connections(self.feed),
+            heard=self.tail.heard(),
+        )
 
     def orders(self) -> list[Open]:
         return self.venue.orders()

@@ -156,13 +156,23 @@ impl Kernel {
         Ok(())
     }
 
-    fn decide_at(&mut self, time: i64) {
-        self.engine.decide_at(time);
+    fn decide_at(&mut self, time: i64, late: Vec<bool>) -> PyResult<()> {
+        if late.len() != self.engine.venue.specs.len() {
+            return Err(PyValueError::new_err("`late` has a value for each instrument"));
+        }
+        self.engine.decide_at(time, late);
+        Ok(())
     }
 
     fn pay(&mut self, cashflows: DatedColumns) -> PyResult<()> {
         let n = self.engine.venue.specs.len();
         self.engine.pay(dated(cashflows, n)?);
+        Ok(())
+    }
+
+    fn settle(&mut self, settlements: DatedColumns) -> PyResult<()> {
+        let n = self.engine.venue.specs.len();
+        self.engine.settle(dated(settlements, n)?);
         Ok(())
     }
 

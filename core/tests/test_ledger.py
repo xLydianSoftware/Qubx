@@ -11,6 +11,7 @@ from qx.live.ledger import Ledger
 from qx.live.session import Unexplained
 
 A, B = "X:A", "X:B"
+LOTS = {A: 1.0, B: 1.0}
 FINE = Network()
 BAD = Network(lost=0.15, doubled=0.2, slow=4.0, silent=40.0)
 WORST = Network(lost=0.4, doubled=0.5, slow=12.0, silent=8.0)
@@ -19,28 +20,30 @@ WORST = Network(lost=0.4, doubled=0.5, slow=12.0, silent=8.0)
 class Desk:
     """A venue, our ledger of it, and what the ledger told."""
 
-    def __init__(self, loop, network=FINE, seed=0):
+    def __init__(self, loop, network=FINE, seed=0, lots=LOTS):
         self.venue = FakeExchange(loop.clock, network, seed)
         self.told = []
         self.ledger = Ledger(
             self.venue,
             loop.clock,
+            lots,
             on_trade=lambda trade: self.told.append(("trade", trade.order, trade.qty)),
             on_rest=lambda id, price: self.told.append(("rests", id, price)),
             on_end=lambda id, why: self.told.append(("end", id, why)),
         )
 
 
-def play(script, network=FINE, seed=0):
+def play(script, network=FINE, seed=0, lots=LOTS):
     """Runs `script(desk)` beside the ledger."""
     loop = Instant()
 
     async def both():
-        desk = Desk(loop, network, seed)
+        desk = Desk(loop, network, seed, lots)
         running = asyncio.create_task(desk.ledger.run())
         acting = asyncio.create_task(script(desk))
         await asyncio.wait([running, acting], return_when=asyncio.FIRST_COMPLETED)
         running.cancel()
+        await asyncio.wait([running])
         if not acting.done():
             acting.cancel()
             running.result()
@@ -188,10 +191,17 @@ def test_an_amend_that_arrives_after_we_stopped_waiting_counts():
     assert play(script).told == [("rests", 1, 99.0), ("rests", 1, 98.0)]
 
 
-def test_a_position_nobody_can_explain_stops_the_run():
+@pytest.mark.parametrize("trades", [0, 1, 400])
+def test_a_position_nobody_can_explain_stops_the_run_whatever_rests(trades):
     async def script(desk):
+        desk.ledger.place(Placed(1, A, 1000.0, 99.0))
+        desk.ledger.place(Placed(2, B, 1000.0, 99.0))
         await asyncio.sleep(1)
-        desk.venue.held[A] = 5.0
+        desk.venue.held[A] += 5.0
+        for _ in range(trades):
+            desk.venue.hit(1, 1.0)
+            desk.venue.hit(2, 1.0)
+            await asyncio.sleep(0.7)
         await asyncio.sleep(1000)
 
     with pytest.raises(Unexplained, match="we hold"):
@@ -231,3 +241,55 @@ def test_a_request_that_comes_too_late_does_nothing():
     venue = FakeExchange(lambda: 10, FINE, 0)
     with pytest.raises(Refused, match="too late"):
         venue._place(Placed(1, A, 1.0, 99.0), 9)
+
+
+def test_a_maker_in_a_bad_network_is_not_stopped_without_a_reason():
+    async def script(desk):
+        chance, orders = random.Random(1), range(1, 400)
+        for id in orders:
+            desk.ledger.place(Placed(id, A, chance.choice([-1, 1]) * 5.0, 99.0))
+            for _ in range(4):
+                await asyncio.sleep(chance.uniform(0, 5))
+                desk.venue.hit(id, chance.randint(1, 3))
+            desk.ledger.cancel(id)
+        await asyncio.sleep(300)
+
+    desk = play(script, BAD)
+    assert desk.ledger.qty == {A: desk.venue.held[A]} and not desk.ledger.working
+
+
+def test_a_trade_that_only_a_late_list_has_is_found_and_not_asked_for_all_the_time(caplog):
+    asked = []
+
+    async def script(desk):
+        listed, tell = desk.venue.trades, desk.venue._tell
+
+        async def later(since):
+            asked.append(since)
+            return [t for t in await listed(since) if t.time <= desk.venue.clock() - 500 * 10**9]
+
+        desk.venue.trades, desk.venue._tell = later, lambda news: tell(news) if isinstance(news, Report) else None
+        desk.ledger.place(Placed(1, A, 1.0, 99.0))
+        await asyncio.sleep(1)
+        desk.venue.hit(1, 1.0)
+        await asyncio.sleep(600)
+
+    desk = play(script)
+    assert desk.told[-2:] == [("trade", 1, 1.0), ("end", 1, "")] and desk.ledger.qty == {A: 1.0}
+    assert len(asked) < 120
+    assert "order 1 filled 1 lots and we know of 0" in caplog.text
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_parts_of_a_large_order_add_up(seed):
+    async def script(desk):
+        chance = random.Random(seed)
+        desk.ledger.place(Placed(1, A, 1e7, 99.0))
+        await asyncio.sleep(1)
+        while not desk.venue.orders[1].ended:
+            desk.venue.hit(1, round(chance.randint(1, 3 * 10**6) * 0.1, 1))
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(1)
+
+    desk = play(script, lots={A: 0.1})
+    assert desk.told[-1] == ("end", 1, "") and desk.ledger.qty == {A: pytest.approx(1e7)}

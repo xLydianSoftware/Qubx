@@ -2,12 +2,14 @@
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from qx.data.tail import last_known
+from qx.live.begun import tell_lost
 from qx.live.exchange import Trade
 from qx.live.live import Does
 from qx.live.outbox import Outbox
@@ -34,11 +36,25 @@ def tell(store: Store, t: int, strategy: AnyStrategy, shown: Any, names: tuple[s
         store.record(t, "message", text=text)
 
 
-def last_prices(market: Market) -> np.ndarray:
-    """Of each instrument, from its last bar with a trade; NaN if the window has none."""
-    close = market.bars.close.values
-    last = len(close) - 1 - np.isfinite(close[::-1]).argmax(axis=0)
-    return close[last, np.arange(close.shape[1])]
+def with_last(prices: np.ndarray, names: Sequence[str], before: Mapping[str, float]) -> np.ndarray:
+    """`prices`, and where nobody has traded for so long that there is none, the last one `before`."""
+    return np.where(np.isnan(prices), [before.get(name, np.nan) for name in names], prices)
+
+
+def checked(strategy: AnyStrategy) -> None:
+    """Raises when a strategy cannot run live."""
+    strategy.check()
+    name = type(strategy).__name__
+    if strategy.late() not in ("skip", "hold"):
+        raise ValueError(f"{name}.late() gives {strategy.late()!r}; it can be 'skip' or 'hold'")
+    if has(strategy, "axes") and strategy.late() == "skip":
+        raise ValueError(f"{name} remembers more than instruments: with late bars it can only 'hold'")
+
+
+def without_orders(late: Iterable[tuple[str, str]], names: tuple[str, ...]) -> set[str]:
+    """The instruments that a decision sends nothing for: all, if what is late is one value for all."""
+    stale = {instrument for _, instrument in late}
+    return stale if stale <= set(names) else set(names)
 
 
 class Unexplained(RuntimeError):
@@ -61,6 +77,7 @@ class Session:
     paused: bool = False  # makes no decisions
     _state: dict[str, Saved] = field(default_factory=dict)
     _next_id: int = 1
+    _lost: set[str] = field(default_factory=set)  # saved state that the strategy has no more, and that this was told
     _shown: dict[str, float] | None = None  # the positions last written to the journal
     _held: dict[str, float] = field(default_factory=dict)  # those of the last decision and the fills since
     _equity: float = 0.0
@@ -70,18 +87,15 @@ class Session:
 
     @property
     def name(self) -> str:
-        return type(self.strategy).__name__
+        return self.strategy.saved_as()
 
-    def start(self) -> None:
+    def start(self, about: Mapping[str, Any] | None = None) -> None:
         """
         Saved state plus the account as it is. No trading is replayed. The record may lack its end, if it is a copy and
-        the machine was lost: then the venue's trades of our orders say how we came to what we hold.
+        the machine was lost: then the venue's trades of our orders say how we came to what we hold. `about`: what else
+        the journal says of this start.
         """
-        self.strategy.check()
-        if self.strategy.late() not in ("skip", "hold"):
-            raise ValueError(f"{self.name}.late() gives {self.strategy.late()!r}; it can be 'skip' or 'hold'")
-        if has(self.strategy, "axes") and self.strategy.late() == "skip":
-            raise ValueError(f"{self.name} remembers more than instruments: with late bars it can only 'hold'")
+        checked(self.strategy)
         saved = self.store.load_state(self.name) or {}
         account = self.venue.account()
         held = {i: q for i, q in account.qty.items() if q}
@@ -93,7 +107,7 @@ class Session:
         # the venue may know orders that our record has lost, so ids go on from its clock: ms, and one more per order
         self._next_id = max(saved.get("_next", 1), account.time // 1_000_000)
         self._held, self._equity = dict(account.qty), sum(account.equity.values())
-        self.store.record(account.time, "start", positions=held)
+        self.store.record(account.time, "start", positions=held, **(about or {}))
         logger.info("%s starts with %d positions", self.name, len(held))
         self._outbox.settle(account.time)
 
@@ -120,15 +134,14 @@ class Session:
         book, orders = self._book(t, account, market), self._desk()
         self._held, self._equity = dict(account.qty), float(book.total())
         state, called = self._remembered(market)
+        tell_lost(self.store, t, self._state.keys() - called.keys() - self._lost)
+        self._lost |= self._state.keys() - called.keys()
         decide, *_, shows = callbacks(self.strategy)
         assert decide is not None
         decide(self.strategy.params, x, book, orders, *state)
         if confined := rule(self.strategy, market):
             confine(orders, book, x.members_, *confined, True)
-        stale = {instrument for _, instrument in late}
-        if stale - set(names):
-            # what is late is one value for all
-            stale = set(names)
+        stale = without_orders(late, names)
         commands = [c for c in self._commands(orders, names) if c.instrument not in stale]
         self._remember(state, called, stale)
         if account.qty != self._shown:
@@ -216,7 +229,7 @@ class Session:
         return Book(
             qty=column(account.qty),
             avg_price=column(account.avg_price),
-            mark=last_prices(market),
+            mark=with_last(last_known(market.bars.close.values), names, account.mark),
             bid=unknown,
             ask=unknown.copy(),
             bid_size=zeros.copy(),

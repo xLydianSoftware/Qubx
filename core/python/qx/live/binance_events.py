@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from time import time_ns
 
 import msgspec
@@ -10,6 +10,7 @@ import numpy as np
 
 from qx.events import ASK, BID, CLEAR, LEVEL, QUOTE, TRADE, Events
 from qx.live.binance import SOCKET, requests, symbol
+from qx.live.feed import Counts
 from qx.live.socket import Socket
 
 BOOKS = "wss://fstream.binance.com/public/stream?streams="
@@ -84,6 +85,9 @@ class EventFeed:
                 BOOKS + topics("depth@100ms" if deep else "bookTicker"), self.hear, closed=self._forget, name="books"
             ),
         ]
+
+    def connections(self) -> Counts:
+        return {socket.name: asdict(socket.seen) for socket in self._sockets}
 
     async def run(self) -> None:
         """Until it is cancelled."""

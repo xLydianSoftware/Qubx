@@ -8,7 +8,7 @@ records to where they are looked at.
 import json
 import sqlite3
 from base64 import b64decode, b64encode
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -21,6 +21,8 @@ create table if not exists journal (
 create index if not exists journal_time on journal (kind, time);
 create table if not exists places (sink text primary key, id integer not null);
 """
+
+PATIENCE = 60.0  # seconds that a write waits for whoever else writes to the file
 
 type Saved = dict[str, float | Saved]
 
@@ -43,7 +45,7 @@ def unpacked(text: str) -> bytes:
 class Store:
     def __init__(self, path: str | Path, safe: bool = True):
         """`safe`: what is written also survives a machine that loses its power."""
-        self._db = sqlite3.connect(path, isolation_level=None)
+        self._db = sqlite3.connect(path, timeout=PATIENCE, isolation_level=None)
         self._db.executescript(
             f"pragma journal_mode = wal; pragma synchronous = {'full' if safe else 'normal'};" + SCHEMA
         )
@@ -56,7 +58,8 @@ class Store:
         try:
             yield
         except BaseException:
-            self._db.execute("rollback")
+            if self._db.in_transaction:  # a full disk has ended it already
+                self._db.execute("rollback")
             raise
         self._db.execute("commit")
 
@@ -71,6 +74,12 @@ class Store:
 
     def record(self, time: int, kind: str, **body: object) -> None:
         self._db.execute("insert into journal (time, kind, body) values (?, ?, ?)", (time, kind, json.dumps(body)))
+
+    def forget(self, kinds: Sequence[str], before: int, until: int) -> None:
+        """Deletes the records of these kinds from before that time, as far as the record `until`."""
+        places = ", ".join("?" * len(kinds))
+        which = f"delete from journal where kind in ({places}) and time < ? and id <= ?"
+        self._db.execute(which, (*kinds, before, until))
 
     def journal(self, *kinds: str) -> list[dict[str, Any]]:
         """The records of these kinds, in the order they were written."""

@@ -129,6 +129,9 @@ pub struct Engine {
     reacting: bool,
     /// Money between accounts, with the one it goes to.
     in_transit: Transit<(usize, f64)>,
+    /// Live: instruments whose data are late, and whether the last callback was a decision. It sends nothing for them.
+    late: Vec<bool>,
+    deciding: bool,
     /// We heard of a fill since the book was last valued.
     unvalued: bool,
 }
@@ -165,6 +168,8 @@ impl Engine {
             sent: Transit::new(),
             waiting: Vec::new(),
             reacting: false,
+            late: vec![false; n],
+            deciding: false,
             in_transit: Transit::new(),
             // so that the first callback finds its money
             unvalued: true,
@@ -187,7 +192,8 @@ impl Engine {
     }
 
     /// Live: the next decision, on the first row of the signals. The strategy hears of what comes after its first one.
-    pub fn decide_at(&mut self, time: i64) {
+    pub fn decide_at(&mut self, time: i64, late: Vec<bool>) {
+        self.late = late;
         (self.agenda.decisions, self.decision) = (vec![time], 0);
         self.settings.start = self.settings.start.min(time + 1);
     }
@@ -195,6 +201,11 @@ impl Engine {
     /// Live: the next payments; those before were made.
     pub fn pay(&mut self, cashflows: Dated) {
         self.agenda.cashflows = cashflows;
+    }
+
+    /// Live: the next contracts to end; those before have.
+    pub fn settle(&mut self, settlements: Dated) {
+        self.agenda.settlements = settlements;
     }
 
     /// Live: goes on where it stopped, up to `stop`.
@@ -209,6 +220,7 @@ impl Engine {
         }
         let event = self.run();
         self.reacting = event == FILL || event == ORDER;
+        self.deciding = event == DECIDE;
         if self.unvalued {
             self.look();
         }
