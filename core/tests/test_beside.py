@@ -25,7 +25,7 @@ class Nothing(Strategy):
 class Trades(Live):
     """A run that writes one record, and then ends or does what it is told to."""
 
-    strategy, names, paused = Nothing(), (), False
+    strategy, names, instruments, paused = Nothing(), (), (), False
 
     def __init__(self, store, then=None):
         self.store, self.then = store, then

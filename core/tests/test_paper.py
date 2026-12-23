@@ -18,6 +18,7 @@ from given import given
 from qx import Stream
 from qx.data import Frames, Tail
 from qx.live import binance, loop
+from qx.live.begun import about
 from qx.live.beside import Beside
 from qx.live.binance_data import Binance
 from qx.live.contract import Contract
@@ -134,7 +135,7 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
     def begin(tail, path, kept=None):
         venue = Paper(tail, 100_000.0, kept)
         session = Session(strategy, tail.window, venue, Dies(path, cuts))
-        session.start()
+        session.start(about(strategy, tail.instruments))
         return tail, venue, session
 
     tail, venue, session = begin(tail, path)

@@ -5,6 +5,7 @@ from typing import Any, Protocol, TypedDict
 
 from qx.live.feed import Counts
 from qx.live.standing import Standing
+from qx.market import Instrument
 from qx.strategy import AnyStrategy
 
 # gets the book, the orders and, if the strategy has one, the state
@@ -39,6 +40,7 @@ class Pulse(TypedDict):
 class Live(Protocol):
     strategy: AnyStrategy
     names: tuple[str, ...]
+    instruments: tuple[Instrument, ...]
     paused: bool  # it makes no decisions; what it holds and its open orders stay
 
     def trade(self, stop: int) -> Coroutine[Any, Any, None]:

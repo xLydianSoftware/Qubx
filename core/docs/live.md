@@ -99,6 +99,17 @@ nothing but that message shows it: say targets at every decision.
 
 With `read_only=True`, on bars, a run decides and writes its orders down, and sends none.
 
+**What ran** is in `start`: the strategy's class, its parameters and streams, the versions of the code, and the instruments. When the next
+start finds other parameters, streams or versions, it says so in a `message` and goes on. Another strategy is refused. A journal knows
+a strategy by the name of its class. One that was renamed or moved says that it is the same:
+
+```python
+def saved_as(self) -> str:
+    return "Trend"  # the name the class had
+```
+
+A part of the `state` that the strategy has no more is told in a `message`, and one that is new begins as `state()` says.
+
 **One run at a time** has a journal: a second one ends at its start. The lock is the file `paper.db.lock` beside it.
 
 **What is kept.** `account` and `health` stay for a week, or until every sink and the copy have them. All other kinds stay for good.

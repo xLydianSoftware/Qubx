@@ -10,6 +10,7 @@ import pandas as pd
 
 from qx.data import Source, Tail
 from qx.data.catalog import LAKE
+from qx.live.begun import begin
 from qx.live.beside import Beside
 from qx.live.feed import Feed, LiveData, connections, live_data
 from qx.live.live import Does, Open, Pulse
@@ -59,7 +60,7 @@ def paper(
         venue = Paper(tail, capital, kept)
         session = Session(strategy, tail.window, venue, store, read_only=read_only)
         with store.step():
-            session.start()
+            session.start(begin(store, venue.now, strategy, tail.instruments))
             store.save_state(PAPER, venue.now, venue.kept())
         beside.run(Deciding(session, tail, feed, venue, every), tail.began + pd.Timedelta(duration).value)
 
@@ -177,7 +178,7 @@ class Deciding:
 
     def __init__(self, session: Session, tail: Tail, feed: Feed, venue: Paper, every: Schedule):
         self.session, self.tail, self.feed, self.venue, self.every = session, tail, feed, venue, every
-        self.strategy, self.names = session.strategy, tail.names
+        self.strategy, self.names, self.instruments = session.strategy, tail.names, tail.instruments
         self.due = next_due(every, tail, venue.now, session.store)
         self._delay: float | None = None
 

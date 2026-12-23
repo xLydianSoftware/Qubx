@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from qx.data.tail import last_known
+from qx.live.begun import tell_lost
 from qx.live.exchange import Trade
 from qx.live.live import Does
 from qx.live.outbox import Outbox
@@ -75,6 +76,7 @@ class Session:
     paused: bool = False  # makes no decisions
     _state: dict[str, Saved] = field(default_factory=dict)
     _next_id: int = 1
+    _lost: set[str] = field(default_factory=set)  # saved state that the strategy has no more, and that this was told
     _shown: dict[str, float] | None = None  # the positions last written to the journal
     _held: dict[str, float] = field(default_factory=dict)  # those of the last decision and the fills since
     _equity: float = 0.0
@@ -84,12 +86,13 @@ class Session:
 
     @property
     def name(self) -> str:
-        return type(self.strategy).__name__
+        return self.strategy.saved_as()
 
-    def start(self) -> None:
+    def start(self, about: Mapping[str, Any] | None = None) -> None:
         """
         Saved state plus the account as it is. No trading is replayed. The record may lack its end, if it is a copy and
-        the machine was lost: then the venue's trades of our orders say how we came to what we hold.
+        the machine was lost: then the venue's trades of our orders say how we came to what we hold. `about`: what else
+        the journal says of this start.
         """
         checked(self.strategy)
         saved = self.store.load_state(self.name) or {}
@@ -103,7 +106,7 @@ class Session:
         # the venue may know orders that our record has lost, so ids go on from its clock: ms, and one more per order
         self._next_id = max(saved.get("_next", 1), account.time // 1_000_000)
         self._held, self._equity = dict(account.qty), sum(account.equity.values())
-        self.store.record(account.time, "start", positions=held)
+        self.store.record(account.time, "start", positions=held, **(about or {}))
         logger.info("%s starts with %d positions", self.name, len(held))
         self._outbox.settle(account.time)
 
@@ -130,6 +133,8 @@ class Session:
         book, orders = self._book(t, account, market), self._desk()
         self._held, self._equity = dict(account.qty), float(book.total())
         state, called = self._remembered(market)
+        tell_lost(self.store, t, self._state.keys() - called.keys() - self._lost)
+        self._lost |= self._state.keys() - called.keys()
         decide, *_, shows = callbacks(self.strategy)
         assert decide is not None
         decide(self.strategy.params, x, book, orders, *state)

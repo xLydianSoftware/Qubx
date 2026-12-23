@@ -129,19 +129,22 @@ class Running:
             "engine": packed(self.kernel.kept()),
         }
 
-    def resume(self, kept: dict[str, Any], window: Callable[[int], Market]) -> None:
+    def resume(self, kept: dict[str, Any], window: Callable[[int], Market]) -> set[str]:
         """
         Goes on where another one stopped; `window` gives the market of its last decision. The books begin unknown: an
-        order that rests keeps its place, and fills by what they show first.
+        order that rests keeps its place, and fills by what they show first. Returns the state that the strategy has no
+        more; what it has besides begins as `state()` says.
         """
         if tuple(kept["names"]) != self.names:
             raise ValueError(f"the run began with {', '.join(kept['names'])}, not with {', '.join(self.names)}")
         self.kernel.resume(unpacked(kept["engine"]))
-        for name, saved in kept["state"].items():
-            _read(arrays(self._state)[name], saved)
+        here = arrays(self._state)
+        for name in here.keys() & kept["state"].keys():
+            _read(here[name], kept["state"][name])
         if (due := kept["decided"]) is not None:
             self._decided = int(due)
             self._x = at_one_time(signals_at(self.strategy, window(due), np.array([due])))
+        return kept["state"].keys() - here.keys()
 
     def _by_instrument(self) -> dict[str, np.ndarray]:
         """The parts of the state that have a value for each instrument."""

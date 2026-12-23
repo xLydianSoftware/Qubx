@@ -7,7 +7,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from qx.live.logs import logs
-from qx.live.rows import Row
+from qx.live.rows import Instruments, Row
 from qx.live.sinks import Unwritable
 from qx.live.store import Record
 
@@ -62,11 +62,12 @@ class Postgres:
     ):
         self.url, self.run, self.prefix, self.market = url, name, prefix, market
         self.whose = (run_id, account, strategy)
+        self.known = Instruments()
         self._made = False
         self._open: psycopg.Connection[Any] | None = None
 
     def write(self, records: list[Record]) -> None:
-        found = [(record, its) for record in records if (its := logs(record, self.market))]
+        found = [(record, its) for record in records if (its := logs(record, self.market, self.known))]
         if not found:
             return
         try:

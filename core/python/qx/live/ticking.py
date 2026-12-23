@@ -11,6 +11,7 @@ import pandas as pd
 
 from qx.data import Tail
 from qx.events import Keeper
+from qx.live.begun import begin, tell_lost
 from qx.live.beside import Beside
 from qx.live.feed import EventFeed, Feed, connections, live_data
 from qx.live.live import Does, Open, Pulse
@@ -64,10 +65,11 @@ def paper_on_events(
         events = live.events(tail.names, deep=FILLS[tuple(fills)])
         running = Running(strategy, _on_events(tail, tail.began), tail.began, capital, latency)
         paper = Ticking(strategy, tail, bars, events, running, store, Keeper(seen) if seen else None)
-        if kept:
-            paper.resume(kept)
         with store.step():
-            store.record(tail.began, "start", capital=capital)
+            about = begin(store, tail.began, strategy, running.instruments)
+            if kept:
+                paper.resume(kept)
+            store.record(tail.began, "start", capital=capital, **about)
             paper.save()
         beside.run(paper, tail.began + pd.Timedelta(duration).value)
 
@@ -88,6 +90,7 @@ class Ticking:
         self.tail, self.bars, self.events, self.running, self.store = tail, bars, events, running, store
         self.keeper = keeper
         self.strategy, self.names, self.every = strategy, running.names, strategy.schedule()
+        self.instruments = running.instruments
         self.paused = False
         self._delay: float | None = None
         self._paid: set[tuple[int, str]] = set()
@@ -114,7 +117,7 @@ class Ticking:
         self._saved = (self.now, self.store.newest())
 
     def resume(self, kept: dict[str, Any]) -> None:
-        self.running.resume(kept, lambda t: _on_events(self.tail, t))
+        tell_lost(self.store, kept["time"], self.running.resume(kept, lambda t: _on_events(self.tail, t)))
         self.began, self.now = kept["began"], kept["time"]
         self._paid = {(time, name) for time, name in kept["paid"]}
         self._held = kept["held"]

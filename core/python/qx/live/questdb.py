@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from qx.live import rows
-from qx.live.rows import Row
+from qx.live.rows import Instruments, Row
 from qx.live.sinks import Unwritable
 from qx.live.store import Record
 
@@ -88,6 +88,7 @@ class QuestDB:
         self.url, self.run = url.rstrip("/"), {k: v for k, v in run.items() if k in OF_RUN} | {"is_live": True}
         rest = {k: v for k, v in run.items() if k not in OF_RUN}
         self.custom = {"custom": json.dumps(rest)} if rest else {}
+        self.known = Instruments()
         self._made: dict[str, bool] = {}  # by table, whether it has the column `record`
 
     def write(self, records: list[Record]) -> None:
@@ -95,17 +96,19 @@ class QuestDB:
         for record in records:
             if record.kind == "account":
                 stats = {"type": "stats"} | self.custom
-                found += [("qubx.metrics", record.time, row | stats) for row in rows.metrics(record)]
+                found += [("qubx.metrics", record.time, row | stats) for row in rows.metrics(record, self.known)]
             elif record.kind == "health":
                 found += [("qubx.health", record.time, row | {"type": "health"}) for row in rows.health(record)]
             elif record.kind == "shown":
                 shown = {"type": "shown"} | self.custom
-                found += [("qubx.metrics", record.time, row | shown) for row in rows.shown(record)]
+                found += [("qubx.metrics", record.time, row | shown) for row in rows.shown(record, self.known)]
                 for name, part in record.body["tables"].items():
-                    found += [(f"{self.run['strategy']}_{name}", record.time, row) for row in rows.table(part)]
+                    found += [
+                        (f"{self.run['strategy']}_{name}", record.time, row) for row in rows.table(part, self.known)
+                    ]
             elif record.kind == "fill":
-                found.append(("qubx.deals", record.time, rows.deal(record) | {"record": record.id}))
-            elif record.kind == "order" and (row := rows.signal(record)):
+                found.append(("qubx.deals", record.time, rows.deal(record, self.known) | {"record": record.id}))
+            elif record.kind == "order" and (row := rows.signal(record, self.known)):
                 found.append(("qubx.signals", record.time, row | {"record": record.id}))
         for table, _, row in found:
             if table not in self._made:

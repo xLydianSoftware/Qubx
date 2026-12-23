@@ -12,11 +12,13 @@ import pytest
 import qx
 import redis
 from qx.data import Tail
+from qx.live import rows
 from qx.live.csv_files import Csv
+from qx.live.logs import logs
 from qx.live.postgres import Postgres
 from qx.live.questdb import TABLES, QuestDB, line
 from qx.live.sinks import Delivery
-from qx.live.store import Store
+from qx.live.store import Record, Store
 from qx.live.streams import Streams
 from servers import needs_docker, server, until
 from test_data import fake  # noqa: F401
@@ -85,6 +87,7 @@ def test_questdb_has_the_tables_that_dashboards_read(day):
         records = Store(path).after(0, most=-1)
         kinds = {table: rows(f"select count() from '{table}'") for table in (*TABLES, "flips_legs")}
         for again in (db, QuestDB(db.url, RUN)):
+            again.known.learn(r.body for r in records if r.kind == "start")
             again.write(records)
         until(lambda: rows("select count() from wal_tables() where sequencerTxn > writerTxn") == [[0]])
         assert {table: rows(f"select count() from '{table}'") for table in kinds} == kinds
@@ -132,6 +135,7 @@ def test_a_table_that_was_there_is_left_as_it_is(day, caplog):
         columns = "(timestamp timestamp, symbol symbol, amount double)"
         old = f"create table 'qubx.deals' {columns} timestamp(timestamp) partition by day wal"
         until(lambda: made(db, old), 30.0)
+        db.known.learn(Store(path).journal("start"))
         for _ in range(2):
             db.write(records)
         count = "select count(), count(record) from 'qubx.deals'"
@@ -250,3 +254,13 @@ def works(what) -> bool:
     except psycopg.Error:
         return False
     return True
+
+
+def test_what_an_instrument_is_comes_from_the_start_and_not_from_its_name():
+    known = rows.Instruments()
+    dated, inverse = "BINANCE.UM:BTCUSDT_251226", "BINANCE.CM:BTCUSD_PERP"
+    known.learn([{"instruments": {dated: {"base": "BTC", "quote": "USDT"}, inverse: {"base": "BTC", "quote": "USD"}}}])
+    assert known.row(dated) == {"symbol": "BTCUSDT_251226", "exchange": "BINANCE.UM", "asset": "BTC", "quote": "USDT"}
+    fill = {"instrument": inverse, "qty": 1.0, "price": 9.0, "fee": -0.1, "maker": False, "order": 1}
+    assert rows.deal(Record(2, 0, "fill", fill), known)["fee_currency"] == "USD"
+    assert logs(Record(2, 0, "fill", fill), "SWAP", known)["executions"][0]["commissions_quoted"] == "USD"

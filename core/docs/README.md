@@ -54,7 +54,7 @@ The engine calls what a strategy defines and nothing else has a meaning. Its fie
 | `decide`, `on_fill`, `on_data`, `on_order` | while the run goes on | orders, written into `orders` |
 | `wakes(d)` | at the start, with `on_data` | which rows call it |
 | `shows(x, book)` | after each decision | numbers to keep, as `result.shown` |
-| `late()`, `says()`, `axes()`, `tags()` | mostly live | see their help texts |
+| `late()`, `says()`, `saved_as()`, `axes()`, `tags()` | mostly live | see their help texts |
 
 - **Callbacks see one row.** The engine copies the row of a decision into the arrays of `x`. There is no other row to read by
   mistake, and a simulation reads what a live run would.

@@ -6,6 +6,7 @@ from threading import Event, Thread
 from time import monotonic, time_ns
 from typing import Protocol, runtime_checkable
 
+from qx.live.rows import Instruments
 from qx.live.store import Record, Store
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,13 @@ class Sink(Protocol):
         """
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class Knows(Protocol):
+    """A sink whose rows say what an instrument is and what its price is in."""
+
+    known: Instruments
 
 
 @runtime_checkable
@@ -79,11 +87,15 @@ class Delivery:
         store = Store(self.path, safe=False)
         place = store.place(self.sink.name)
         assert place is not None
+        if isinstance(self.sink, Knows):
+            self.sink.known.learn(store.journal("start"))
         failed, said = 0, 0.0
         while True:
             last = self._stop.is_set()
             try:
                 while records := store.after(place):
+                    if isinstance(self.sink, Knows):
+                        self.sink.known.learn(r.body for r in records if r.kind == "start")
                     self._write(store, records)
                     place = records[-1].id
                     store.reached(self.sink.name, place)
