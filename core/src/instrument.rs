@@ -25,6 +25,8 @@ pub struct Instrument {
     pub tiers: Vec<(f64, f64)>,
     /// Fee for being liquidated.
     pub liquidation: f64,
+    /// Trades in sessions, which open with an auction; otherwise a minute without trades is only quiet.
+    pub auctions: bool,
 }
 
 const GRID_TOLERANCE: f64 = 1e-9;

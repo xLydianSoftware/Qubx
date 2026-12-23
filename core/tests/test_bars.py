@@ -208,14 +208,11 @@ def test_marketable_limit_takes_the_price_and_not_its_limit():
     assert not r.fills.maker[0]
 
 
-@pytest.mark.parametrize("between", [(), (None,)])
-def test_a_resting_limit_that_the_open_gaps_through_fills_at_the_open(between):
-    m = market(FLAT, *between, (90, 96, 89, 95))
-    r = run(m, {0: lambda b, o: o.limit(0, 1.0, 95.0)})
-    assert fills(r) == [(60 + 60 * len(between), 1.0, 90)]  # nobody traded at 95 before
-    assert r.fills.maker[0]
-    r = run(market(FLAT, *between, (110, 111, 99, 100)), {0: lambda b, o: o.limit(0, -1.0, 105.0)})
-    assert fills(r) == [(60 + 60 * len(between), -1.0, 110)]
+def test_only_an_auction_fills_a_resting_limit_at_the_open():
+    rows = FLAT, None, (95, 96, 94, 95)
+    bid = {0: lambda b, o: o.limit(0, 1.0, 98.0)}
+    assert fills(run(market(*rows), bid)) == [(120, 1.0, 98)]  # a quiet minute
+    assert fills(run(market(*rows, instrument=replace(BTC, auctions=True)), bid)) == [(120, 1.0, 95)]
 
 
 def test_stop_fills_at_its_price_on_a_path_and_at_the_price_after_a_jump():

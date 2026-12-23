@@ -78,7 +78,7 @@ def test_risk_is_what_the_stop_loses_and_each_side_has_its_own_distance():
     exits = (stop(0.1, short=0.5), take(lambda d: 0 * d.px.close + 30, long=None))
     assert trades([100, 90], [1, NAN], size=risk(0.01), exits=exits) == [("A", 100, 100), ("A", -100, 90)]
     assert trades([100, 105], [-1, NAN], size=risk(0.01), exits=exits) == [("A", -200, 100), ("A", 200, 105)]
-    assert trades([100, 69], [-1, NAN], size=risk(0.01), exits=exits)[1] == ("A", 200, 69)
+    assert trades([100, 69], [-1, NAN], size=risk(0.01), exits=exits)[1] == ("A", 200, 70)
     assert trades([100, 130], [1, NAN], size=risk(0.01), exits=exits) == [("A", 100, 100)]
     assert trades([100, 90], [1, NAN], size=risk(0.01, most=0.05), exits=exits)[0] == ("A", 50, 100)
 
@@ -99,9 +99,10 @@ def test_places_go_to_the_strongest_and_a_size_can_be_split_over_the_positions()
 
 def test_limits_rest_until_the_next_signal():
     entry = limits((0.1, 0.2), (0.25, 0.75))
-    # bids at 90 and 80 fill once the price has traded through them, at the open that did
-    assert trades([100, 90, 80, 79], [1, NAN, NAN, NAN], entry=entry) == [("A", 277.777, 80), ("A", 937.5, 79)]
-    assert trades([100, 89, 95, 70], [1, NAN, 0, NAN], entry=entry) == [("A", 277.777, 89), ("A", -277.777, 95)]
+    bids = [("A", 277.777, 90), ("A", 937.5, 80)]
+    # a bid fills once the price has traded through it
+    assert trades([100, 90, 80, 79], [1, NAN, NAN, NAN], entry=entry) == bids
+    assert trades([100, 89, 95, 70], [1, NAN, 0, NAN], entry=entry) == [bids[0], ("A", -277.777, 95)]
 
 
 def test_a_position_ends_by_age_or_by_a_condition():

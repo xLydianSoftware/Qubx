@@ -62,6 +62,7 @@ class Instrument:
     `base`, `quote`: what is traded and what its price is in, by the exchange's names, such as BTC and USDT.
     `lot`: the smallest step of a quantity. Quantities are coins; with a `multiplier`, contracts of so many.
     `account`: the account that holds it, in the currency it settles in.
+    `auctions`: it trades in sessions, so after a break a resting order fills at the opening price instead of its own.
     `tick_from`: a price and the coarser tick that applies from it on.
     `tiers`: the margin a position must keep, as pairs of a notional and the share of what is above it. An account that
     has less is liquidated: its orders are cancelled, its positions closed at the last price for the fee `liquidation`.
@@ -77,6 +78,7 @@ class Instrument:
     taker: float = math.nan
     maker: float = math.nan
     account: str = "main"
+    auctions: bool = False
     tick_from: tuple[float, float] | None = None
     fee_cap: float | None = None
     tiers: tuple[tuple[float, float], ...] = ()
