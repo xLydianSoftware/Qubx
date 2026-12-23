@@ -50,6 +50,31 @@ def heard_from(script, seconds: float, monkeypatch, **options):
     return asyncio.run(play())
 
 
+def test_every_connection_carries_the_headers(monkeypatch):
+    monkeypatch.setattr(sockets, "SHORTEST", 0.02)
+    asked = []
+
+    class Drops(WSListener):
+        def on_ws_connected(self, transport):
+            transport.disconnect()
+
+    def take(request):
+        asked.append(request.headers.get("Authorization"))
+        return Drops()
+
+    async def play():
+        server = await ws_create_server(take, "127.0.0.1", 0)
+        address = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        running = asyncio.create_task(Socket(address, lambda m, t: None, headers={"Authorization": "Bearer x"}).run())
+        await asyncio.sleep(0.3)
+        running.cancel()
+        await asyncio.wait([running])
+        server.close()
+
+    asyncio.run(play())
+    assert len(asked) > 1 and set(asked) == {"Bearer x"}
+
+
 def text(transport, message: bytes, last=True, kind=WSMsgType.TEXT):
     transport.send(kind, message, fin=last)
 

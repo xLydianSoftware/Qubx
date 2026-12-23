@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from picows import (
@@ -45,6 +45,7 @@ class Socket:
 
     After `silence` seconds without traffic it asks for a sign of life, with the text `ping` or, without one, the
     protocol's own; after as many again it connects anew. Any traffic counts as one: not every venue answers.
+    `headers` go with every request to connect, such as an authorization.
     """
 
     def __init__(
@@ -58,10 +59,12 @@ class Socket:
         ping: str | None = None,
         apart: float = 0.0,
         name: str = "socket",
+        headers: Mapping[str, str] | None = None,
     ):
         self.address, self.hear, self.hello = address, hear, hello
         self.opened, self.closed = opened, closed
         self.silence, self.ping, self.apart, self.name = silence, ping, apart, name
+        self.headers = headers or {}
         self.seen = Seen()
         self._transport: WSTransport | None = None
 
@@ -97,6 +100,7 @@ class Socket:
             # one for each connection
             lambda: _Listener(self),
             self.address,
+            extra_headers=self.headers,
             enable_auto_ping=True,
             auto_ping_idle_timeout=self.silence,
             auto_ping_reply_timeout=self.silence,
