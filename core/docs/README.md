@@ -52,6 +52,7 @@ The engine calls what a strategy defines and nothing else has a meaning. Its fie
 | `signals(d)` | once in a simulation, at each decision live | a NamedTuple of arrays |
 | `state(d)` | at the start, of a `StatefulStrategy` | its memory, a NamedTuple of arrays |
 | `decide`, `on_fill`, `on_data`, `on_order` | while the run goes on | orders, written into `orders` |
+| `members(d)`, `leaves()` | with the signals | who may be traded when, see [The universe](#the-universe) |
 | `wakes(d)` | at the start, with `on_data` | which rows call it |
 | `shows(x, book)` | after each decision | numbers to keep, as `result.shown` |
 | `late()`, `says()`, `axes()`, `tags()` | mostly live | see their help texts |
@@ -66,6 +67,30 @@ The engine calls what a strategy defines and nothing else has a meaning. Its fie
 - **A callback that reads outside an array raises.** That check costs 1 to 2% of a run, and about 20% of one whose small `on_data`
   is called for every quote.
 - **`Chain`** writes the methods for you from a list of stages: universe, signal, size, entry, exits. It is a `Strategy` like any other.
+
+## The universe
+
+The `universe` of a run is what the strategy sees; `members` says who of those it may open at each time:
+
+```python
+def members(self, d):
+    return universe.top(ts.mean(d.px.quote_volume, "30D"), 30)
+
+
+def leaves(self):
+    return "wait"
+```
+
+The history of a coin that comes in is there already. For one that is no member, or no member any more, orders only reduce what is held,
+and others are refused as "not in the universe". Entries that rest are cancelled; stops stay. The position itself:
+
+| `leaves()` | It is closed | Orders of the strategy until then |
+|---|---|---|
+| `"close"`, the default | at the decision that finds it no member, with the tag `LEFT` | none |
+| `"wait"` | when the strategy closes it | may reduce it, and one that would turn it closes it |
+| `"change"` | when the strategy wants any other position | a market order or a target closes it whole |
+
+It is one function, `membership.confine`, after every callback, in a simulation and live.
 
 ## Where the code is
 

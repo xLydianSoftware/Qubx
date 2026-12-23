@@ -4,7 +4,7 @@ import asyncio
 import gc
 import sys
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Thread
 from time import time_ns
 from types import SimpleNamespace
@@ -105,6 +105,22 @@ class Anything(qx.StatefulStrategy):
                     orders.cancel_all(i)
 
 
+@dataclass(frozen=True)
+class Comes(Anything):
+    """The same orders, while the instruments come and go."""
+
+    how: str
+
+    def members(self, d):
+        return d.px.close > d.px.open
+
+    def leaves(self):
+        return self.how
+
+
+COMES = [Comes("close"), Comes("wait"), Comes("change")]
+
+
 class Dies(Store):
     """
     The process ends at the last write of a step, once at each of these times: in the first step of a decision, which
@@ -168,7 +184,7 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
     return fills, venue, session.store
 
 
-@pytest.mark.parametrize("strategy", [Flips(), Anything()])
+@pytest.mark.parametrize("strategy", [Flips(), Anything(), *COMES])
 def test_paper_does_what_the_simulation_does(walk, tmp_path, strategy):
     day = qx.load(Flips().data(), BOTH, NOW, "2024-02-02")
     hours = np.repeat(NOW.value + 60 * MINUTE * np.arange(1, 24), 2)
@@ -184,6 +200,7 @@ def test_paper_does_what_the_simulation_does(walk, tmp_path, strategy):
         assert mine[2:] == pytest.approx(his[2:])
     assert len(truth) == len(fills)
     refused = [(r["time"], r["instrument"], r["why"]) for r in store.journal("refused")]
+    assert (sum(why == "not in the universe" for _, _, why in refused) > 20) == isinstance(strategy, Comes)
     theirs = r.refused
     his_refused = zip(theirs.time.astype("M8[ns]").astype("i8"), theirs.instrument, theirs.why, strict=True)
     assert sorted(refused) == sorted(his_refused)
@@ -264,7 +281,7 @@ def test_an_order_sent_inside_a_bar_meets_only_what_is_left_of_it(walk, tmp_path
         assert mine[2:] == pytest.approx(his[2:])
 
 
-@pytest.mark.parametrize("strategy", [Flips(), Anything(), Blind()])
+@pytest.mark.parametrize("strategy", [Flips(), Anything(), Blind(), *COMES])
 @pytest.mark.parametrize("seed", range(3))
 def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path, strategy, seed):
     day = qx.load(strategy.data(), BOTH, NOW, "2024-02-02")
@@ -273,7 +290,7 @@ def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path
     rates = draw.normal(scale=0.001, size=len(hours))
     day = replace(day, cashflows=qx.Cashflows(hours, np.tile([0, 1], 23), rates))
     cuts = (NOW.value + 5 * MINUTE * draw.choice(np.arange(2, 289), 12, replace=False)).tolist()
-    ends = []
+    ends, funding = [], []
     for name, times in (("whole", ()), ("cut", cuts)):
         tail = Tail(strategy.data(), BOTH, "1D", NOW)
         fills, venue, store = trade_all_day(strategy, day, tail, tmp_path / name, times, name == "cut")
@@ -283,9 +300,14 @@ def test_a_run_that_died_at_any_moment_ends_like_one_that_did_not(walk, tmp_path
         assert len(place) == len(sent)
         for order in sent:
             order["tag"] = place.get(order["tag"], order["tag"])
-        ends.append((fills, sent, store.journal("decision"), store.journal("refused"), venue.account(), venue.funding))
-    assert len(ends[0][0]) > 50 and any(ends[0][-1].values())
+        ends.append(
+            (fills, sent, store.journal("decision"), store.journal("refused"), replace(venue.account(), funding={}))
+        )
+        funding.append(venue.funding)
+    assert len(ends[0][0]) > 50 and any(funding[0].values())
     assert ends[0] == ends[1]
+    # what was held is reckoned back from now, over more or fewer fills
+    assert funding[0] == pytest.approx(funding[1], rel=1e-12)
 
 
 def test_a_fill_is_in_the_journal_once_its_bar_is_known(fake, tmp_path):  # noqa: F811
