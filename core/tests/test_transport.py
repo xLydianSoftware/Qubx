@@ -5,7 +5,7 @@ import time
 
 import pytest
 from aiohttp import web
-from picows import WSCloseCode, WSListener, WSMsgType, ws_create_server
+from picows import WSCloseCode, WSInvalidStatusError, WSListener, WSMsgType, ws_create_server
 from qx.live import socket as sockets
 from qx.live.rest import Refused, Rest
 from qx.live.socket import Socket
@@ -206,3 +206,37 @@ def test_a_refusal_keeps_what_the_venue_said():
     assert why.status == 429 and why.passing and b"slow down" in why.body and again == 1 and at >= 1.0
     ((why, _),) = answers((400, b"no such symbol", {}))
     assert not why.passing and "no such symbol" in str(why)
+
+
+def refused_with(status: int, monkeypatch):
+    """The socket's `seen` after a while at a venue that answers every request to connect with this status."""
+    monkeypatch.setattr(sockets, "SHORTEST", 0.02)
+    monkeypatch.setattr(sockets, "REFUSED", 0.05)
+
+    async def refuse(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(f"HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".encode())
+        await writer.drain()
+        writer.close()
+
+    async def play():
+        server = await asyncio.start_server(refuse, "127.0.0.1", 0)
+        socket = Socket(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/", lambda m, t: None)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(socket.run(), 0.6)
+        server.close()
+        return socket.seen
+
+    return asyncio.run(play())
+
+
+@pytest.mark.parametrize("status", [403, 429, 500, 503])
+def test_a_venue_that_refuses_a_connection_for_now_is_asked_again(status, monkeypatch):
+    seen = refused_with(status, monkeypatch)
+    assert 2 <= seen.failed < 12 and seen.connected == 0
+
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_a_refusal_for_ever_ends_the_socket(status, monkeypatch):
+    with pytest.raises(WSInvalidStatusError):
+        refused_with(status, monkeypatch)
