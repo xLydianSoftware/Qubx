@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 from qx.live import rows
 from qx.live.rows import Row
+from qx.live.sinks import Unwritable
 from qx.live.store import Record
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,12 @@ SYMBOLS = {name for columns, *_ in TABLES.values() for name, kind in columns.ite
 KEY = re.compile(r"([ ,=\\])")
 
 
+class Refusal(RuntimeError):
+    def __init__(self, code: int, text: str):
+        super().__init__(f"QuestDB refuses ({code}): {text}")
+        self.code = code
+
+
 class QuestDB:
     """
     A sink. `run`: what tells its rows from those of others. bot_id stays the same when a run is started again and is
@@ -107,7 +114,12 @@ class QuestDB:
                 row.pop("record", None)
         if found:
             lines = [line(table, row | self.run, time) for table, time, row in found]
-            self._ask(Request(f"{self.url}/write?precision=n", "\n".join([*lines, ""]).encode()))
+            try:
+                self._ask(Request(f"{self.url}/write?precision=n", "\n".join([*lines, ""]).encode()))
+            except Refusal as why:
+                if why.code == 400:  # a line of it
+                    raise Unwritable(str(why)) from why
+                raise
 
     def close(self) -> None:
         pass
@@ -132,7 +144,7 @@ class QuestDB:
             with urlopen(request, timeout=WAITS) as answer:
                 return answer.read()
         except HTTPError as why:
-            raise RuntimeError(f"QuestDB refuses ({why.code}): {why.read().decode(errors='replace')[:300]}") from why
+            raise Refusal(why.code, why.read().decode(errors="replace")[:300]) from why
 
 
 def line(table: str, row: Row, time: int) -> str:

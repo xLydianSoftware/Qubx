@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 
 import msgspec
 import numpy as np
@@ -11,6 +12,7 @@ import pandas as pd
 
 from qx.data import Tail
 from qx.data.naming import interval_of
+from qx.live.feed import Counts
 from qx.live.rest import Rest
 from qx.live.socket import Socket
 from qx.market import Stream
@@ -53,6 +55,10 @@ class Feed:
         self.tail = tail
         self.steps = {name: _interval(name, s) for name, s in streams.items()}  # the venue's name, and the length
         self.asked = tail.first  # when funding was last asked for
+        self._socket: Socket | None = None
+
+    def connections(self) -> Counts:
+        return {self._socket.name: asdict(self._socket.seen)} if self._socket else {}
 
     async def run(self, news: Callable[[], None]) -> None:
         """Until it is cancelled. Calls `news` whenever the tail knows more."""
@@ -68,7 +74,7 @@ class Feed:
         ]
         # listening first, so that no bar closes unseen between the past and the first message
         opened = asyncio.Event()
-        socket = Socket(SOCKET + "/".join(topics), hear, opened=opened.set, silence=SILENCE, name="bars")
+        socket = self._socket = Socket(SOCKET + "/".join(topics), hear, opened=opened.set, silence=SILENCE, name="bars")
         async with requests() as rest, asyncio.TaskGroup() as tasks:
             if topics:
                 tasks.create_task(socket.run())

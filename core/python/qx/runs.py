@@ -192,7 +192,7 @@ class Run:
         which paper does not have.
 
         Started again with the same journal, it goes on. `copy`: the url of a Redis that keeps all of it under `name`,
-        by default the strategy's, so that it also goes on where the file is not. `sinks` get what is written to the
+        which no other run may have, so that it also goes on where the file is not. `sinks` get what is written to the
         journal. `control`: where people can look at it and call its actions over HTTP, as "8080" for this machine only
         or "0.0.0.0:8080". No server can delay a decision.
         `read_only`: it decides and writes its orders down, and none is sent.
@@ -211,6 +211,8 @@ class Run:
             )
         if self._own_bars():
             raise ValueError(f"paper trading fills orders on an exchange's bars, such as '1min', not {self.fills!r}")
+        if copy and not name:
+            raise ValueError("give the run a name: under that of its strategy another one would take over its copy")
         on_bars = isinstance(self.fills, str | None)
         used = {"impact": self.impact is not None, "settings": self.settings}
         used["latency"] = on_bars and self.latency != "0s"

@@ -12,7 +12,7 @@ import pandas as pd
 from qx.data import Tail
 from qx.events import Keeper
 from qx.live.beside import Beside
-from qx.live.feed import EventFeed, Feed, live_data
+from qx.live.feed import EventFeed, Feed, connections, live_data
 from qx.live.live import Does, Open, Pulse
 from qx.live.loop import HELD_UP, left_in, listen, next_due
 from qx.live.paper import LATEST, LAYOUT
@@ -50,9 +50,8 @@ def paper_on_events(
 ) -> None:
     """
     Trades live events with paper money from now on. `latency` begins when we hear of something, so it should hold the
-    whole way to the venue and back. With the journal of a run that ended,
-    however it did, it goes on, as after a lost connection: what happened in between nobody saw. `seen`: a folder for
-    the events, as `Run.paper` says.
+    whole way to the venue and back. With the journal of a run that ended, however it did, it goes on, as after a lost
+    connection: what happened in between nobody saw. `seen`: a folder for the events, as `Run.paper` says.
     """
     if tuple(fills) not in FILLS:
         raise ValueError(f"live there are these events: {', '.join(map(str, FILLS))}; not {tuple(fills)}")
@@ -199,7 +198,8 @@ class Ticking:
             late = [*late, "clock"]
         for exchange in {name.partition(":")[0] for name in self.names}:
             heard.setdefault(exchange, {})["events"] = self._heard
-        return Pulse(waiting=self._came, late=late, delay=self._delay, heard=heard)
+        fare = connections(self.bars, self.events)
+        return Pulse(waiting=self._came, late=late, delay=self._delay, connections=fare, heard=heard)
 
     def orders(self) -> list[Open]:
         return self.running.orders()

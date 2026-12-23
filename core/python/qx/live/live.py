@@ -3,6 +3,7 @@
 from collections.abc import Callable, Coroutine
 from typing import Any, Protocol, TypedDict
 
+from qx.live.feed import Counts
 from qx.live.standing import Standing
 from qx.strategy import AnyStrategy
 
@@ -31,6 +32,7 @@ class Pulse(TypedDict):
     waiting: int  # events that came since the engine last took some, when it did
     late: list[str]  # streams with data that should be here
     delay: float | None  # seconds from when the last decision was due until it was made
+    connections: Counts  # since the start
     heard: dict[str, dict[str, int]]  # by exchange and stream, up to when it is known
 
 

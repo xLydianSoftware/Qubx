@@ -64,6 +64,11 @@ def health(record: Record) -> list[Row]:
         {"metric_name": "context_status", "value": float(bool(wrong))},
         {"metric_name": "paused", "value": float(now["paused"])},
         *({"metric_name": "context_degradation", "value": 1.0, "reason": why, "scope": of} for why, of in wrong),
+        *(
+            {"metric_name": f"connection_{what}", "value": seen[what], "scope": name}
+            for name, seen in now["connections"].items()
+            for what in ("failed", "torn", "raised")
+        ),
         *({"metric_name": "behind_s", "value": s, "scope": name} for name, s in now["behind"].items()),
     ]
     if now["delay"] is not None:

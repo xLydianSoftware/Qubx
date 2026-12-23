@@ -35,11 +35,12 @@ def three_coins(fake, monkeypatch):  # noqa: F811
     fake.write("binance_perp.candles_1h", pd.concat(frames), monthly=True)
 
 
-async def last_hour(rest, symbol, step, since):
+async def last_hour(rest, symbol, step, since, until, count):
     """What the exchange answers: the bar that the lake does not have yet."""
     opened = (pd.Timestamp.now("UTC").floor("h") - HOUR).value // 10**6
     return np.array(
-        [[opened, 100, 101, 99, 100, 5, opened + 3_599_999, 500, 3, 1, 100, 0]] * (since // 10**6 <= opened)
+        [[opened, 100, 101, 99, 100, 5, opened + 3_599_999, 500, 3, 1, 100, 0]]
+        * (since // 10**6 <= opened < until // 10**6)
     )
 
 

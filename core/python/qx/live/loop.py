@@ -11,7 +11,7 @@ import pandas as pd
 from qx.data import Source, Tail
 from qx.data.catalog import LAKE
 from qx.live.beside import Beside
-from qx.live.feed import Feed, LiveData, live_data
+from qx.live.feed import Feed, LiveData, connections, live_data
 from qx.live.live import Does, Open, Pulse
 from qx.live.paper import LATEST, LAYOUT, Paper
 from qx.live.session import Session
@@ -222,7 +222,13 @@ class Deciding:
         return self.venue.standing(t)
 
     def pulse(self, t: int) -> Pulse:
-        return Pulse(waiting=0, late=self.tail.gate.late(t), delay=self._delay, heard=self.tail.heard())
+        return Pulse(
+            waiting=0,
+            late=self.tail.gate.late(t),
+            delay=self._delay,
+            connections=connections(self.feed),
+            heard=self.tail.heard(),
+        )
 
     def orders(self) -> list[Open]:
         return self.venue.orders()

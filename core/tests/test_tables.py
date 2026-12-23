@@ -36,7 +36,8 @@ def day(walk, tmp_path):  # noqa: F811
     for k in range(3):
         store.record(venue.now + k * MINUTE, "account", **account)
     behind = {"behind": {"slack": 40.0, "copy": 0.1}, "trouble": {"slack": "no answer"}}
-    store.record(venue.now, "health", waiting=3, late=["px"], delay=0.5, paused=False, **behind)
+    seen = {"bars": {"connected": 3, "failed": 2, "torn": 0, "raised": 1}}
+    store.record(venue.now, "health", waiting=3, late=["px"], delay=0.5, paused=False, connections=seen, **behind)
     legs = {"one": {"rank": 7.0}, "each": {"size": {BOTH[0]: 2.0}, "worth": {BOTH[1]: 5.0}}}
     store.record(venue.now, "shown", one={"risk": 0.5}, each={"score": {BOTH[0]: -1.5}}, tables={"legs": legs})
     return path, account
@@ -103,6 +104,9 @@ def test_questdb_has_the_tables_that_dashboards_read(day):
         assert rows(health) == [
             ["behind_s", 0.1, None, "copy"],
             ["behind_s", 40.0, None, "slack"],
+            ["connection_failed", 2.0, None, "bars"],
+            ["connection_raised", 1.0, None, "bars"],
+            ["connection_torn", 0.0, None, "bars"],
             ["context_degradation", 1.0, "data_late", "px"],
             ["context_degradation", 1.0, "sink_behind", "slack"],
             ["context_status", 1.0, None, None],

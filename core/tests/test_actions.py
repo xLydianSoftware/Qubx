@@ -246,10 +246,11 @@ def served(tmp_path):
             runs.append(Ticking(Buys(), tail, feed, Quotes(), Running(Buys(), market, now, 1000.0), store))
             beside.run(runs[0], now + 4 * 10**9)
 
-    def ask(path, body=None):
+    def ask(path, body=None, **head):
         data = None if body is None else json.dumps(body).encode()
+        head = {"Content-Type": "application/json"} | head
         try:
-            with urlopen(Request(f"http://127.0.0.1:{control.port}{path}", data), timeout=5) as answer:
+            with urlopen(Request(f"http://127.0.0.1:{control.port}{path}", data, head), timeout=5) as answer:
                 return answer.status, json.loads(answer.read())
         except HTTPError as why:
             return why.code, json.loads(why.read())
@@ -289,6 +290,8 @@ def test_people_talk_to_a_run_over_http(served, tmp_path):
     assert ask("/actions/resize", {"params": {"symbol": COIN, "size": 101}}) == (400, {"detail": "too much"})
     assert ask("/actions/nothing", {})[0] == 400 and ask("/nothing")[0] == 404
     assert ask("/actions/far", [1])[0] == 422
+    assert ask("/actions/resize", {}, Origin="http://a.page")[0] == 403
+    assert ask("/actions/resize", {}, **{"Content-Type": "text/plain"})[0] == 403
     ask("/actions/pause", {}), ask("/actions/close_positions", {})
     time.sleep(0.5)
     assert ask("/actions/get_positions", {})[1]["data"]["positions"][COIN]["quantity"] == 0.0
@@ -301,6 +304,7 @@ def test_a_silent_feed_is_late():
     run: Any = SimpleNamespace(
         tail=SimpleNamespace(gate=Gate(frozenset({("px", COIN)}), "1s"), heard=lambda: {}),
         _heard=0, _came=0, names=(COIN,), _delay=None, now=0,
+        bars=None, events=None,
     )  # fmt: skip
     assert Ticking.pulse(run, ticking.QUIET + 1)["late"] == ["px", "events"]
     run.tail.gate.closed("px", COIN, ticking.QUIET)

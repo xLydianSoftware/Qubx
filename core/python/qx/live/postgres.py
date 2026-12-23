@@ -8,6 +8,7 @@ from psycopg.types.json import Jsonb
 
 from qx.live.logs import logs
 from qx.live.rows import Row
+from qx.live.sinks import Unwritable
 from qx.live.store import Record
 
 WAITS = "-c statement_timeout=10000 -c timezone=UTC"
@@ -75,6 +76,8 @@ class Postgres:
                 for table in NUMBERS:
                     here = (row for record, its in found if record.id in new for row in its.get(table, ()))
                     self._insert(db, table, list(here))
+        except (psycopg.DataError, psycopg.IntegrityError) as why:
+            raise Unwritable(str(why)) from why
         except psycopg.Error:
             self.close()
             raise

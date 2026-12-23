@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import msgspec
 import numpy as np
@@ -13,6 +14,11 @@ from test_data import BOTH, fake  # noqa: F401, a fixture
 from test_paper import MINUTE, NOW, Flips
 
 SECOND = 10**9
+
+
+@dataclass
+class Counted:
+    connected: int = 0
 
 
 class Venue(Rest):
@@ -101,9 +107,10 @@ def test_an_instrument_of_which_the_venue_has_nothing_is_not_late(feed, clock):
 def test_a_closing_message_that_is_lost_is_asked_for_without_a_new_connection(feed, clock, monkeypatch):
     class Opens:
         def __init__(self, address, hear, opened, silence, name):
-            self.opened = opened
+            self.opened, self.name, self.seen = opened, name, Counted()
 
         async def run(self):
+            self.seen.connected += 1
             self.opened()
             await asyncio.sleep(60)
 
@@ -125,4 +132,5 @@ def test_a_closing_message_that_is_lost_is_asked_for_without_a_new_connection(fe
         await asyncio.wait([running])
 
     asyncio.run(play())
+    assert feed.connections() == {"bars": {"connected": 1}}
     assert not feed.tail.gate.open(NOW.value + 2 * MINUTE) and closes(feed, 2)[0] == [10.0, 20.0]
