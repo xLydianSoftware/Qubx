@@ -12,6 +12,7 @@ from option_maker import OptionMaker, fit
 from option_market import made_up
 from qx import Limits, Protection, simulate
 from qx.options import black, greeks, years_to
+from qx.orders import SETTLED
 
 
 @pytest.fixture(scope="module")
@@ -38,7 +39,7 @@ def test_equity_is_what_the_fills_say(day):
 
 def test_options_are_only_made_and_the_perp_only_taken(day):
     market, r = day
-    f = r.fills[r.fills.order != 0]
+    f = r.fills[r.fills.order != SETTLED]
     assert (f.maker == (f.instrument != market.names[0])).all()
 
 
@@ -52,7 +53,7 @@ def test_no_contract_is_held_beyond_the_limit(day):
 def test_the_first_expiry_is_settled(day):
     market, r = day
     ended = [i.name for i in market.instruments if i.expiry == pd.Timestamp("2026-01-05 12:00").value]
-    assert (r.fills.order == 0).any()
+    assert (r.fills.order == SETTLED).any()
     assert (r.cells.qty.loc["2026-01-05 13:00":, ended] == 0).all().all()
 
 

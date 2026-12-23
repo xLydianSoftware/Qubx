@@ -95,6 +95,6 @@ What is loaded decides how orders are matched, and `result.fidelity` says it: `b
   change of `qty * worth`.
 - **An account kept in a coin** (`Market.rates`) counts at the mark of the instrument that prices the coin.
 - **Too little margin closes an account.** For instruments with `tiers`, when its equity is below what the positions need, all its
-  orders are cancelled and all positions closed at the last price, as fills with order id -1. Equity may end below zero.
-- **What expires is settled** at the price in `Market.settlements`, as a fill with order id 0. On bars, `load` settles what an exchange
+  orders are cancelled and all positions closed at the last price, as fills with order id `qx.orders.LIQUIDATED`. Equity may end below zero.
+- **What expires is settled** at the price in `Market.settlements`, as a fill with order id `qx.orders.SETTLED`. On bars, `load` settles what an exchange
   delists at its last close.

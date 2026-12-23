@@ -15,9 +15,6 @@ from qx.market import Instrument
 from qx.orders import REDUCE_ONLY, REFUSALS, Fill
 from qx.run import DONE, ERRORS, FILL, advance
 
-NOTHING = (np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0))
-AT_ONCE = ([0], [(np.zeros(1, np.int64), np.zeros(1, np.int64))])
-
 
 class Contract:
     """Its orders and position. `clock` is the end of the last bar its orders met; what is sent later waits for it."""
@@ -36,25 +33,11 @@ class Contract:
         open, high, low, close = self._prices
         self._kernel = Kernel(
             instruments=(spec,),
-            accounts=[0],
             capital=[0.0],
-            converter=[None],
-            prices=((start, end, open, high, low, close), None),
-            rows=[],
-            cashflows=NOTHING,
-            settlements=NOTHING,
-            decisions=NOTHING[0],
-            signals=[],
-            report_at=NOTHING[0],
+            bars=(start, end, open, high, low, close),
             start=now,
             stop=now,
-            latency=(AT_ONCE, AT_ONCE),
-            leverage=[np.inf],
-            limits=[None],
-            protection=[None],
-            transfers=(0, 0.0, 0.0),
             notify_fills=True,
-            notify_orders=False,
         )
         self.book, self._desk = self._kernel.book, self._kernel.desk
         self.book["mark"][0] = last

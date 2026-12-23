@@ -151,10 +151,11 @@ def simulate(
             f"no capital for the account {', '.join(sorted(missing))}; there is some for: {', '.join(capital)}"
         )
     costly = impact_bps is not None or isinstance(spread_bps, Panel) or spread_bps != 0.0
+    bars, costs, events = None, None, None
     if not isinstance(market.prices, Table):
         if costly or latency is None:
             raise ValueError("a run on events pays the spread it sees: no spread_bps, impact_bps or latency=None")
-        prices = ([columns_of(chunk) for chunk in market.events], queue, kinds)
+        events = [columns_of(chunk) for chunk in market.events]
     else:
         if queue is not None:
             raise ValueError("bars have no queue: give the market events to match on")
@@ -162,7 +163,7 @@ def simulate(
             raise ValueError("bars do not tell when quotes traded: a protection needs events to match on")
         if latency is not None:
             _check_latency(latency, market.bars)
-        prices = (_bars(market.bars), _costs(spread_bps, impact_bps, names) if costly else None)
+        bars, costs = _bars(market.bars), _costs(spread_bps, impact_bps, names) if costly else None
     flows, ends = market.cashflows, market.settlements
     listens = first.value
     shown, signals = in_rows(x, [of for of, _ in rows.values()])
@@ -174,7 +175,12 @@ def simulate(
         accounts=[accounts[i.account] for i in market.instruments],
         capital=list(capital.values()),
         converter=[names.index(market.rates[a]) if a in market.rates else None for a in capital],
-        prices=prices,
+        bars=bars,
+        costs=costs,
+        instant=latency is None,
+        events=events,
+        queue=queue,
+        wakes=kinds,
         rows=[(of.time, np.ascontiguousarray(of.instrument), whose) for of, whose in rows.values()],
         cashflows=(flows.time, flows.instrument, flows.rate),
         settlements=(ends.time, ends.instrument, ends.price),

@@ -377,6 +377,7 @@ def _refused(columns: dict[str, np.ndarray], names: tuple[str, ...]) -> pd.DataF
     """There can be a hundred million, so the texts are categories."""
     out = pd.DataFrame(columns)
     out["time"] = pd.DatetimeIndex(out["time"])
-    for column, texts in ("instrument", names), ("why", ("", *REFUSALS.values())):
+    out["why"] = np.searchsorted(sorted(REFUSALS), out.why)
+    for column, texts in ("instrument", names), ("why", [REFUSALS[k] for k in sorted(REFUSALS)]):
         out[column] = pd.Categorical.from_codes(out[column], texts).remove_unused_categories()
     return out
