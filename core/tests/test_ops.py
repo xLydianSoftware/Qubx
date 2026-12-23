@@ -234,3 +234,10 @@ def test_a_basket_is_one_column():
     np.testing.assert_array_equal(two[:], [[3.0, 3.0], [np.nan, 3.5]])
     with pytest.raises(LookupError, match="no X:D"):
         x.baskets({"d": {"X:D": 1}})
+
+
+@pytest.mark.parametrize("ties", ["average", "min", "max", "first", "dense"])
+def test_order_places_equal_cells_as_pandas_does(ties):
+    x = np.array([[3.0, 1.0, np.nan, 3.0, 2.0], [1.0, 1.0, 1.0, np.nan, np.nan], [np.nan] * 5])
+    panel = Panel(x, np.arange(3), tuple("abcde"))
+    np.testing.assert_array_equal(cs.order(panel, ties).values, pd.DataFrame(x).rank(axis=1, method=ties).to_numpy())

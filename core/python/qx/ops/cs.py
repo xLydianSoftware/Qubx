@@ -17,7 +17,12 @@ def column(x: Panel, cells: np.ndarray, name: str) -> Panel:
 
 def rank(x: Panel) -> Panel:
     """Above 0 and up to 1 for the largest. Ties share their average rank."""
-    return x.through(sections.rank)
+    return x.through(sections.rank, 0, True)
+
+
+def order(x: Panel, ties: str = "average") -> Panel:
+    """1 for the smallest, 2 for the next. `ties`: "average", "min", "max", "first" (column order) or "dense"."""
+    return x.through(sections.rank, sections.TIES.index(ties), False)
 
 
 def place(x: Panel) -> Panel:

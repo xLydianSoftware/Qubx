@@ -23,15 +23,23 @@ def tie_end(row, order, first):
     return end
 
 
+# what equal cells get: the mean, the least or the most of their places, places in column order, or one place together
+TIES = ("average", "min", "max", "first", "dense")
+
+
 @njit(parallel=True, cache=True)
-def rank(x, out):
+def rank(x, ties, share, out):
+    """1 for the smallest known cell; with `share` divided by their number. `ties`: a place in TIES."""
     for t in prange(len(x)):
         out[t] = nan
         order = known_order(x[t])
-        first = 0
+        first = groups = 0
         while first < len(order):
             end = tie_end(x[t], order, first)
-            out[t, order[first:end]] = (first + 1 + end) / 2 / len(order)
+            groups += 1
+            for k in range(first, end):
+                place = ((first + 1 + end) / 2, first + 1.0, float(end), k + 1.0, float(groups))[ties]
+                out[t, order[k]] = place / len(order) if share else place
             first = end
 
 
