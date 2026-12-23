@@ -11,8 +11,11 @@ from qx.methods import compiled
 
 # order ids of fills the venue made itself, mirrored in src/venue.rs
 SETTLED, LIQUIDATED = 0, -1
+# the tag of fills that close what left the universe
+LEFT = -1
 # mirrored in src/order.rs
 MARKET, LIMIT, STOP, TARGET, CANCEL, CANCEL_ALL, CANCEL_TAG, TRANSFER, QUOTE_BID, QUOTE_ASK, AMEND = range(11)
+OUTSIDE, CANCEL_OPENING = 11, 12
 REDUCE_ONLY, POST_ONLY, IMMEDIATE = 16, 32, 64
 
 # news of an order; a refusal is one too
@@ -35,6 +38,7 @@ REFUSALS = {
     14: "no spread or impact",
     15: "too many messages",
     16: "frozen by the protection",
+    17: "not in the universe",
 }
 
 

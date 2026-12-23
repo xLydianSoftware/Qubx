@@ -11,6 +11,7 @@ import pandas as pd
 from qx._kernel import Kernel
 from qx.events import Events
 from qx.market import Limits, Market, Protection, Transfers
+from qx.membership import MEMBERS, rule
 from qx.memory import roomy
 from qx.panel import Panel, Rows, Table
 from qx.result import Result
@@ -71,6 +72,10 @@ def signals_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> dict
         return _over(rows, names) if names else rows
 
     read = named(strategy.signals(market)) if has(strategy, "signals") else {}
+    if has(strategy, "members"):
+        read[MEMBERS] = strategy.members(market)
+        if not isinstance(read[MEMBERS], Panel) or read[MEMBERS].values.dtype != bool:
+            raise TypeError(f"{type(strategy).__name__}.members() returns a Panel of True and False")
     return {name: aligned(name, value, market.names) for name, value in read.items()}
 
 
@@ -192,7 +197,7 @@ def simulate(
         notify_orders=callbacks(strategy).on_order is not None,
     )
     seen = Shown(shows, len(names), len(times)) if shows else None
-    go_on(strategy, kernel, shown, remembered(strategy, market)[0], compile, seen)
+    go_on(strategy, kernel, shown, remembered(strategy, market)[0], rule(strategy, market), compile, seen)
     result = Result.from_kernel(market, list(capital), kernel, strategy.tags())
     return replace(result, shown=seen.frames(times, names)) if seen else result
 

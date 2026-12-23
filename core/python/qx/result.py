@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from qx.orders import LIQUIDATED, REFUSALS, SETTLED
+from qx.orders import LEFT, LIQUIDATED, REFUSALS, SETTLED
 from qx.shown import each, load, save
 from qx.trips import trips
 
@@ -349,7 +349,7 @@ def _fills(
     out["why"] = pd.Categorical.from_codes(why, ["order", "settled", "liquidated"])
     if tags is not None:
         used, which = np.unique(columns["tag"], return_inverse=True)
-        said = {0: ""} | {tag.value: tag.name for tag in tags}
+        said = {0: "", LEFT: "LEFT"} | {tag.value: tag.name for tag in tags}
         out["tag"] = pd.Categorical.from_codes(which, [said.get(tag, str(tag)) for tag in used.tolist()])
     return out
 

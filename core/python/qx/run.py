@@ -11,6 +11,7 @@ from numba.core.errors import TypingError
 
 from qx._kernel import Kernel, addresses
 from qx.compiled import prepare
+from qx.membership import Rule, confine
 from qx.mistakes import in_words
 from qx.orders import Book, Event, Fill, News, Orders
 from qx.panel import Panel, Rows
@@ -72,7 +73,7 @@ def at_one_time(read: dict[str, Any]) -> Any:
 
 def _loop_over(advance):
     # `state` goes to every callback: `*state` would copy all arguments, 50 ns an event
-    def loop(engine, decide, on_fill, on_data, on_order, shows, desk, me, x, book, orders, state, seen):
+    def loop(engine, decide, on_fill, on_data, on_order, shows, desk, me, x, book, orders, state, seen, rule):
         fill_ref, fill_num, data_ref, data_num, order_ref = desk
         while True:
             event = advance(engine)
@@ -95,6 +96,8 @@ def _loop_over(advance):
                     on_order(me, news, x, book, orders, state)
             else:
                 return event
+            if rule is not None:
+                confine(orders, book, x.members_, rule[0], rule[1], event == DECIDE)
 
     return loop
 
@@ -123,7 +126,13 @@ def in_hand(kernel: Kernel) -> tuple[Book, Orders]:
 
 
 def go_on(
-    strategy: AnyStrategy, kernel: Kernel, x: object, state: tuple, compile: bool = True, shown: Shown | None = None
+    strategy: AnyStrategy,
+    kernel: Kernel,
+    x: object,
+    state: tuple,
+    rule: Rule | None,
+    compile: bool = True,
+    shown: Shown | None = None,
 ) -> None:
     """Runs to the kernel's stop. `state`: what the callbacks get last, or nothing. `shown`: where `shows` goes."""
     desk = kernel.desk
@@ -136,7 +145,7 @@ def go_on(
     record = recorded(shows, compile) if shown else None
     seen = (state, shown.cells, shown.count) if shown else ()
     its = state[0] if state else None
-    args = (kernel.address, decide, *hear, record, event, strategy.params, x, book, orders, its, seen)
+    args = (kernel.address, decide, *hear, record, event, strategy.params, x, book, orders, its, seen, rule)
     try:
         if compile:
             prepare(_compiled_loop, args)

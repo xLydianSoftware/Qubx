@@ -14,6 +14,7 @@ from qx.live.outbox import Outbox
 from qx.live.store import Saved, Store
 from qx.live.venue import Account, Command, Venue
 from qx.market import Market
+from qx.membership import confine, rule
 from qx.orders import TRANSFER, Book, Orders
 from qx.run import at_one_time
 from qx.shown import values_of
@@ -122,6 +123,8 @@ class Session:
         decide, *_, shows = callbacks(self.strategy)
         assert decide is not None
         decide(self.strategy.params, x, book, orders, *state)
+        if confined := rule(self.strategy, market):
+            confine(orders, book, x.members_, *confined, True)
         stale = {instrument for _, instrument in late}
         if stale - set(names):
             # what is late is one value for all

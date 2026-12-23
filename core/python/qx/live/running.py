@@ -11,6 +11,7 @@ from qx.live.contract import NOTHING
 from qx.live.live import Does, Open, resting
 from qx.live.store import packed, unpacked
 from qx.market import Market
+from qx.membership import rule
 from qx.run import at_one_time, go_on, in_hand, in_rows
 from qx.shown import Shown
 from qx.simulate import Latency, columns_of, delays, signals_at, wakes
@@ -65,6 +66,7 @@ class Running:
         )
         self.book = self.kernel.book
         self._state: Any = remembered(strategy, market)[0]
+        self._rule = rule(strategy, market)
         self._decided: int | None = None
         shows = callbacks(strategy).shows
         self._seen = Shown(shows, len(self.names), 1) if shows else None
@@ -139,7 +141,7 @@ class Running:
 
     def _run(self, until: int) -> None:
         self.kernel.run_until(until)
-        go_on(self.strategy, self.kernel, self._x, self._state, shown=self._seen)
+        go_on(self.strategy, self.kernel, self._x, self._state, self._rule, shown=self._seen)
 
 
 def _written(array: np.ndarray) -> Any:
