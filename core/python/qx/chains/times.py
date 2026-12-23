@@ -17,11 +17,11 @@ import pandas as pd
 
 from qx.chains import lengths
 from qx.chains.expression import Expr, Reads, inside
+from qx.chains.grid import SECOND
 from qx.chains.values import Value, over_time
 from qx.ops import ts
 from qx.schedule import DAY, Schedule, moment
 
-SECOND = 10**9
 WEEK = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 
 

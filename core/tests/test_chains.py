@@ -156,7 +156,7 @@ def test_replace_and_attributes():
         (lambda: U >> exit_by(after("1h")), "comes after entry_by"),
         (lambda: words.FixedLeverage(0.1, hold=True), "no 'hold'; it has: leverage, .*hold_qty"),
         (lambda: words.FixedLeverage(0.1, price="quote"), "bars have no quote"),
-        (lambda: costs(U.fees(maker=0, taker=0)), "pay funding"),
+        (lambda: U >> entry_by(market(1.0 * FixedLeverage(1))) >> costs(U.fees(maker=0, taker=0)), "pay funding"),
         (lambda: V.if_has_position_then("stay"), "wait_for_change"),
         (lambda: U >> at("8h +10min") >> entry_by(market(1.0 * FixedLeverage(1))), "inside a bar"),
         (lambda: words.at("8h", after="open"), "after='close'"),

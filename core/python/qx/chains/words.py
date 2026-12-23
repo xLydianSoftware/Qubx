@@ -18,15 +18,18 @@ def truths(x: np.ndarray | float | bool) -> np.ndarray:
 
 
 def lag(x: Value, length: str) -> Value:
-    return ts.shift(over_time(x, "lag"), length)
+    panel = over_time(x, "lag")
+    return ts.shift(panel, rows(panel, length))
 
 
 def ret(x: Value, length: str) -> Value:
-    return ts.growth(over_time(x, "ret"), length)
+    panel = over_time(x, "ret")
+    return ts.growth(panel, rows(panel, length))
 
 
 def diff(x: Value, length: str) -> Value:
-    return ts.change(over_time(x, "diff"), length)
+    panel = over_time(x, "diff")
+    return ts.change(panel, rows(panel, length))
 
 
 def ffill(x: Value) -> Value:

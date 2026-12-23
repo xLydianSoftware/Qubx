@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, overload
 
 import numpy as np
+import pandas as pd
 
 from qx.chains import lengths, words
 from qx.chains.values import Value, through
@@ -164,6 +165,15 @@ class Expr:
     def age(self) -> Term:
         """How long it has been listed."""
         return self.time - self.listed_at
+
+    def days_until(self, frame: pd.DataFrame, on: str, by: str = "symbol") -> Term:
+        """
+        Days to the instrument's next date in `frame[on]`, 0 on it. They have to be known ahead, such as unlocks by a
+        contract: nothing checks since when a date was known.
+        """
+        from qx.chains.dates import DaysUntil
+
+        return DaysUntil(self, frame, on, by)
 
     def _static(self, name: str) -> Term:
         from qx.chains.fields import Static
@@ -444,7 +454,11 @@ class Call(Expr):
             return " ".join((inside(first, say), self.name, inside(others[0], say)))
         if self.name in ("~", "-"):
             return self.name + inside(first, say)
+        if self.name.startswith("ta."):
+            first, others = wrap(0.0), list(self.of)
         said = ", ".join([*map(say, others), *(str(s) if isinstance(s, Said) else repr(s) for s in self.said)])
+        if self.name.startswith("ta."):
+            return f"{self.name}({said})"
         return f"iff({say(first)}, {said})" if self.name == "iff" else f"{inside(first, say)}.{self.name}({said})"
 
 

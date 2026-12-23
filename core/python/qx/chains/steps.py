@@ -1,12 +1,13 @@
 """The steps of a chain and what stands in them. Each says in English what it does."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields
 from typing import ClassVar, Literal, Self
 
 from qx.chains import lengths
 from qx.chains.costs import Costs
 from qx.chains.expression import Expr, Operand, wrap
+from qx.chains.fields import Home
 from qx.chains.times import Spec
 from qx.panel import Panel
 
@@ -102,6 +103,52 @@ class market(Part):
 
 
 @dataclass(frozen=True, eq=False)
+class ladder(Part):
+    """
+    Buys with a limit order that rests below the close where `entry` holds, until the next decision, and more below
+    the price that it got: `ladder(dip, size=0.01, first_below=0.02, adds=[(-0.03, 1.0), (-0.06, 2.0)])`.
+
+    `size`: what the first order is worth, as a share of the capital, or with `compound` of the equity.
+    `first_below`: how far below the close, as a share of it. `adds`: pairs of how far from the first price, and how
+    many times the first order. `raise_to_min`: what is too small for the exchange becomes just large enough.
+    """
+
+    entry: Expr
+    size: Expr
+    first_below: Expr
+    adds: tuple[tuple[float, float], ...] = ()
+    compound: bool = False
+    raise_to_min: bool = False
+
+    called = "ladder"
+
+    def __init__(
+        self,
+        entry: Expr,
+        size: Expr | float,
+        first_below: Expr | float,
+        adds: Iterable[tuple[float, float]] = (),
+        compound: bool = False,
+        raise_to_min: bool = False,
+    ):
+        given = (entry, wrap(size), wrap(first_below), tuple((float(a), float(b)) for a, b in adds))
+        for name, value in zip((f.name for f in fields(self)), (*given, compound, raise_to_min), strict=True):
+            object.__setattr__(self, name, value)
+        if any(far >= 0 or size <= 0 for far, size in self.adds):
+            raise ValueError(f"adds={list(self.adds)}: each is below the first price and buys, such as (-0.03, 1.0)")
+
+    def expressions(self) -> tuple[Expr, ...]:
+        return self.entry, self.size, self.first_below
+
+    def told(self, say: Say) -> str:
+        whose = "equity" if self.compound else "capital"
+        adds = ", ".join(f"{size:g} times that {-far:.2%} below its price" for far, size in self.adds)
+        first = f"a limit order {say(self.first_below)} of the close below it, of {say(self.size)} times the {whose}"
+        least = ", at least what the exchange takes" if self.raise_to_min else ""
+        return f"{first}{least}, where {say(self.entry)}{f'; then {adds}' if adds else ''}"
+
+
+@dataclass(frozen=True, eq=False)
 class Exit(Part):
     """What closes a position; `|` joins several, of which the first to come closes."""
 
@@ -114,18 +161,21 @@ class Exit(Part):
 
 @dataclass(frozen=True, eq=False)
 class after(Exit):
-    """Closes a position this long after the decision that opened it."""
+    """Closes a position this long after the decision that opened it, or a `part` of it, once."""
 
     age: str
+    part: float = 1.0
 
     called = "after"
 
     def __post_init__(self):
         if not lengths.ns(self.age):
             raise ValueError("after('0s') would close before it opens")
+        if not 0 < self.part <= 1:
+            raise ValueError(f"part={self.part!r}: a share of the position, above 0 and up to 1")
 
     def told(self, say: Say) -> str:
-        return f"{self.age} after it was opened"
+        return f"{f'{self.part:.4g} of it ' if self.part < 1 else ''}{self.age} after it was opened"
 
 
 @dataclass(frozen=True, eq=False)
@@ -138,6 +188,26 @@ class when(Exit):
 
     def told(self, say: Say) -> str:
         return f"when {say(self.condition)}"
+
+
+@dataclass(frozen=True, eq=False)
+class take(Exit):
+    """
+    Sells with a limit order at a price, which is worked out again at each decision: `take(U.close + 0.5 * atr)`,
+    `take(1.01 * position.avg_price)`. Several prices are for no add filled, one, two, and so on.
+    """
+
+    prices: tuple[Expr, ...]
+
+    called = "take"
+
+    def __init__(self, price: Expr | Iterable[Expr]):
+        object.__setattr__(self, "prices", (price,) if isinstance(price, Expr) else tuple(price))
+        if not self.prices:
+            raise ValueError("take([]) has no price")
+
+    def told(self, say: Say) -> str:
+        return f"at {', then '.join(map(say, self.prices))}"
 
 
 @dataclass(frozen=True, eq=False)
@@ -154,13 +224,33 @@ class Exits:
     @property
     def age(self) -> int | None:
         """The shortest, which closes first."""
-        return min((lengths.ns(one.age) for one, _ in self.each if isinstance(one, after)), default=None)
+        return min(
+            (lengths.ns(one.age) for one, _ in self.each if isinstance(one, after) and one.part == 1), default=None
+        )
+
+    def parts(self) -> list[after]:
+        """Those that close a part, the earliest first."""
+        some = [one for one, _ in self.each if isinstance(one, after) and one.part < 1]
+        return sorted(some, key=lambda one: lengths.ns(one.age))
 
     def conditions(self, side: int) -> list[Expr]:
-        return [one.condition for one, of in self.each if isinstance(one, when) and of in (0, side)]
+        """Those that need no price of the position."""
+        return [
+            one.condition
+            for one, of in self.each
+            if isinstance(one, when) and of in (0, side) and not one.condition.of_position
+        ]
+
+    def levels(self) -> list[tuple[Expr, int]]:
+        """Those that compare with one, and the side each is for."""
+        return [(one.condition, of) for one, of in self.each if isinstance(one, when) and one.condition.of_position]
+
+    def takes(self) -> list[take]:
+        return [one for one, _ in self.each if isinstance(one, take)]
 
     def expressions(self) -> tuple[Expr, ...]:
-        return tuple(one.condition for one, _ in self.each if isinstance(one, when))
+        some = [one.condition for one, _ in self.each if isinstance(one, when)]
+        return (*some, *(price for one in self.takes() for price in one.prices))
 
     def told(self, say: Say) -> str:
         whose = {0: "", 1: "a long ", -1: "a short "}
@@ -173,7 +263,9 @@ def joined(some: Exit | Exits | None) -> Exits:
     if some is None:
         return Exits()
     if not isinstance(some, Exit):
-        raise TypeError(f"{some!r} is no exit; there are after('59min'), when(condition) and by_side(long=, short=)")
+        raise TypeError(
+            f"{some!r} is no exit; there are after('59min'), when(condition), take(price) and by_side(long=, short=)"
+        )
     return Exits(((some, 0),))
 
 
@@ -249,22 +341,73 @@ class at(Step):
 
 @dataclass(frozen=True, eq=False)
 class entry_by(Step):
-    """How positions are opened: `entry_by(market(side * FixedLeverage(0.1)))`."""
+    """
+    How positions are opened: `entry_by(market(side * FixedLeverage(0.1)))`, `entry_by(ladder(...), max_entries=10)`.
 
-    tactic: market
+    `max_entries`: how many instruments have a position at once. `rank_by`: those with the highest get the free places.
+    """
+
+    tactic: market | ladder
+    max_entries: int | None = None
+    rank_by: Expr | None = None
 
     called = "entry_by"
     stage = 2
 
     def __post_init__(self):
-        if not isinstance(self.tactic, market):
-            raise TypeError(f"entry_by takes market(...), not {self.tactic!r}")
+        if not isinstance(self.tactic, market | ladder):
+            raise TypeError(f"entry_by takes market(...) or ladder(...), not {self.tactic!r}")
+        if self.max_entries is not None and self.max_entries < 1:
+            raise ValueError(f"max_entries={self.max_entries}: one at least, or None")
+        if self.rank_by is not None and self.max_entries is None:
+            raise ValueError("rank_by says who gets the free places: give max_entries too")
 
     def expressions(self) -> tuple[Expr, ...]:
-        return self.tactic.expressions()
+        return (*self.tactic.expressions(), *(() if self.rank_by is None else (self.rank_by,)))
 
     def told(self, say: Say) -> str:
-        return self.tactic.told(say)
+        most = f"; at most {self.max_entries} at once" if self.max_entries else ""
+        first = f", the highest {say(self.rank_by)} first" if self.rank_by is not None else ""
+        return f"{self.tactic.told(say)}{most}{first}"
+
+
+@dataclass(frozen=True, eq=False)
+class hedge(Step):
+    """
+    Holds one instrument against all others: `hedge(U["BTCUSDT"], ratio=1.0)`.
+
+    `ratio`: a number is how many times the worth of a position is held against it, from its entry until it is closed.
+    An expression is read whenever the hedge is traded, and is for what the positions are worth then, or with
+    `per="equity"` for the equity. `at`: the times when it is traded; without it, at each decision.
+    """
+
+    rows: Home
+    ratio: float | Expr = 1.0
+    at: str | None = None
+    per: Literal["legs", "equity"] = "legs"
+
+    called = "hedge"
+    stage = 3
+
+    def __post_init__(self):
+        if not isinstance(self.rows, Home) or not self.rows.single:
+            raise ValueError(f"hedge takes one instrument, such as U['BTCUSDT'], not {self.rows!r}")
+        if self.per not in ("legs", "equity"):
+            raise ValueError(f"per={self.per!r}: it can be 'legs' or 'equity'")
+
+    @property
+    def fixed(self) -> float | None:
+        """The ratio that is kept from an entry on."""
+        return None if isinstance(self.ratio, Expr) or self.per == "equity" else float(self.ratio)
+
+    def expressions(self) -> tuple[Expr, ...]:
+        return (self.rows, wrap(self.ratio))
+
+    def told(self, say: Say) -> str:
+        whose = "the equity" if self.per == "equity" else "what the positions are worth"
+        whose = f"{whose}, as of their entries" if self.fixed is not None else whose
+        when = f", at {self.at!r}" if self.at else ""
+        return f"with {say(self.rows)}, {say(wrap(self.ratio))} times {whose}, the other way{when}"
 
 
 @dataclass(frozen=True, eq=False)
@@ -296,14 +439,12 @@ class costs(Step):
     def __post_init__(self):
         if not isinstance(self.of, Costs):
             raise TypeError(f"costs takes U.fees(maker=, taker=) + funding(), not {self.of!r}")
-        if not self.of.funding:
-            raise ValueError("positions in perpetuals pay funding: costs(U.fees(maker=, taker=) + funding())")
 
     def told(self, say: Say) -> str:
         return str(self.of)
 
 
-ORDER: tuple[type[Step], ...] = (universe, at, entry_by, exit_by, costs)
+ORDER: tuple[type[Step], ...] = (universe, at, entry_by, hedge, exit_by, costs)
 
 
 def follow(steps: tuple[Step, ...], step: Step) -> tuple[Step, ...]:

@@ -23,12 +23,12 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 from qx.chains import lengths
 from qx.chains.expression import Expr
-from qx.chains.fields import Home, home
+from qx.chains.fields import Home, called, home
 from qx.chains.moments import Moments, entries
 from qx.chains.needs import every_part, homes, streams
 from qx.chains.reading import Reading
 from qx.chains.sets import POLICIES, Members
-from qx.chains.steps import Exits, Part, Step, at, costs, entry_by, exit_by, follow, universe
+from qx.chains.steps import Exits, Part, Step, at, costs, entry_by, exit_by, follow, hedge, universe
 from qx.chains.text import Telling
 from qx.data import Fees
 from qx.market import Market, Stream
@@ -54,6 +54,10 @@ class Chain[Seen, State](StatefulStrategy[Seen, State]):
         for x, _ in every_part(x for step in self.steps for x in step.expressions()):
             if isinstance(x, Members) and x is not self.trades:
                 raise ValueError(f"{x!r} is about the universe of the chain: put it last there")
+        paid = self.step(costs)
+        if paid and paid.of.funding != (self.home.kind == "SWAP"):
+            much = "perpetuals pay funding: costs(U.fees(maker=, taker=) + funding())"
+            raise ValueError(much if self.home.kind == "SWAP" else "only perpetuals pay funding: leave out funding()")
         self.moments()
 
     def __rshift__(self, step: Step) -> Self:
@@ -74,12 +78,20 @@ class Chain[Seen, State](StatefulStrategy[Seen, State]):
         return home(self.trades)
 
     @property
+    def entries(self) -> entry_by:
+        step = self.step(entry_by)
+        assert step is not None
+        return step
+
+    @property
     def exits(self) -> Exits:
         step = self.step(exit_by)
         return step.exits if step else Exits()
 
     def moments(self) -> Moments:
-        return Moments(entries(self.step(at), self.home.bars), self.exits.age, bool(self.exits.expressions()))
+        grid, hedged = self.home.grid, self.step(hedge)
+        traded = entries(at(hedged.at), grid) if hedged and hedged.at else None
+        return Moments(entries(self.step(at), grid), self.exits.age, bool(self.exits.expressions()), traded)
 
     def expressions(self) -> list[Expr]:
         return [x for step in self.steps for x in step.expressions()]
@@ -126,12 +138,20 @@ class Chain[Seen, State](StatefulStrategy[Seen, State]):
         return tuple(dict.fromkeys(found))
 
     def run(self, capital: float = 100_000.0, **more: Any) -> ARun:
-        """A `qx.Run` with its own instruments and fees; `more` as there."""
+        """
+        A `qx.Run` with its own instruments and fees; `more` as there. Its universe is the exchange, so what is listed
+        later joins a live run, and `members` says who may be opened. `universe=names_of` loads less for a simulation.
+        """
         from qx.runs import Run
 
-        fixed = [one.picked for one in homes([*self.expressions(), self.home])]
-        some = tuple(dict.fromkeys(name for names in fixed for name in names)) if all(fixed) else names_of
-        terms: dict[str, Any] = {"universe": some, "fees": self.fees(), **more}
+        fixed = [one.traded(self.fees() or {}) for one in homes([*self.expressions(), self.home])]
+        markets = {one.market for one in homes([*self.expressions(), self.home])}
+        if all(fixed):
+            some = tuple(dict.fromkeys(name for names in fixed for name in names))
+        else:
+            some = markets.pop() if len(markets) == 1 else names_of
+        own = {"fills": called(self.home.stream)} if ":" in self.home.prices else {}
+        terms: dict[str, Any] = {"universe": some, "fees": self.fees(), **own, **more}
         return Run(self, capital=capital, **terms)
 
     def __str__(self) -> str:
@@ -142,18 +162,23 @@ class Chain[Seen, State](StatefulStrategy[Seen, State]):
         lines = {
             "Reads": ", ".join(reads),
             "Trades": f"{say(self.trades)}; a position whose instrument leaves is {left[self.leaves()]}",
-            "Decides": told(at, f"the end of each bar of {self.home.bars}"),
+            "Decides": told(at, f"the end of each bar of {self.home.grid}"),
             "Enters": told(entry_by, ""),
+            "Hedges": told(hedge, ""),
             "Exits": ", or ".join(["a signal of 0 or of the other side", *filter(None, [told(exit_by, "")])]),
             "Pays": told(costs, "what the run says"),
         }
+        lines = {name: text for name, text in lines.items() if text}
         # after the others, which give the letters
         lines |= {f"  {name}": f"= {text}" for name, text in say.where.items()}
         return "\n".join(f"{name + ('' if name[0] == ' ' else ':'):9}{text}" for name, text in lines.items())
 
 
 def names_of(chain: Chain, start: str, stop: str) -> tuple[str, ...]:
-    """The universe of a `Run`."""
+    """
+    The universe of a run that is only simulated: what conditions on things that never change, such as `U.base`, leave
+    of an exchange.
+    """
     return chain.names(start, stop)
 
 

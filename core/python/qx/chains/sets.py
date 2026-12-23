@@ -1,6 +1,6 @@
 """Sets of instruments: `U = exchanges.perps("BINANCE.UM", bars="1h")`."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal, Self
 
@@ -13,7 +13,7 @@ from qx.chains.expression import Constant, Expr, Leaving, Reads, inside
 from qx.chains.fields import Home, Static
 from qx.chains.values import Value, over_time, through
 from qx.data import Fees
-from qx.market import Market
+from qx.market import Instrument, Market
 from qx.panel import Panel, Table
 
 
@@ -51,14 +51,14 @@ class Instruments(Home):
     def worth(self, r: Reads) -> Value:
         """Who is in it, at each time."""
         over = r.table(self.stream).close
-        there = np.array([self._lists(x.name, x.quote) for x in r.market.instruments])
+        there = np.array([self._lists(x) for x in r.market.instruments])
         who = over.like(np.broadcast_to(there, over.shape))
         return who if self.condition is None else through(np.logical_and, who, r.holds(self.condition))
 
-    def _lists(self, name: str, quote: str) -> bool:
+    def _lists(self, x: Instrument) -> bool:
         if self.picked:
-            return name in self.picked
-        return name.partition(":")[0] == self.market and (self.quoted is None or quote == self.quoted)
+            return x.name in self.picked
+        return x.exchange == self.market and self.quoted in (None, x.quote) and x.expiry is None
 
     def names(self, start: str, stop: str) -> tuple[str, ...]:
         """All that it may hold at a time between: conditions on what never changes are looked at, others are not."""
@@ -91,6 +91,25 @@ class Instruments(Home):
             some = ""
         whole = f"{self.market}{some}"
         return whole if self.condition is None else f"{whole}[{say(self.condition)}]"
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class Stocks(Instruments):
+    """Those of an exchange that no service of ours lists: `rules` are the tick, the lot and the least notional."""
+
+    rules: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def names(self, start: str, stop: str) -> tuple[str, ...]:
+        if not self.picked:
+            raise ValueError(f"nobody lists the stocks of {self.market}: pick them, U[['AAPL', 'MSFT']]")
+        return self.picked
+
+    def traded(self, fees: Mapping[str, Fees]) -> tuple[str | Instrument, ...]:
+        if self.market not in fees:
+            raise ValueError(f"nobody knows the fees of {self.market}: costs(U.fees(maker=, taker=))")
+        (tick, lot, least), fee = self.rules, fees[self.market]
+        one = Instrument("", tick, lot, least, maker=fee.maker, taker=fee.taker, auctions=True)
+        return tuple(replace(one, name=name) for name in self.names("", ""))
 
 
 # as `leaves()` says it
@@ -135,3 +154,24 @@ class exchanges:
     def perps(exchange: str, quoted: str | None = "USDT", *, bars: str, history: str = "0s") -> Instruments:
         """The perpetuals of an exchange. `quoted`: in what; None: in anything."""
         return Instruments(exchange, quoted, "SWAP", bars, history)
+
+    @staticmethod
+    def stocks(
+        exchange: str,
+        calendar: str,
+        *,
+        prices: str,
+        tick_size: float,
+        lot_size: float,
+        min_notional: float = 0.0,
+        history: str = "0s",
+    ) -> Stocks:
+        """
+        Stocks, picked by name: `exchanges.stocks("NASDAQ", "XNAS", prices="mine:daily", ...)[["AAPL", "MSFT"]]`.
+
+        `calendar`: a MIC code. There is a bar for each of its sessions, and a length of "2d" is two sessions.
+        `prices`: the table with their daily bars, dated by the day, of a source that the run is given:
+        `chain.run(sources={"mine": Frames({"daily": frame}, "1D")})`.
+        """
+        rules = tick_size, lot_size, min_notional
+        return Stocks(exchange, None, "STOCK", "1d", history, prices=prices, calendar=calendar, rules=rules)

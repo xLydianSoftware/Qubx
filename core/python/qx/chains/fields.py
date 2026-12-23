@@ -1,13 +1,16 @@
 """What is read off a set: the leaves of an expression, each with the stream it needs."""
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
 
 from qx.chains import lengths
-from qx.chains.expression import Expr, Reads, inside
+from qx.chains.expression import Constant, Expr, Reads, inside
+from qx.chains.grid import Grid
 from qx.chains.values import Value
+from qx.data import Fees
 from qx.market import Instrument, Stream
 from qx.ops import ts
 from qx.panel import Panel
@@ -26,14 +29,31 @@ class Home(Expr):
     picked: tuple[str, ...] = ()
     single: bool = False
     condition: Expr | None = None
+    # where bars come from, and the calendar of their sessions
+    prices: str = "ohlc"
+    calendar: str | None = None
+
+    @property
+    def grid(self) -> Grid:
+        return Grid(self.bars, self.calendar)
 
     @property
     def stream(self) -> Stream:
-        return Stream("ohlc", self.bars)
+        return self.stream_of(None)
+
+    def stream_of(self, timeframe: str | None) -> Stream:
+        """Its bars, or others of another length."""
+        if self.calendar and lengths.ns(timeframe or self.bars) != self.grid.length:
+            raise ValueError(f"ohlc({timeframe!r}): on the calendar of {self.calendar} there are bars of a day only")
+        return Stream(self.prices, lengths.as_pandas(timeframe) if timeframe and not self.calendar else self.grid.every)
 
     def names(self, start: str, stop: str) -> tuple[str, ...]:
         """All that it may hold at a time between."""
         raise NotImplementedError
+
+    def traded(self, fees: Mapping[str, Fees]) -> tuple[str | Instrument, ...]:
+        """What was picked by name, for a `Run`: names, or instruments that no service knows."""
+        return self.picked
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -67,7 +87,19 @@ def home(of: Expr) -> Home:
 
 def called(stream: Stream) -> str:
     """The name of a stream in `data()`."""
-    return "_".join(filter(None, (stream.name.replace(".", "_").replace(":", "_"), str(stream.every), stream.how)))
+    parts = (stream.name, str(stream.every), stream.how)
+    return re.sub(r"\W+", "_", "_".join(filter(None, parts)))
+
+
+def bar_of(x: Expr) -> int:
+    """How long the bars are that an expression goes along, in ns: the shortest that it reads."""
+    if isinstance(x, Column) and x.timeframe:
+        return lengths.ns(x.timeframe)
+    if isinstance(x, Field):
+        return x.home.grid.length
+    if not (bars := [bar_of(part) for part in x.parts() if not isinstance(part, Constant)]):
+        raise TypeError(f"{x!r} reads no bars")
+    return min(bars)
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -77,7 +109,7 @@ class Column(Field):
 
     @property
     def stream(self) -> Stream:
-        return Stream("ohlc", self.timeframe or self.home.bars)
+        return self.home.stream_of(self.timeframe)
 
     def worth(self, r: Reads) -> Value:
         return r.own(getattr(r.table(self.stream), self.name), self.of)
@@ -90,7 +122,8 @@ class Column(Field):
 class Time(Column):
     def worth(self, r: Reads) -> Value:
         table = r.table(self.stream)
-        began = np.asarray(table.starts, float)[:, None]
+        # a session begins on its own day, not when the one before it ended
+        began = np.asarray(table.end - lengths.ns(self.timeframe or self.home.bars), float)[:, None]
         n = len(table.instruments)
         return r.own(Panel(np.broadcast_to(began, (len(began), n)), table.end, table.instruments), self.of)
 
@@ -119,7 +152,9 @@ class FundingPayment(Field):
 
     @property
     def stream(self) -> Stream:
-        return Stream("funding_payment", self.home.bars, how=self.how)
+        if self.home.kind != "SWAP":
+            raise ValueError(f"{self!r}: only perpetuals pay funding")
+        return Stream("funding_payment", self.home.grid.every, how=self.how)
 
     def worth(self, r: Reads) -> Value:
         return r.own(r.table(self.stream).funding_rate, self.of)
@@ -155,7 +190,7 @@ class Static(Field):
 
     @property
     def stream(self) -> Stream:
-        return Stream("ohlc", self.home.bars)
+        return self.home.stream
 
     def worth(self, r: Reads) -> Value:
         x = np.array([self.value(i) for i in r.market.instruments])

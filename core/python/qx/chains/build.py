@@ -3,10 +3,11 @@
 from dataclasses import dataclass
 from typing import overload
 
+from qx.chains.at_ladder import LadderChain
 from qx.chains.at_market import MarketChain
 from qx.chains.chain import Chain
 from qx.chains.expression import Expr
-from qx.chains.steps import Step, entry_by, follow, universe
+from qx.chains.steps import Step, entry_by, follow, ladder, universe
 
 # this is named before there is such a class
 type Unfinished = Begun
@@ -37,4 +38,5 @@ def begin(of: Expr, step: Step) -> Chain | Begun:
 
 
 def build(steps: tuple[Step, ...]) -> Chain:
-    return MarketChain(steps)
+    tactic = next(one.tactic for one in steps if isinstance(one, entry_by))
+    return LadderChain(steps) if isinstance(tactic, ladder) else MarketChain(steps)

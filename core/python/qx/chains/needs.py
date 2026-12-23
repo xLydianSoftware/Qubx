@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from qx.chains import lengths
 from qx.chains.expression import Expr
-from qx.chains.fields import Field, Home, called, home
+from qx.chains.fields import Field, Home, called
 from qx.market import Stream
 
 
@@ -28,9 +28,10 @@ def streams(some: Iterable[Expr]) -> dict[str, Stream]:
     for x, back in every_part(some):
         if not isinstance(x, Field | Home) or (stream := x.stream) is None:
             continue
+        of = x if isinstance(x, Home) else x.home
+        bar = lengths.ns(stream.every) if isinstance(stream.every, str) else of.grid.length
         # the row at the start of a length has to be whole, and one before it for a return
-        bars = 2 * lengths.ns(str(stream.every))
-        back = max(back + x.back() + bars, lengths.ns(home(x).history if isinstance(x, Home) else x.home.history))
+        back = max(of.grid.past(back + x.back() + 2 * bar), lengths.ns(of.history))
         longest[stream] = max(longest.get(stream, 0), back)
     return {called(s): replace(s, history=f"{-(-back // 10**9)}s") for s, back in longest.items()}
 
