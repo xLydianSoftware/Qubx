@@ -140,10 +140,10 @@ class Dies(Store):
                 raise KeyboardInterrupt
 
 
-def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda path: path):
+def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda path: path, step=5 * MINUTE):
     """
     The bars and payments of `day` come in one by one. Fills, the venue and the journal. `hears`: fills are journalled
-    after every bar, as in the loop. `moves`: where the journal is after the run died.
+    after every bar, as in the loop. `moves`: where the journal is after the run died. `step`: how much comes at a time.
     """
     cuts, flows, paid = {t: 1 + k % 2 for k, t in enumerate(cuts)}, day.cashflows, []
 
@@ -154,8 +154,8 @@ def trade_all_day(strategy, day, tail, path, cuts=(), hears=False, moves=lambda 
         return tail, venue, session
 
     tail, venue, session = begin(tail, path)
-    for t in range(NOW.value + 5 * MINUTE, pd.Timestamp("2024-02-02").value + 1, 5 * MINUTE):
-        for k in np.flatnonzero((day.px.end > t - 5 * MINUTE) & (day.px.end <= t)):
+    for t in range(NOW.value + step, pd.Timestamp("2024-02-02").value + 1, step):
+        for k in np.flatnonzero((day.px.end > t - step) & (day.px.end <= t)):
             for i, name in enumerate(BOTH):
                 for stream in tail.pushed:
                     tail.add(stream, name, day.px.end[k], {c: day.px.columns[c].values[k, i] for c in PX})
