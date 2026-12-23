@@ -120,6 +120,14 @@ class Query:
                     values[row:, i] = np.nan
         return end, out
 
+    def ends(self, columns: list[str]) -> np.ndarray:
+        """Up to when the tables that give these columns have rows, for each instrument."""
+        out = np.full(self.width, np.iinfo(np.int64).min)
+        for part in self.parts:
+            tables = [self._table(part, c) for c in columns]
+            out[part.at] = min(max((p.last for p in t.parts), default=0) + t.step for t in tables)
+        return out
+
     def times(self, column: str | None = None) -> np.ndarray:
         """When there is any row, asked with a column that is read anyway."""
         if self._times is None:
@@ -155,7 +163,7 @@ class Query:
         for part in self.parts:
             by_table = defaultdict(list)
             for c in columns:
-                by_table[(part.tables[-1] if self.how else part.table_for(c, self.step)).name].append(c)
+                by_table[self._table(part, c).name].append(c)
             first, last = (self.start, self.stop) if self.edges is None else (self.edges[0], self.edges[-1])
             for table in (t for t in part.tables if t.name in by_table):
                 rows = Rows(table, part.keys, first - table.step, last - table.step, self.where)
@@ -163,6 +171,9 @@ class Query:
                 periods = [_pieces(part, blocks, names) for blocks in rows.blocks(names)]
                 out.append(Found(table, periods, names))
         return out
+
+    def _table(self, part: Answer, column: str) -> SourceTable:
+        return part.tables[-1] if self.how else part.table_for(column, self.step)
 
     def _rule(self, table: SourceTable, column: str) -> str:
         if self.how:

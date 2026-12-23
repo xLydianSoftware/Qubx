@@ -154,6 +154,11 @@ class _Rows:
         assert isinstance(table.columns, Columns)
         table.columns.read(sorted(columns))
         self.values = {c: table.columns[c].values for c in sorted(columns)}
+        # a bar inside which its table ends is not whole
+        whole = np.searchsorted(self.edges, table.columns.query.ends(sorted(columns)), side="right") - 1
+        cut = np.flatnonzero((whole >= 0) & (whole < len(table.starts)))
+        for values in self.values.values():
+            values[whole[cut], cut] = np.nan
         some = np.logical_or.reduce([~np.isnan(v) for v in self.values.values()])
         last = np.where(some.any(axis=0), len(some) - some[::-1].argmax(axis=0), 0)
         self.known = [_Known(int(self.edges[k])) for k in last]

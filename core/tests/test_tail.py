@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from dataclasses import replace
 from time import perf_counter
 
 import numpy as np
@@ -10,7 +11,7 @@ import pytest
 import qx
 from qx import Session, Stream, bars
 from qx.data import Tail
-from test_data import BOTH, fake  # noqa: F401, a fixture
+from test_data import BOTH, RULES, fake  # noqa: F401, a fixture
 
 A, B = BOTH
 MINUTE = 60 * 10**9
@@ -112,6 +113,29 @@ def test_a_lake_that_ends_early_is_a_hole_too(fake):  # noqa: F811
     now = pd.Timestamp("2024-02-03 06:00").value
     tail.add("px", A, now + MINUTE, PRICES)
     assert ("px", A) in tail.gate.open(now + MINUTE)
+
+
+@pytest.mark.parametrize(("stops", "whole"), [("05:30", "05:00"), ("06:00", "06:00")])
+def test_a_bar_that_the_lake_has_a_part_of_is_not_known(fake, stops, whole):  # noqa: F811
+    """Its minutes end inside an hour: the feed has to bring the whole of that hour."""
+    fake.write("binance_perp.flow_1m", fake.flow[fake.flow.timestamp < f"2024-02-01 {stops}"], False, RULES)
+    fake.about["binance_perp.flow_1m"] = replace(
+        fake.about["binance_perp.flow_1m"],
+        parts=tuple(
+            p for p in fake.about["binance_perp.flow_1m"].parts if p.first < pd.Timestamp("2024-02-01 07:00").value
+        ),
+    )
+    hour, now = pd.Timestamp(f"2024-02-01 {whole}"), pd.Timestamp("2024-02-01 07:00")
+    tail = Tail({"slow": Stream("flow", "1h")}, BOTH, "1D", now)
+    assert tail.since("slow", A) == tail.since("slow", B) == hour
+    flow = tail.window(now.value).slow.flow
+    assert np.isfinite(flow[flow.end == hour.value]).all() and np.isnan(flow[flow.end > hour.value]).all()
+    assert tail.gate.open(hour.value + 60 * MINUTE) == {("slow", A), ("slow", B)}
+    for name in BOTH:
+        tail.add(
+            "slow", name, np.arange(hour.value + 60 * MINUTE, now.value + 1, 60 * MINUTE), dict.fromkeys(RULES, 1.0)
+        )
+    assert not tail.gate.open(now.value) and (tail.window(now.value).slow.flow[-1] == 1.0).all()
 
 
 def test_wrong_rows_are_refused(minutes):
