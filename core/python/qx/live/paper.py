@@ -33,8 +33,8 @@ class Paper:
         self.tail, self.capital, self.funding = tail, capital, dict.fromkeys(tail.names, 0.0)
         self.deposits = capital if isinstance(capital, dict) else {"main": capital}
         self.now = tail.began
-        if odd := [s.name for s in tail.instruments if s.inverse or s.auctions]:
-            raise ValueError(f"paper trading knows only linear contracts without sessions, not {', '.join(odd)}")
+        if odd := [s.name for s in tail.instruments if s.inverse]:
+            raise ValueError(f"paper trading knows only linear contracts, not {', '.join(odd)}")
         last = self._marks(self.now)
         self.contracts = {s.name: Contract(replace(s, tiers=()), self.now, last[s.name]) for s in tail.instruments}
         self._charged: set[tuple[int, str]] = set()

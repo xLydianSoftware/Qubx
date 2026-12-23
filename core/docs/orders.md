@@ -61,9 +61,9 @@ end. One for the other side stays, so a stop can be sent together with its entry
 - **What is decided inside a bar, or arrives there later than that, waits for the close:** an order, a cancel, a new price. Whether the
   low or the high came first says how the bar ends, so nothing may use it. What takes then gets the close. An answer to a fill
   (`on_fill`, `on_order`) is no such decision and counts at once. Prices finer than the decisions make this rare.
-- **Limits and stops fill inside a bar,** at their own price or at the open if that is better for a limit and worse for a stop. A rising
-  bar goes open, low, high, close, a falling one open, high, low, close. The time of such a fill is made up, as nobody knows it: the low
-  and the high stand at one and two thirds of the bar, so in a daily bar at 08:00 and 16:00.
+- **Limits and stops fill inside a bar** at their own price. Where the open is already beyond it they fill at the open, which is better
+  for a limit and worse for a stop. A rising bar goes open, low, high, close, a falling one open, high, low, close. The time of such a
+  fill is made up, as nobody knows it: the low and the high stand at one and two thirds of the bar, so in a daily bar at 08:00 and 16:00.
 - **Costs** are the fee, `spread_bps`, and an impact that grows with the square root of the size. An order whose spread or
   impact is unknown is refused.
 
