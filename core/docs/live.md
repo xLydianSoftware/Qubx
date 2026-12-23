@@ -135,6 +135,8 @@ Nothing sends them yet. `live/exchange.py` lists what an exchange has to offer, 
 
 - each trade counts once, by its id;
 - an order without an answer is asked for by an id that we chose, also by the next run;
-- positions that the exchange reports never change ours. If they go on to differ, the run stops.
+- positions that the exchange reports never change ours. If one goes on to differ for a minute and a half, the run stops, whatever
+  orders rest;
+- amounts are counted in lots, so that the parts of an order add up.
 
 Its tests lose, double and delay every message, and end the process at every write and every request.
