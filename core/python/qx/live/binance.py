@@ -19,11 +19,14 @@ EXCHANGE = "BINANCE.UM"
 REST = "https://fapi.binance.com/fapi/v1/"
 SOCKET = "wss://fstream.binance.com/market/stream?streams="
 MOST = 1500  # bars in one answer
+AT_ONCE = 8  # requests for bars
+SETTLED = 10 * 10**9  # in the first seconds after its end the venue goes on changing the bar that a request gives
 MOST_PAYMENTS = 1000
 SILENCE = 15.0  # seconds without a message, though bars change every second
 BUSY = 1200  # of the 2400 request weights an address has a minute
 MINUTE = 60 * 10**9
 HOUR = 60 * MINUTE
+# by their length, what the venue calls them
 INTERVALS = {"1min": "1m", "5min": "5m", "15min": "15m", "1h": "1h", "4h": "4h", "1D": "1d"}
 # the lake's names for the fields of a bar, by their place in a REST answer and their name in a message
 FIELDS = {
@@ -41,11 +44,14 @@ def symbol(instrument: str) -> str:
 
 
 class Feed:
-    """Fills the tail's gaps and keeps it up to date. All streams must be prices, of the intervals the venue has."""
+    """
+    Fills the tail's gaps and keeps it up to date. All streams must be prices, of the intervals the venue has. What did
+    not come through the socket is asked for: after a new connection, and `SETTLED` after every minute.
+    """
 
     def __init__(self, tail: Tail, streams: Mapping[str, Stream]):
         self.tail = tail
-        self.steps = {name: _interval(name, s) for name, s in streams.items()}
+        self.steps = {name: _interval(name, s) for name, s in streams.items()}  # the venue's name, and the length
         self.asked = tail.first  # when funding was last asked for
 
     async def run(self, news: Callable[[], None]) -> None:
@@ -55,7 +61,11 @@ class Feed:
             if self.hear(msgspec.json.decode(message)["data"]["k"]):
                 news()
 
-        topics = [f"{symbol(i).lower()}@kline_{step}" for i in self.tail.names for step in set(self.steps.values())]
+        topics = [
+            f"{symbol(i).lower()}@kline_{step}"
+            for i in self.tail.names
+            for step in {step for step, _ in self.steps.values()}
+        ]
         # listening first, so that no bar closes unseen between the past and the first message
         opened = asyncio.Event()
         socket = Socket(SOCKET + "/".join(topics), hear, opened=opened.set, silence=SILENCE, name="bars")
@@ -65,23 +75,31 @@ class Feed:
             await self.ask_funding(rest)
             while True:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(opened.wait(), (self.asked // HOUR * HOUR + HOUR + MINUTE - _now()) / 1e9)
-                if opened.is_set():
-                    opened.clear()
-                    await self.catch_up(rest)
-                else:
+                    await asyncio.wait_for(opened.wait(), (MINUTE - (_now() - SETTLED) % MINUTE) / 1e9)
+                opened.clear()
+                await self.catch_up(rest)
+                if _now() >= self.asked // HOUR * HOUR + HOUR + MINUTE:
                     await self.ask_funding(rest)
                 news()
 
     async def catch_up(self, rest: Rest) -> None:
-        """Fetches what the tail does not know yet, up to the last bar that is over."""
-        for stream, step in self.steps.items():
-            for instrument in self.tail.names:
-                since = self.tail.since(stream, instrument).value
-                while len(answer := await _bars(rest, symbol(instrument), step, since)):
-                    end, values = _after_close(answer[:, 6]), {c: answer[:, k] for c, (k, _) in FIELDS.items()}
-                    self._tell(stream, instrument, since, end, values)
-                    since = int(end[-1])
+        """Asks for the bars that should be here by now and are not. Where the venue has none, there are none."""
+        settled, some = _now() - SETTLED, asyncio.Semaphore(AT_ONCE)
+
+        async def ask(stream: str, instrument: str, step: str, length: int, since: int, until: int) -> None:
+            for start in range(since, until, MOST * length):
+                stop = min(start + MOST * length, until)
+                async with some:
+                    answer = await _bars(rest, symbol(instrument), step, start, stop, (stop - start) // length)
+                end, values = _after_close(answer[:, 6]), {c: answer[:, k] for c, (k, _) in FIELDS.items()}
+                self._tell(stream, instrument, start, stop, end, values)
+
+        async with asyncio.TaskGroup() as asking:
+            for stream, (step, length) in self.steps.items():
+                for instrument in self.tail.names:
+                    since, until = self.tail.since(stream, instrument).value, settled // length * length
+                    if since < until:
+                        asking.create_task(ask(stream, instrument, step, length, since, until))
 
     async def ask_funding(self, rest: Rest) -> None:
         """All payments since the last time; again those of the hour before, which the venue may have told late."""
@@ -96,23 +114,25 @@ class Feed:
         if bar["x"]:
             end = _after_close(np.array([bar["T"]]))
             values = {c: np.array([float(bar[key])]) for c, (_, key) in FIELDS.items()}
-            for stream in (s for s, step in self.steps.items() if step == bar["i"]):
-                self._tell(stream, f"{EXCHANGE}:{bar['s']}", bar["t"] * 1_000_000, end, values)
+            for stream in (s for s, (step, _) in self.steps.items() if step == bar["i"]):
+                self._tell(stream, f"{EXCHANGE}:{bar['s']}", bar["t"] * 1_000_000, int(end[0]), end, values)
         return bar["x"]
 
-    def _tell(self, stream: str, instrument: str, start: int, end: np.ndarray, values: dict[str, np.ndarray]) -> None:
-        """The venue repeats the last price in a bar without trades, where the lake has nothing."""
+    def _tell(
+        self, stream: str, instrument: str, start: int, stop: int, end: np.ndarray, values: dict[str, np.ndarray]
+    ) -> None:
+        """All bars in `(start, stop]`. The venue repeats the last price in one without trades; the lake has nothing."""
         traded = values["count"] > 0
         if traded.any():
             self.tail.add(stream, instrument, end[traded], {c: v[traded] for c, v in values.items()})
-        self.tail.quiet(stream, instrument, start, int(end[-1]))
+        self.tail.quiet(stream, instrument, start, stop)
 
 
-def _interval(name: str, stream: Stream) -> str:
+def _interval(name: str, stream: Stream) -> tuple[str, int]:
     every = stream.every or interval_of(stream.name)
     if not isinstance(every, str) or every not in INTERVALS or stream.how:
         raise ValueError(f"{name}: {EXCHANGE} sends bars of {', '.join(INTERVALS)} and no others, nor with a `how`")
-    return INTERVALS[every]
+    return INTERVALS[every], pd.Timedelta(every).value
 
 
 def _until_free(headers: Mapping[str, str]) -> float:
@@ -129,12 +149,11 @@ def _now() -> int:
     return pd.Timestamp.now("UTC").value
 
 
-async def _bars(rest: Rest, name: str, step: str, since: int) -> np.ndarray:
-    """The bars that began at `since` (ns) or later and are over."""
-    asked = _now()  # a bar may end while the answer is on its way, and is not whole in it
-    answer = await rest.insist("klines", list, symbol=name, interval=step, startTime=since // 1_000_000, limit=MOST)
-    bars = np.array(answer, dtype=float).reshape(-1, 12)
-    return bars[bars[:, 6] * 1_000_000 < asked]
+async def _bars(rest: Rest, name: str, step: str, since: int, until: int, count: int) -> np.ndarray:
+    """The `count` bars from `since` to `until` (ns); fewer are cheaper for the venue."""
+    within = {"startTime": since // 1_000_000, "endTime": until // 1_000_000 - 1}
+    answer = await rest.insist("klines", list, symbol=name, interval=step, limit=count, **within)
+    return np.array(answer, dtype=float).reshape(-1, 12)
 
 
 async def _payments(rest: Rest, since: int) -> list[dict]:
