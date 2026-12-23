@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from qubx.core.metrics import TradingSessionResult, _transfer_offsets
+from qubx.core.metrics import TradingSessionResult, _transfer_offsets, split_cumulative_pnl
 from qubx.utils.results import _capital_from_meta
 
 INDEX = pd.date_range("2026-01-01", periods=4, freq="1h")
@@ -226,3 +226,88 @@ def test_transfer_moves_capital_from_source_to_destination_venue():
 def test_per_exchange_equity_reconciles_after_slicing():
     result = _two_venue_result({"BINANCE.UM": 50_000.0, "HYPERLIQUID.F": 50_000.0})
     _assert_reconciles(result[INDEX[1] :])
+
+
+def test_first_commission_after_empty_rows_is_kept():
+    running = pd.DataFrame(
+        {"X:A_PnL": [float("nan"), 0.0, 3.0, 3.0], "X:A_Commissions": [float("nan"), 5.0, 7.0, 7.0]}, INDEX
+    )
+    split = split_cumulative_pnl(running)
+    assert split["X:A_Commissions"].tolist()[1:] == [5.0, 2.0, 0.0]
+    assert split["X:A_PnL"].sum() == 3.0
+    assert split.iloc[0].isna().all()
+
+
+def test_split_keeps_the_change_over_a_gap():
+    running = pd.DataFrame({"X:A_PnL": [1.0, float("nan"), 4.0, 6.0]}, INDEX)
+    assert split_cumulative_pnl(running)["X:A_PnL"].fillna(0.0).tolist() == [1.0, 0.0, 3.0, 2.0]
+
+
+@pytest.mark.parametrize("cut", range(4))
+def test_slice_continues_the_equity_of_the_whole(cut: int):
+    log = pd.DataFrame(
+        {
+            "X:A_PnL": [1.0, 10.0, -4.0, 2.0],
+            "X:A_Commissions": [5.0, 2.0, 0.0, 1.0],
+            "X:A_Funding": [0.5, 0.7, 0.7, 1.0],
+        },
+        INDEX,
+    )
+    none = pd.DataFrame(index=INDEX[:0])
+    whole = TradingSessionResult(
+        0, "x", INDEX[0], INDEX[-1], ["X"], [], 1000.0, "USDT", None, log, none, none, none, "x"
+    )
+    part = whole[INDEX[cut] :]
+    pd.testing.assert_series_equal(part.equity, whole.equity.iloc[cut:], check_freq=False)
+    assert part.portfolio_log["X:A_Commissions"].sum() == log["X:A_Commissions"].iloc[cut:].sum()
+    paid_before = log["X:A_Funding"].iloc[cut - 1] if cut else 0.0
+    assert part.portfolio_log["X:A_Funding"].iloc[-1] == pytest.approx(1.0 - paid_before)
+
+
+@pytest.mark.parametrize("moved_at", ["2026-01-01 00:30", "2026-01-01 01:30", "2026-01-01 02:00", "2026-01-01 02:30"])
+@pytest.mark.parametrize("cut", range(4))
+def test_slice_continues_the_equity_of_each_exchange(cut: int, moved_at: str):
+    log = pd.DataFrame(
+        {
+            "A:X_PnL": [1.0, 10.0, -4.0, 2.0],
+            "A:X_Commissions": [5.0, 2.0, 0.0, 1.0],
+            "B:X_PnL": [0.0, -3.0, 5.0, 1.0],
+            "B:X_Commissions": [0.0, 1.0, 1.0, 0.0],
+        },
+        INDEX,
+    )
+    moved = _transfers(
+        [
+            {
+                "timestamp": pd.Timestamp(moved_at),
+                "from_exchange": "A",
+                "to_exchange": "B",
+                "amount": 100.0,
+                "to_amount": 100.0,
+                "status": "completed",
+            }
+        ]
+    )
+    none = pd.DataFrame(index=INDEX[:0])
+    capital = {"A": 600.0, "B": 400.0}
+    whole = TradingSessionResult(
+        0,
+        "x",
+        INDEX[0],
+        INDEX[-1],
+        ["A", "B"],
+        [],
+        capital,
+        "USDT",
+        None,
+        log,
+        none,
+        none,
+        none,
+        "x",
+        transfers_log=moved,
+    )
+    part = whole[INDEX[cut] :]
+    pd.testing.assert_frame_equal(
+        part.get_equity_per_exchange(), whole.get_equity_per_exchange().iloc[cut:], check_freq=False
+    )
