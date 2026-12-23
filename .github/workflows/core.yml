@@ -1,0 +1,40 @@
+name: Core
+
+on:
+  pull_request:
+    paths: ["core/**", ".github/workflows/core.yml"]
+  push:
+    branches: [rustcore]
+    paths: ["core/**", ".github/workflows/core.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: core
+
+jobs:
+  core:
+    name: Core (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-extras --locked
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ruff check . --output-format=github
+      - run: uv run --no-sync ty check
+      - run: cargo fmt --check
+      - run: uv run --no-sync pytest -q
