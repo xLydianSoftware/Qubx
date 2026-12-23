@@ -4,6 +4,7 @@
 |---|---|
 | this one | the parts, and what calls what |
 | [architecture.md](architecture.md) | diagrams of all of it, and in which order to read the code |
+| [glossary.md](glossary.md) | what each word means, in code and docs |
 | [time.md](time.md) | what a row's time means, what happens first, how to be sure that nothing sees the future |
 | [data.md](data.md) | how data is named, where it comes from, what is kept on disk |
 | [orders.md](orders.md) | all that `book` and `orders` have; what becomes of an order, on bars and on events |
@@ -81,7 +82,7 @@ def leaves(self):
     return "wait"
 ```
 
-The history of a coin that comes in is there already. For one that is no member, or no member any more, orders only reduce what is held,
+The history of an instrument that comes in is there already. For one that is no member, or no member any more, orders only reduce what is held,
 and others are refused as "not in the universe". Entries that rest are cancelled; stops stay. The position itself:
 
 | `leaves()` | It is closed | Orders of the strategy until then |
