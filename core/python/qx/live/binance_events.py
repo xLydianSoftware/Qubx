@@ -1,7 +1,7 @@
 """Trades and the order book of Binance's perpetuals as rows for an engine, from public endpoints."""
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from time import time_ns
 
@@ -44,7 +44,10 @@ class Change(msgspec.Struct, tag="depthUpdate", tag_field="e"):
 
 
 class Message(msgspec.Struct):
-    data: Trade | Best | Change
+    """What happened, or with an `id` what the venue says to a request of ours."""
+
+    data: Trade | Best | Change | None = None
+    error: dict[str, int | str] | None = None
 
 
 class Snapshot(msgspec.Struct):
@@ -63,6 +66,42 @@ class _Book:
     snapshot: Snapshot | None = None
 
 
+class _Topics:
+    """One kind of message of some symbols. A new connection asks in its address, an open one is told what changes."""
+
+    def __init__(
+        self, address: str, what: str, hear: Callable[[bytes, int], None], closed: Callable[[], None], name: str
+    ):
+        self.base, self.what, self.now = address, what, frozenset[str]()
+        self.socket = Socket(address, hear, opened=self._opened, closed=closed, name=name)
+        self._addressed = self.now  # whom the address asks for
+        self._possible = {self.now}  # what a connection on its way may have asked for
+
+    def follow(self, symbols: frozenset[str]) -> None:
+        before, self.now = self.now, symbols
+        if symbols:  # an address without any is none
+            self._addressed = symbols
+            self.socket.address = self.base + "/".join(self._names(symbols))
+        if self.socket.is_open():
+            self._say(symbols - before, before - symbols)
+        else:
+            self._possible.add(self._addressed)
+
+    def _opened(self) -> None:
+        possible, self._possible = self._possible - {frozenset()}, {self._addressed}
+        if possible != {self.now}:
+            self._say(self.now, frozenset().union(*possible) - self.now)
+
+    def _say(self, come: frozenset[str], gone: frozenset[str]) -> None:
+        for method, symbols in (("SUBSCRIBE", come), ("UNSUBSCRIBE", gone)):
+            if symbols:
+                request = {"method": method, "params": self._names(symbols), "id": 1}
+                self.socket.send(msgspec.json.encode(request))
+
+    def _names(self, symbols: frozenset[str]) -> list[str]:
+        return sorted(f"{symbol.lower()}@{self.what}" for symbol in symbols)
+
+
 class EventFeed:
     """
     Fills `rows` as it hears. An event happens when we hear of it, by our clock, so that all of them are in order.
@@ -78,25 +117,33 @@ class EventFeed:
         self._time = 0
         self._wanted: asyncio.Queue[str] = asyncio.Queue()
         self._read = msgspec.json.Decoder(Message, strict=False).decode
-        topics = lambda what: "/".join(f"{name.lower()}@{what}" for name in self.place)
-        self._sockets = [
-            Socket(SOCKET + topics("aggTrade"), self.hear, name="trades"),
-            Socket(
-                BOOKS + topics("depth@100ms" if deep else "bookTicker"), self.hear, closed=self._forget, name="books"
-            ),
+        self._followed = frozenset[str]()
+        self._any = asyncio.Event()
+        self._topics = [
+            _Topics(SOCKET, "aggTrade", self.hear, lambda: None, "trades"),
+            _Topics(BOOKS, "depth@100ms" if deep else "bookTicker", self.hear, self._forget, "books"),
         ]
 
     def connections(self) -> Counts:
-        return {socket.name: asdict(socket.seen) for socket in self._sockets}
+        return {topics.socket.name: asdict(topics.socket.seen) for topics in self._topics}
 
     async def run(self) -> None:
         """Until it is cancelled."""
+        await self._any.wait()
         async with requests() as rest, asyncio.TaskGroup() as tasks:
-            for socket in self._sockets:
-                tasks.create_task(socket.run())
+            for topics in self._topics:
+                tasks.create_task(topics.socket.run())
             while True:
                 name = await self._wanted.get()
                 self.take_snapshot(name, await rest.insist("depth", Snapshot, symbol=name, limit=DEEPEST))
+
+    def follow(self, names: Collection[str]) -> None:
+        before, self._followed = self._followed, frozenset(map(symbol, names))
+        self._lose(before - self._followed)
+        for topics in self._topics:
+            topics.follow(self._followed)
+        if self._followed:
+            self._any.set()
 
     def take(self) -> tuple[Events, int]:
         """What came since the last time, and the time now: all that comes later is not before it."""
@@ -117,7 +164,12 @@ class EventFeed:
 
     def hear(self, message: bytes, received: int) -> None:
         self._pass(received)
-        match self._read(message).data:
+        told = self._read(message)
+        if told.error:
+            raise ValueError(f"the venue does not take a request: {told.error}")
+        if told.data is None or told.data.s not in self._followed:
+            return
+        match told.data:
             case Trade() as t:
                 self._tell(t.s, TRADE, BID if not t.m else ASK, [(t.p, t.q)])
             case Best() as b:
@@ -129,8 +181,10 @@ class EventFeed:
     def take_snapshot(self, name: str, snapshot: Snapshot) -> None:
         self._pass(time_ns())
         book = self._books[name]
-        book.asked, book.snapshot = False, snapshot
-        self._join(name, book)
+        book.asked = False
+        if name in self._followed:
+            book.snapshot = snapshot
+            self._join(name, book)
 
     def _change(self, change: Change) -> None:
         book = self._books[change.s]
@@ -173,8 +227,13 @@ class EventFeed:
         self._time = max(self._time + 1, time)
 
     def _forget(self) -> None:
-        self._pass(time_ns())
-        for name, book in self._books.items():
+        self._lose(self._followed)
+
+    def _lose(self, names: Collection[str]) -> None:
+        if names:
+            self._pass(time_ns())
+        for name in sorted(names):
+            book = self._books[name]
             book.last, book.waiting, book.snapshot = None, [], None
             self._clear(name)
 

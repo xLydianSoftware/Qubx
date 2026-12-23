@@ -124,6 +124,8 @@ some_name = "some_package:SomeData"  # called with the other settings as a dict 
 
 - **`offers("funding")`** is asked with a table's name without venue, length and column; prices are always `ohlc`.
 - **`feed`** gets the streams as the strategy wrote them, so it also makes the bars that `every` and `how` ask for, as `load` would.
+- **`events`** is told by `follow(names)` for whom it should ask, again and again while the run goes on, and never asks for others. Who goes is
+  cleared; what was still on its way of them is left out.
 - **What a feed tells the tail:** `add` for rows that are final, `quiet` for a time without any, `pay` for funding. It begins where
   `tail.since` says, and with payments at `tail.first`, which lies before the start when a run goes on. Rows may come twice and in any order; the first
   one of its time counts, so tell none that may still change.

@@ -14,6 +14,7 @@ from qx.events import Keeper
 from qx.live.begun import begin, tell_lost
 from qx.live.beside import Beside
 from qx.live.feed import EventFeed, Feed, connections, live_data
+from qx.live.following import Following
 from qx.live.live import Does, Open, Pulse
 from qx.live.loop import HELD_UP, left_in, listen, next_due
 from qx.live.paper import LATEST, LAYOUT
@@ -117,7 +118,7 @@ class Ticking:
         self._saved = (self.now, self.store.newest())
 
     def resume(self, kept: dict[str, Any]) -> None:
-        tell_lost(self.store, kept["time"], self.running.resume(kept, lambda t: _on_events(self.tail, t)))
+        tell_lost(self.store, kept["time"], self.running.resume(kept, self._window))
         self.began, self.now = kept["began"], kept["time"]
         self._paid = {(time, name) for time, name in kept["paid"]}
         self._held = kept["held"]
@@ -126,6 +127,7 @@ class Ticking:
 
     async def trade(self, stop: int) -> None:
         due = self._next(self.now)
+        following = Following(self.running, self.events, self._window, self.now)
         listening = [asyncio.create_task(run) for run in (self.bars.run(lambda: None), self.events.run())]
         try:
             while self.now < stop:
@@ -142,11 +144,13 @@ class Ticking:
                 with self.store.step():
                     self._pay(self.now)
                     self.running.meet(happened, self.now)
+                    following.look(self.now)
                     if due is not None and self.now > self.tail.gate.deadline(due) + HELD_UP:
                         due = self._next(due - 1)
                     elif due is not None and self.tail.gate.ready(due, self.now):
-                        self._decide(due, self.now)
-                        due = self._next(due)
+                        if following.ready(due, self.now):
+                            self._decide(due, self.now, following.blind())
+                            due = self._next(due)
                     self._write()
                     # what is in the journal and what is held are of the same moment
                     if self.now - self._saved[0] > SAVE or self.store.newest() > self._saved[1]:
@@ -165,18 +169,21 @@ class Ticking:
     def _next(self, since: int) -> int | None:
         return next_due(self.every, self.tail, since, self.store) if self.every else None
 
+    def _window(self, t: int) -> Market:
+        return _on_events(self.tail, t)
+
     def _save_last(self) -> None:
         with self.store.step():
             self.save()
 
-    def _decide(self, due: int, now: int) -> None:
-        open = self.tail.gate.open(due)
+    def _decide(self, due: int, now: int, blind: list[str]) -> None:
+        open = self.tail.gate.open(due) | {("events", name) for name in blind}
         late = sorted(map(list, open))
         if self.paused or (late and self.strategy.late() == "hold"):
             self.store.record(due, "hold", late=late, paused=self.paused)
             return
         stale = without_orders(open, self.names)
-        if shown := self.running.decide(_on_events(self.tail, due), due, now, stale):
+        if shown := self.running.decide(self._window(due), due, now, stale):
             tell(self.store, due, self.strategy, shown, self.names)
         self._delay = (now - due) / 1e9
         book = self.running.book
