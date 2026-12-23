@@ -1,6 +1,6 @@
 {
  "paper": {
-  "layout": 7,
+  "layout": 8,
   "time": 1704067200000000000,
   "capital": 1000.0,
   "funding": {
@@ -49,7 +49,7 @@
   "left": {}
  },
  "paper on events": {
-  "layout": 7,
+  "layout": 8,
   "began": 1704067200000000000,
   "time": 1704067200000000000,
   "capital": 1000.0,
