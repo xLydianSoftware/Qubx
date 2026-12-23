@@ -1,4 +1,4 @@
-"""Where the lake, the instrument service and the local cache are."""
+"""Where the lake, the instrument service, live data and the local cache are."""
 
 import json
 import os
@@ -6,6 +6,7 @@ from functools import cache
 from pathlib import Path
 
 ACCOUNT = "r2"
+LIVE = "QUBX_LIVE_DATA__"
 
 
 @cache
@@ -29,6 +30,26 @@ def lake() -> dict[str, str]:
 
 def instrument_service() -> dict[str, str]:
     return _section("INSTRUMENT_LOOKUP", _file().get("instrument_lookup", {}), ("url", "token"))
+
+
+def live_data() -> dict[str, str]:
+    """
+    All that is set about it, from `QUBX_LIVE_DATA__<KEY>` or else from `live_data` in the file. What the keys mean, the
+    provider knows. `env:NAME` stands for what that variable has.
+    """
+    own = {name.removeprefix(LIVE).lower(): v for name, v in os.environ.items() if name.startswith(LIVE) and v}
+    return {key: _told(key, value) for key, value in {**_file().get("live_data", {}), **own}.items()}
+
+
+def _told(key: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"live_data: {key} is {value!r}, not a text")
+    name = value.removeprefix("env:")
+    if name == value:
+        return value
+    if not (found := os.environ.get(name)):
+        raise LookupError(f"live_data: {key} is {value}, which is not set")
+    return found
 
 
 def cache_dir() -> Path:
