@@ -1,6 +1,6 @@
 """Where live runs get their data. A package offers it as an entry point of the group `qx.live_data`."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from importlib.metadata import entry_points
 from typing import Any, Protocol, runtime_checkable
 
@@ -24,6 +24,12 @@ class EventFeed(Protocol):
 
     async def run(self) -> None:
         """Until it is cancelled. An error ends the run."""
+
+    def follow(self, names: Collection[str]) -> None:
+        """
+        From now on it tells of these and no others; before the first call of nobody. The prices of one that goes are
+        cleared, and those of one that comes are unknown until it is heard of.
+        """
 
     def take(self) -> tuple[Events, int]:
         """What came since the last time, and the time now: all that comes later is not before it."""
@@ -66,7 +72,7 @@ class LiveData(Protocol):
         ...
 
     def events(self, names: Sequence[str], deep: bool) -> EventFeed:
-        """`deep`: all levels of the books and not only the best ones."""
+        """`names`: of whom it can be asked to tell. `deep`: all levels of the books and not only the best ones."""
         ...
 
 

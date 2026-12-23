@@ -33,6 +33,9 @@ class Quotes:
     async def run(self):
         await asyncio.sleep(60)
 
+    def follow(self, names):
+        pass
+
     def take(self):
         now = pd.Timestamp.now("UTC").value
         return quotes([now], [0], [99.0], [5.0], [101.0], [5.0]), now

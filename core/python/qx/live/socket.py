@@ -102,6 +102,9 @@ class Socket:
             raise ConnectionError(f"{self.name} is not connected")
         self._transport.send(WSMsgType.TEXT, message)
 
+    def is_open(self) -> bool:
+        return self._transport is not None
+
     def drop(self) -> None:
         """Connects anew: for who hears that what comes is wrong or stale."""
         if self._transport is not None:

@@ -13,7 +13,7 @@ from qx.market import Market
 from qx.membership import rule
 from qx.run import at_one_time, go_on, in_hand, in_rows
 from qx.shown import Shown
-from qx.simulate import Latency, columns_of, delays, signals_at, wakes
+from qx.simulate import Latency, columns_of, delays, members_at, signals_at, wakes
 from qx.strategy import AnyStrategy, arrays, callbacks, has, remembered
 
 
@@ -105,6 +105,12 @@ class Running:
         for name, values in before.items():
             arrays(self._state)[name][kept_back] = values
         return None if self._seen is None else self._seen.last()
+
+    def members(self, market: Market, due: int) -> np.ndarray:
+        """Who may be opened by the decision of `due`, for which `market` is."""
+        if not has(self.strategy, "members"):
+            return np.ones(len(self.names), bool)
+        return members_at(self.strategy, market, np.array([due]))[0]
 
     def pay(self, time: int, payments: list[tuple[str, float]]) -> None:
         """Funding, for what is held at `time`: instruments and rates, one for each payment."""

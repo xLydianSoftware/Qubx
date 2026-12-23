@@ -78,10 +78,20 @@ def signals_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> dict
         read = named(seen)
         _check_ints(seen)
     if has(strategy, "members"):
-        read[MEMBERS] = strategy.members(market)
-        if not isinstance(read[MEMBERS], Panel) or read[MEMBERS].values.dtype != bool:
-            raise TypeError(f"{type(strategy).__name__}.members() returns a Panel of True and False")
+        read[MEMBERS] = _members(strategy, market)
     return {name: aligned(name, value, market.names) for name, value in read.items()}
+
+
+def members_at(strategy: AnyStrategy, market: Market, times: np.ndarray) -> np.ndarray:
+    """Who may be opened at each time."""
+    return _over(_members(strategy, market).at(times), market.names).values
+
+
+def _members(strategy: AnyStrategy, market: Market) -> Panel:
+    members = strategy.members(market)
+    if not isinstance(members, Panel) or members.values.dtype != bool:
+        raise TypeError(f"{type(strategy).__name__}.members() returns a Panel of True and False")
+    return members
 
 
 def _check_ints(seen: Any, group: str = "") -> None:

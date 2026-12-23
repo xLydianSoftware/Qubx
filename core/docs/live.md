@@ -57,6 +57,13 @@ goes on from the journal. It trades them from then on as a simulation would. The
 the run stays as it is, says so in a `message`, and tries again. An instrument that has left keeps what it made in the account. On events the
 instruments stay those of the start.
 
+**Who is listened to.** Bars come for the whole universe. Quotes, trades and books come only for the instruments that `members(d)` names, for those
+that are held and for those with an open order; without `members` for all. So a strategy may choose the 20 largest of an exchange each day and
+gets 20 books. A decision first subscribes to its new members, and waits up to five seconds for their first prices. A member that has none by
+then is late, as `["events", name]` in the journal, and the others go on. Who is not needed any more is given up after 15 minutes. For
+everybody else `book.bid` and `book.ask` are NaN and `on_data` hears nothing, where a simulation has the events of the whole
+universe: ask nothing of the book of an instrument that is no member. An action by hand on such a one is refused with "no price".
+
 **Any table, not only prices.** `qx.Stream("funding_1h", "1h", history="10D")` works live where the provider offers it, and a decision waits
 for its rows as for those of the prices.
 

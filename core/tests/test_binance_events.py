@@ -15,7 +15,13 @@ WHOLE = [*GONE, (LEVEL, BID, 10, 1), (LEVEL, BID, 9, 2), (LEVEL, ASK, 11, 3)]
 
 @pytest.fixture
 def feed():
-    return EventFeed(NAMES, deep=True)
+    return followed(deep=True)
+
+
+def followed(deep):
+    feed = EventFeed(NAMES, deep)
+    feed.follow(NAMES)
+    return feed
 
 
 def change(first, last, before, bids=(), asks=(), symbol="AUSDT"):
@@ -85,7 +91,7 @@ def test_with_the_connection_every_book_is_gone(feed):
     feed.hear(change(96, 103, 95), 1)
     feed.take_snapshot("AUSDT", SNAPSHOT)
     rows(feed), wanted(feed)
-    feed._sockets[1].closed()
+    feed._topics[1].socket.closed()
     clears, _ = feed.take()
     assert clears.kind.tolist() == [CLEAR] * 4 and clears.instrument.tolist() == [0, 0, 1, 1]
     feed.hear(change(104, 105, 103, [(10, 5)]), 2)
@@ -93,7 +99,7 @@ def test_with_the_connection_every_book_is_gone(feed):
 
 
 def test_trades_and_quotes_have_the_side_and_the_time_we_heard_them():
-    feed = EventFeed(NAMES, deep=False)
+    feed = followed(deep=False)
     trade = {"e": "aggTrade", "s": "BUSDT", "p": "10.5", "q": "2", "T": 5}
     best = {"e": "bookTicker", "s": "AUSDT", "b": "10", "B": "1", "a": "11", "A": "3"}
     # the clock was set back before the second
