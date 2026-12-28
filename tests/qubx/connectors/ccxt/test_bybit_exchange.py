@@ -1287,3 +1287,46 @@ async def test_markup_in_a_fund_read_failure_still_returns_the_balance(bybit, un
     first = await bybit.fetch_balance()
     second = await bybit.fetch_balance()
     assert first["info"]["funding"] is None and second["info"]["funding"] is None
+
+
+def _funding_execution(exec_fee: str) -> dict:
+    """A funding settlement as /v5/execution/list returns it: ``execFee`` is a cost."""
+    return {
+        "symbol": "BTCUSDT",
+        "execType": "Funding",
+        "execTime": "1710950400000",
+        "execId": "8d1ef156-4ec6-4445-9a6c-1c0c24dbd046",
+        "side": "Sell",
+        "feeRate": "-0.000761",
+        "execFee": exec_fee,
+        "execQty": "0.98",
+    }
+
+
+@pytest.mark.parametrize("exec_fee, cash", [("-0.10232512", 0.10232512), ("0.10232512", -0.10232512), ("0", 0.0)])
+def test_funding_income_is_the_cash_delta_not_the_fee(bybit, exec_fee, cash):
+    assert bybit.parse_income(_funding_execution(exec_fee))["amount"] == cash
+
+
+def test_a_funding_record_without_a_fee_has_no_amount(bybit):
+    assert bybit.parse_income(_funding_execution(""))["amount"] is None
+
+
+def test_no_other_income_field_is_touched(bybit):
+    row = _funding_execution("-0.10232512")
+    mine, theirs = bybit.parse_income(row), _upstream().parse_income(row)
+    assert {k: v for k, v in mine.items() if k != "amount"} == {k: v for k, v in theirs.items() if k != "amount"}
+
+
+def test_upstream_reports_the_funding_fee_as_the_income():
+    assert _upstream().parse_income(_funding_execution("-0.10232512"))["amount"] == -0.10232512
+
+
+@pytest.mark.asyncio
+async def test_funding_history_carries_the_cash_delta(bybit):
+    bybit.privateGetV5ExecutionList = AsyncMock(
+        return_value={"result": {"category": "linear", "list": [_funding_execution("-0.10232512")]}}
+    )
+    bybit.load_markets = AsyncMock()
+    bybit.is_unified_enabled = AsyncMock(return_value=[True, True])
+    assert [r["amount"] for r in await bybit.fetch_funding_history(since=1710943200000)] == [0.10232512]
