@@ -312,7 +312,22 @@ class SimulationRunner:
                 pbar.n = 100
                 pbar.refresh()
 
+        if self.warmup_mode:
+            self._run_due_events(stop)
+
         logger.info(f"{self.__class__.__name__} ::: Simulation finished at {stop} :::")
+
+    def _run_due_events(self, stop: pd.Timestamp) -> None:
+        """
+        Run the scheduled events due up to `stop` that the data did not reach.
+
+        An event runs when data at or past its time arrives. A storage that serves only closed bars ends at the last
+        close, so the event of that close would never run and live would start without its signals.
+        """
+        _stop = np.datetime64(stop, "ns")
+        while self.channel.control.is_set() and (_next_time := self.scheduler.next_expected_event_time()) <= _stop:
+            self.time_provider.set_time(_next_time)
+            self.scheduler.check_and_run_tasks()
 
     def _process_event(
         self,
