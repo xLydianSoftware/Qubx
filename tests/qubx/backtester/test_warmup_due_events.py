@@ -37,7 +37,7 @@ class EventWatcher(IStrategy):
         self.events.append(now)
         self.last_closes.append(ctx.ohlc(ctx.instruments[0], "4h", 10)[0].close)
         # - the signal of the last close
-        return [ctx.instruments[0].signal(ctx, 0.1)] if now == LAST_CLOSE else []
+        return [i.signal(ctx, 0.1) for i in ctx.instruments if i.symbol == "BTCUSDT" and now == LAST_CLOSE]
 
 
 def _run(stop: str, warmup_mode: bool) -> tuple[EventWatcher, SimulationRunner]:
