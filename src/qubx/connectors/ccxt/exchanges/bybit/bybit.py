@@ -135,6 +135,13 @@ class BybitF(CcxtFuturePatchMixin, cxp.bybit):
             parsed["info"] = {**position, "adl": adl}
         return parsed
 
+    def parse_income(self, income, market=None) -> Any:
+        """``amount`` as the signed cash delta, received positive: ccxt passes on ``execFee``, which is a cost."""
+        parsed = super().parse_income(income, market)
+        if parsed["amount"] is not None:
+            parsed["amount"] = -parsed["amount"]
+        return parsed
+
     async def fetch_open_orders(
         self, symbol: Str = None, since: Num = None, limit: Num = None, params={}
     ) -> list[Order]:
