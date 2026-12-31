@@ -307,7 +307,7 @@ class SimulationConfig(StrictBaseModel):
     prefetch: PrefetchConfig | None = None
     aux: list[StorageConfig] | StorageConfig | None = None
     portfolio_log_freq: str | None = None
-    trading_session: str | dict | None = None
+    data_providers: dict[str, str] | None = None
     # account -> the markets it trades, its own first, e.g. {BINANCE.UM: [BINANCE.UM, BINANCE]} for a
     # portfolio-margin account trading perps + spot (one capital pool); default one account per exchange
     accounts: dict[str, list[str]] | None = None

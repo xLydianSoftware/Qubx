@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from qubx import logger
-from qubx.backtester.data import SimulatedDataProvider
+from qubx.backtester.data import SimulatedCryptoDataProvider, SimulatedDataProvider
 from qubx.backtester.simulated_data import SimulatedDataIterator
 from qubx.backtester.utils import SimulatedTimeProvider
 from qubx.core.basics import DataType
@@ -544,11 +544,16 @@ class TestSimulatedDataIterator:
             exchange="BINANCE.UM:SWAP",
         )
 
-        data_iter = SimulatedDataIterator(
-            storage=storage, trading_session={"BINANCE.UM": STOCK_DAILY_SESSION}, open_close_time_indent_secs=0
-        )
+        data_iter = SimulatedDataIterator(storage=storage, open_close_time_indent_secs=0)
 
-        data_iter.add_instruments_for_subscription(DataType.OHLC_QUOTES["1D"], [s1])
+        data_iter.add_instruments_for_subscription(
+            DataType.OHLC_QUOTES["1D"],
+            [s1],
+            trading_session=lambda d: (
+                d + pd.Timedelta(STOCK_DAILY_SESSION[0]),
+                d + pd.Timedelta(STOCK_DAILY_SESSION[1]),
+            ),
+        )
 
         # - two full 1D bars needed: EmulatedTickSequence requires n_rows >= 2
         _n = 0
@@ -586,7 +591,7 @@ class TestSimulatedDataProvider:
         mock the rest (channel, simulated exchange) — not needed for get_ohlc().
         """
         time_provider = SimulatedTimeProvider(np.datetime64(sim_time, "ns"))
-        return SimulatedDataProvider(
+        return SimulatedCryptoDataProvider(
             exchange_id=exchange_id,
             channel=MagicMock(),
             time_provider=time_provider,

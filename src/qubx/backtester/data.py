@@ -1,6 +1,8 @@
 from collections import defaultdict
 from typing import TypeVar
 
+import pandas as pd
+
 from qubx import logger
 from qubx.backtester.connector import SimulatedConnector
 from qubx.backtester.simulated_data import SimulatedDataIterator
@@ -14,7 +16,7 @@ from qubx.core.interfaces import IDataProvider
 from qubx.core.series import Bar, Quote
 from qubx.utils.time import to_timedelta, to_timestamp
 
-from .utils import SimulatedTimeProvider
+from .utils import DEFAULT_DAILY_SESSION, SimulatedTimeProvider
 
 T = TypeVar("T")
 
@@ -91,7 +93,10 @@ class SimulatedDataProvider(IDataProvider):
         _new_instr = [i for i in instruments if not self.has_subscription(i, subscription_type)]
 
         self._data_source.add_instruments_for_subscription(
-            subscription_type, list(instruments), emit_at_bar_close=self._emit_at_bar_close
+            subscription_type,
+            list(instruments),
+            emit_at_bar_close=self._emit_at_bar_close,
+            trading_session=self.trading_session,
         )
 
         # - provide historical data and last quote for subscribed instruments
@@ -119,6 +124,12 @@ class SimulatedDataProvider(IDataProvider):
                     self._connector.process_market_data(i, last_quote)
 
                 logger.debug(f" | subscribed {subscription_type} {i} -> {len(h_data)} records")
+
+    def trading_session(self, day: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        """
+        Open and close of `day`; None when the market is closed that day.
+        """
+        raise NotImplementedError
 
     def unsubscribe(self, subscription_type: str, instruments: set[Instrument] | Instrument | None = None) -> None:
         # logger.debug(f" | unsubscribe: {subscription_type} -> {instruments}")
@@ -174,3 +185,10 @@ class SimulatedCryptoDataProvider(SimulatedDataProvider):
     """
     Simulated data of a crypto venue: trades around the clock, every day.
     """
+
+    def trading_session(self, day: pd.Timestamp) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+        return day + pd.Timedelta(DEFAULT_DAILY_SESSION[0]), day + pd.Timedelta(DEFAULT_DAILY_SESSION[1])
+
+
+# - simulated data providers by the name `data_providers` gives them; an exchange not named gets "crypto"
+SIMULATED_DATA_PROVIDERS: dict[str, type[SimulatedDataProvider]] = {"crypto": SimulatedCryptoDataProvider}

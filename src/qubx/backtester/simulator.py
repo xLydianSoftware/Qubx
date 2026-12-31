@@ -6,7 +6,7 @@ from joblib import delayed
 from qubx import QubxLogConfig, file_formatter, logger
 from qubx.backtester.utils import SetupTypes
 from qubx.core.basics import DEFAULT_MAINTENANCE_MARGIN, Instrument
-from qubx.core.exceptions import SimulationError
+from qubx.core.exceptions import SimulationConfigError, SimulationError
 from qubx.core.lookups import lookup
 from qubx.core.metrics import TradingSessionResult
 from qubx.data.storage import IStorage
@@ -15,6 +15,7 @@ from qubx.utils.misc import ProgressParallel, Stopwatch, get_current_user
 from qubx.utils.runner.configs import PrefetchConfig
 from qubx.utils.time import handle_start_stop, to_timestamp, to_utc_naive
 
+from .data import SIMULATED_DATA_PROVIDERS
 from .runner import SimulationRunner
 from .utils import (
     ExchangeName_t,
@@ -56,7 +57,7 @@ def simulate(
     emitter_stats_interval: str = "1h",
     run_separate_instruments: bool = False,
     prefetch_config: PrefetchConfig | None = None,
-    trading_sessions_time: str | dict[str, str | tuple[int, int] | tuple[str, str]] = "DEFAULT",
+    data_providers: dict[str, str] | None = None,
     log_file: str | None = None,
     accounts: dict[str, list[str]] | None = None,
 ) -> list[TradingSessionResult]:
@@ -92,7 +93,8 @@ def simulate(
         - emitter_stats_interval (str): Interval for emitting stats in the in-memory emitter (default: "1h").
         - run_separate_instruments (bool): If True, creates separate simulation setups for each instrument, default is False.
         - prefetch_config (dict[str, Any] | None): Configuration for prefetching auxiliary data, default is None.
-        - trading_sessions_time (str | dict[str, str | tuple[int, int] | tuple[str, str]]): trading session times (may be "DEFAULT", "STOCKS", "CME" or tuple like ("9:30:00", "15:59:59") or specified for every exchange {"NYSE": "STOKS", ....})
+        - data_providers (dict[str, str] | None): exchange -> name of its simulated data provider (trading session,
+          market specifics), from SIMULATED_DATA_PROVIDERS; an exchange not named gets "crypto"
         - log_file (str | None): Optional path to write simulation logs to a file (in addition to stdout). Defaults to None.
         - accounts (dict[str, list[str]] | None): account -> the markets it trades, its own first, e.g.
           {"BINANCE.UM": ["BINANCE.UM", "BINANCE"]} for a portfolio-margin account trading perps and spot: the spot
@@ -125,9 +127,13 @@ def simulate(
         custom_data,
         aux_data,
         prefetch_config,
-        trading_sessions_time=trading_sessions_time,
         emit_at_bar_close=emit_at_bar_close,
+        data_providers=data_providers,
     )
+    if unknown := sorted(set(data_setup.data_providers.values()) - set(SIMULATED_DATA_PROVIDERS)):
+        raise SimulationConfigError(
+            f"Unknown simulated data providers {unknown}, known: {sorted(SIMULATED_DATA_PROVIDERS)}"
+        )
 
     # - recognize setup: it can be either a strategy or set of signals
     simulation_setups = recognize_simulation_configuration(
