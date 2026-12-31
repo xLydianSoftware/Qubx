@@ -197,7 +197,8 @@ class IteratedDataStreamsSlicer(Iterator[SlicerOutData]):
                 continue
 
             _t = self._time_func(self._buffers[i][-1]) + self._delays[i]
-            if _t < _min_t:
+            # - equal times go by key: the order of _keys is only as fresh as the last put/remove
+            if _t < _min_t or (_t == _min_t and i < _min_k):
                 _min_t = _t
                 _min_k = i
 
