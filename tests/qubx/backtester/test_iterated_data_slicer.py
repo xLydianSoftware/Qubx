@@ -80,12 +80,10 @@ class TestSimulatedDataStuff:
             r.append(t[2].data)
 
         assert r == [
-            'B1', 'B1', 'B1', 'B1', 'B1', 
-            'B1', 'A1', 
-            'B1', 'A1', 'B1', 'A1', 'B1', 'A1', 'B1', 'A1', 'B1', 'A1', 'B2', 'A1', 'B2',
-            'A1', 'B2', 'A1', 'B2', 'A1', 'B2', 'A1', 'B2', 'A2', 'B2', 
-            'A2', 'B2', 'A2', 'B2', 'A2', 'B2', 'A2', 'B2', 
-            'A2', 'A2', 'A2', 'A2', 'A2', 'A2'
+            'B1', 'B1', 'B1', 'B1', 'B1', 'A1', 'B1', 'A1', 'B1', 'A1', 'B1', 'A1',
+            'B1', 'A1', 'B1', 'A1', 'B1', 'A1', 'B2', 'A1', 'B2', 'A1', 'B2', 'A1',
+            'B2', 'A1', 'B2', 'A2', 'B2', 'A2', 'B2', 'A2', 'B2', 'A2', 'B2', 'A2',
+            'B2', 'A2', 'B2', 'A2', 'A2', 'A2', 'A2', 'A2'
         ]
         # fmt: on
 
@@ -173,14 +171,11 @@ class TestSimulatedDataStuff:
         # broken by canonical (time, key) order instead of insertion order, so 'x10' < 'x3'
         # (lexicographic string compare) puts D1 before C1 from that point on.
         assert r == [
-            'A1', 'A1', 'A1', 'A1',
-            'B1', 'B1', 'B1',
-            'B1', 'C1', 'B1', 'C1',
-            'B1', 'D1', 'C1',
-            'D1', 'C1', 'B1', 'D1', 'C1', 'B1', 'D1', 'C1', 'B1', 'D1', 'C1', 'B1', 'D1', 'C1', 'B1', 'D1', 'C1',
-            'B2', 'D1', 'C1', 'B2', 'D1', 'C1', 'B2', 'D1', 'C2', 'B2', 'D1', 'C2', 'B2',
-            'C2', 'B2', 'C2', 'B2', 'C2', 'B2', 'C2', 'B2', 'C2', 'B2', 'C2', 'B2',
-            'C2', 'C2', 'C2'
+            'A1', 'A1', 'A1', 'A1', 'B1', 'B1', 'B1', 'B1', 'C1', 'B1', 'C1', 'B1',
+            'D1', 'C1', 'D1', 'B1', 'C1', 'D1', 'B1', 'C1', 'D1', 'B1', 'C1', 'D1',
+            'B1', 'C1', 'D1', 'B1', 'C1', 'D1', 'B2', 'C1', 'D1', 'B2', 'C1', 'D1',
+            'B2', 'C1', 'D1', 'B2', 'C2', 'D1', 'B2', 'C2', 'B2', 'C2', 'B2', 'C2',
+            'B2', 'C2', 'B2', 'C2', 'B2', 'C2', 'B2', 'C2', 'C2', 'C2', 'C2'
         ]
         # fmt: on
 
@@ -204,12 +199,11 @@ class TestSimulatedDataStuff:
             r.append(t[2].data)
 
         assert r == [
-            'A1', 'A1',
-            'C1', 'A1', 'C1', 'A1', 'C1', 'D1',
-            'E1', 'A1', 'C1', 'D1', 'E1', 'A1', 'C1', 'D1', 'E1', 'B1', 'A1', 'C1', 'D1', 'E1',
-            'B1', 'A1', 'C1', 'D1', 'E1', 'B1', 'A1', 'C1', 'D1', 'E1', 'B1', 'A1', 'C1', 'D1',
-            'E1', 'B1', 'A1', 'C1', 'D1', 'E1', 'B1', 'C1', 'D1', 'E1', 'B1', 'D1', 'E1', 'B1', 'D1', 'E1',
-            'B1', 'B1', 'B1'
+            'A1', 'A1', 'C1', 'A1', 'C1', 'A1', 'C1', 'D1', 'E1', 'A1', 'C1', 'D1',
+            'E1', 'A1', 'B1', 'C1', 'D1', 'E1', 'A1', 'B1', 'C1', 'D1', 'E1', 'A1',
+            'B1', 'C1', 'D1', 'E1', 'A1', 'B1', 'C1', 'D1', 'E1', 'A1', 'B1', 'C1',
+            'D1', 'E1', 'A1', 'B1', 'C1', 'D1', 'E1', 'B1', 'C1', 'D1', 'E1', 'B1',
+            'D1', 'E1', 'B1', 'D1', 'E1', 'B1', 'B1'
         ]
 
         # fmt: on
@@ -243,3 +237,20 @@ class TestSimulatedDataStuff:
             by_time.setdefault(t, []).append(k)
         for t, keys in by_time.items():
             assert keys == sorted(keys), f"tie at t={t} not canonically key-ordered: {keys}"
+
+    def test_tie_break_does_not_depend_on_put_history(self):
+        # - B is put during iteration with an earlier head, so the rebuild puts it ahead of A; once its early item
+        # - is fetched, A and B have equal times and must come out by key, as if B had been put with that head
+        events_a = DummyTimeEvent.from_seq("2020-01-01 00:01", 2, "1Min", "A")
+        events_b = DummyTimeEvent.from_seq("2020-01-01 00:01", 2, "1Min", "B")
+        early_b = DummyTimeEvent.from_dict({"0s": "B"}, "2019-12-31 00:00")
+
+        slicer = IteratedDataStreamsSlicer()
+        slicer += {"A": iter([events_a])}
+        it = iter(slicer)
+        seq = [next(it)[0]]
+        slicer.put({"B": iter([early_b + events_b])})
+        assert [e.data for e in slicer.fetch_before_time("B", events_a[1].time)] == ["B", "B"]
+
+        seq += [next(it)[0] for _ in range(4)]
+        assert seq == ["A", "A", "B", "A", "B"]
